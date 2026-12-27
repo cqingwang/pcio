@@ -1,0 +1,192 @@
+##### spark-a
+spark-a
+enp1s0f0np0      UP             198.18.0.1/24 
+enp1s0f1np1      UP             198.18.6.2/24 
+enP2p1s0f0np0    UP             198.18.1.1/24 
+enP2p1s0f1np1    UP             198.18.7.2/24 
+--- routes
+198.18.0.0/24 dev enp1s0f0np0 proto kernel scope link src 198.18.0.1 metric 108 
+198.18.1.0/24 dev enP2p1s0f0np0 proto kernel scope link src 198.18.1.1 metric 110 
+198.18.2.0/24 via 198.18.0.2 dev enp1s0f0np0 proto static 
+198.18.2.2 dev enp1s0f0np0 proto 82 scope link src 198.18.0.1 
+198.18.3.0/24 via 198.18.1.2 dev enP2p1s0f0np0 proto static 
+198.18.3.2 dev enP2p1s0f0np0 proto 82 scope link src 198.18.1.1 
+198.18.4.0/24 via 198.18.6.1 dev enp1s0f1np1 proto static 
+198.18.4.1 dev enp1s0f1np1 proto 82 scope link src 198.18.6.2 
+198.18.5.0/24 via 198.18.7.1 dev enP2p1s0f1np1 proto static 
+198.18.5.1 dev enP2p1s0f1np1 proto 82 scope link src 198.18.7.2 
+198.18.6.0/24 dev enp1s0f1np1 proto kernel scope link src 198.18.6.2 metric 109 
+198.18.7.0/24 dev enP2p1s0f1np1 proto kernel scope link src 198.18.7.2 metric 111 
+--- tc-filters
+enp1s0f0np0 2
+enp1s0f1np1 2
+enP2p1s0f0np0 4
+enP2p1s0f1np1 4
+--- sparkring-units
+sparkring-access.service active running
+sparkring-agent.service active running
+sparkring-control-refresh.service inactive dead
+sparkring-control.service active exited
+sparkring-dashboard.service inactive dead
+sparkring-dns.service active running
+sparkring-fabric.service active exited
+sparkring-hairpin.service active exited
+● not-found inactive
+● not-found inactive
+sparkring-recover.service inactive dead
+sparkring-relay-marker.service active running
+sparkring-control-refresh.timer inactive dead
+sparkring-recover.timer active waiting
+--- rdma
+link rocep1s0f0/1 state ACTIVE physical_state LINK_UP netdev enp1s0f0np0 
+link rocep1s0f1/1 state ACTIVE physical_state LINK_UP netdev enp1s0f1np1 
+link roceP2p1s0f0/1 state ACTIVE physical_state LINK_UP netdev enP2p1s0f0np0 
+link roceP2p1s0f1/1 state ACTIVE physical_state LINK_UP netdev enP2p1s0f1np1 
+--- cmdline-kho
+kho=off
+--- ulimit
+unlimited
+##### spark-b
+spark-b
+enp1s0f0np0      UP             198.18.2.1/24 
+enp1s0f1np1      UP             198.18.0.2/24 
+enP2p1s0f0np0    UP             198.18.3.1/24 
+enP2p1s0f1np1    UP             198.18.1.2/24 
+--- routes
+198.18.0.0/24 dev enp1s0f1np1 proto kernel scope link src 198.18.0.2 metric 109 
+198.18.1.0/24 dev enP2p1s0f1np1 proto kernel scope link src 198.18.1.2 metric 111 
+198.18.2.0/24 dev enp1s0f0np0 proto kernel scope link src 198.18.2.1 metric 108 
+198.18.3.0/24 dev enP2p1s0f0np0 proto kernel scope link src 198.18.3.1 metric 110 
+198.18.4.0/24 via 198.18.2.2 dev enp1s0f0np0 proto static 
+198.18.4.2 dev enp1s0f0np0 proto 82 scope link src 198.18.2.1 
+198.18.5.0/24 via 198.18.3.2 dev enP2p1s0f0np0 proto static 
+198.18.5.2 dev enP2p1s0f0np0 proto 82 scope link src 198.18.3.1 
+198.18.6.0/24 via 198.18.0.1 dev enp1s0f1np1 proto static 
+198.18.6.1 dev enp1s0f1np1 proto 82 scope link src 198.18.0.2 
+198.18.7.0/24 via 198.18.1.1 dev enP2p1s0f1np1 proto static 
+198.18.7.1 dev enP2p1s0f1np1 proto 82 scope link src 198.18.1.2 
+--- tc-filters
+enp1s0f0np0 4
+enp1s0f1np1 4
+enP2p1s0f0np0 2
+enP2p1s0f1np1 2
+--- sparkring-units
+sparkring-access.service active running
+sparkring-agent.service active running
+sparkring-control-refresh.service inactive dead
+sparkring-control.service active exited
+sparkring-dashboard.service inactive dead
+sparkring-dns.service inactive dead
+sparkring-fabric.service active exited
+sparkring-hairpin.service active exited
+● not-found inactive
+● not-found inactive
+sparkring-recover.service activating start
+sparkring-relay-marker.service active running
+sparkring-control-refresh.timer inactive dead
+sparkring-recover.timer active running
+--- rdma
+link rocep1s0f0/1 state ACTIVE physical_state LINK_UP netdev enp1s0f0np0 
+link rocep1s0f1/1 state ACTIVE physical_state LINK_UP netdev enp1s0f1np1 
+link roceP2p1s0f0/1 state ACTIVE physical_state LINK_UP netdev enP2p1s0f0np0 
+link roceP2p1s0f1/1 state ACTIVE physical_state LINK_UP netdev enP2p1s0f1np1 
+--- cmdline-kho
+kho=off
+--- ulimit
+unlimited
+##### spark-c
+spark-c
+enp1s0f0np0      UP             198.18.4.1/24 
+enp1s0f1np1      UP             198.18.2.2/24 
+enP2p1s0f0np0    UP             198.18.5.1/24 
+enP2p1s0f1np1    UP             198.18.3.2/24 
+--- routes
+198.18.0.0/24 via 198.18.2.1 dev enp1s0f1np1 proto static 
+198.18.0.1 dev enp1s0f1np1 proto 82 scope link src 198.18.2.2 
+198.18.1.0/24 via 198.18.3.1 dev enP2p1s0f1np1 proto static 
+198.18.1.1 dev enP2p1s0f1np1 proto 82 scope link src 198.18.3.2 
+198.18.2.0/24 dev enp1s0f1np1 proto kernel scope link src 198.18.2.2 metric 107 
+198.18.3.0/24 dev enP2p1s0f1np1 proto kernel scope link src 198.18.3.2 metric 109 
+198.18.4.0/24 dev enp1s0f0np0 proto kernel scope link src 198.18.4.1 metric 106 
+198.18.5.0/24 dev enP2p1s0f0np0 proto kernel scope link src 198.18.5.1 metric 108 
+198.18.6.0/24 via 198.18.4.2 dev enp1s0f0np0 proto static 
+198.18.6.2 dev enp1s0f0np0 proto 82 scope link src 198.18.4.1 
+198.18.7.0/24 via 198.18.5.2 dev enP2p1s0f0np0 proto static 
+198.18.7.2 dev enP2p1s0f0np0 proto 82 scope link src 198.18.5.1 
+--- tc-filters
+enp1s0f0np0 4
+enp1s0f1np1 4
+enP2p1s0f0np0 2
+enP2p1s0f1np1 2
+--- sparkring-units
+sparkring-access.service active running
+sparkring-agent.service active running
+sparkring-control-refresh.service inactive dead
+sparkring-control.service active exited
+sparkring-dashboard.service inactive dead
+sparkring-dns.service inactive dead
+sparkring-fabric.service active exited
+sparkring-hairpin.service active exited
+● not-found inactive
+● not-found inactive
+sparkring-recover.service inactive dead
+sparkring-relay-marker.service active running
+sparkring-control-refresh.timer inactive dead
+sparkring-recover.timer active waiting
+--- rdma
+link rocep1s0f0/1 state ACTIVE physical_state LINK_UP netdev enp1s0f0np0 
+link rocep1s0f1/1 state ACTIVE physical_state LINK_UP netdev enp1s0f1np1 
+link roceP2p1s0f0/1 state ACTIVE physical_state LINK_UP netdev enP2p1s0f0np0 
+link roceP2p1s0f1/1 state ACTIVE physical_state LINK_UP netdev enP2p1s0f1np1 
+--- cmdline-kho
+kho=off
+--- ulimit
+unlimited
+##### spark-d
+spark-d
+enp1s0f0np0      UP             198.18.6.1/24 
+enp1s0f1np1      UP             198.18.4.2/24 
+enP2p1s0f0np0    UP             198.18.7.1/24 
+enP2p1s0f1np1    UP             198.18.5.2/24 
+--- routes
+198.18.0.0/24 via 198.18.6.2 dev enp1s0f0np0 proto static 
+198.18.0.2 dev enp1s0f0np0 proto 82 scope link src 198.18.6.1 
+198.18.1.0/24 via 198.18.7.2 dev enP2p1s0f0np0 proto static 
+198.18.1.2 dev enP2p1s0f0np0 proto 82 scope link src 198.18.7.1 
+198.18.2.0/24 via 198.18.4.1 dev enp1s0f1np1 proto static 
+198.18.2.1 dev enp1s0f1np1 proto 82 scope link src 198.18.4.2 
+198.18.3.0/24 via 198.18.5.1 dev enP2p1s0f1np1 proto static 
+198.18.3.1 dev enP2p1s0f1np1 proto 82 scope link src 198.18.5.2 
+198.18.4.0/24 dev enp1s0f1np1 proto kernel scope link src 198.18.4.2 metric 107 
+198.18.5.0/24 dev enP2p1s0f1np1 proto kernel scope link src 198.18.5.2 metric 109 
+198.18.6.0/24 dev enp1s0f0np0 proto kernel scope link src 198.18.6.1 metric 106 
+198.18.7.0/24 dev enP2p1s0f0np0 proto kernel scope link src 198.18.7.1 metric 108 
+--- tc-filters
+enp1s0f0np0 2
+enp1s0f1np1 2
+enP2p1s0f0np0 4
+enP2p1s0f1np1 4
+--- sparkring-units
+sparkring-access.service active running
+sparkring-agent.service active running
+sparkring-control-refresh.service inactive dead
+sparkring-control.service active exited
+sparkring-dashboard.service inactive dead
+sparkring-dns.service inactive dead
+sparkring-fabric.service active exited
+sparkring-hairpin.service active exited
+● not-found inactive
+● not-found inactive
+sparkring-recover.service inactive dead
+sparkring-relay-marker.service active running
+sparkring-control-refresh.timer inactive dead
+sparkring-recover.timer active waiting
+--- rdma
+link rocep1s0f0/1 state ACTIVE physical_state LINK_UP netdev enp1s0f0np0 
+link rocep1s0f1/1 state ACTIVE physical_state LINK_UP netdev enp1s0f1np1 
+link roceP2p1s0f0/1 state ACTIVE physical_state LINK_UP netdev enP2p1s0f0np0 
+link roceP2p1s0f1/1 state ACTIVE physical_state LINK_UP netdev enP2p1s0f1np1 
+--- cmdline-kho
+kho=off
+--- ulimit
+unlimited

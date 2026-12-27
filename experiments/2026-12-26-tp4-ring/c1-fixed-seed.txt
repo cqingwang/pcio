@@ -1,0 +1,2 @@
+PROSE (8x256 T=1.0): dec=83.48 agg=79.80 | acc/st=1.390 K=2.38 (58.5%) ms/st=28.65 ttft=153.4ms
+CODE  (4x256 T=1.0): dec=113.12 agg=106.64 | acc/st=2.478 K=3.33 (74.3%) ms/st=30.78 ttft=146.3ms

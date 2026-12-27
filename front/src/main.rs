@@ -37,6 +37,25 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 // Allow a normal 256-step burst without coupling engine progress to HTTP scheduling.
 const MAX_PENDING_BATCHES: usize = 256;
 
+/// Site business limits: `DS41_MAX_TOKENS` overrides the default completion
+/// budget, `DS41_MAX_TOKENS_CAP` overrides the hard per-request cap. Absent or
+/// invalid values keep the upstream defaults.
+fn env_positive_i32(name: &str, default: i32) -> i32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .filter(|value| *value >= 1)
+        .unwrap_or(default)
+}
+
+fn default_max_tokens() -> i32 {
+    env_positive_i32("DS41_MAX_TOKENS", DEFAULT_MAX_TOKENS)
+}
+
+fn max_tokens_cap() -> i32 {
+    env_positive_i32("DS41_MAX_TOKENS_CAP", MAX_TOKENS_CAP)
+}
+
 #[cfg(unix)]
 mod posix_shutdown {
     use super::SHUTDOWN_REQUESTED;
@@ -1547,11 +1566,11 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
             _ => None,
         };
         match n {
-            Some(v) if v >= 1 => Ok(v.min(MAX_TOKENS_CAP as i64) as i32),
+            Some(v) if v >= 1 => Ok(v.min(max_tokens_cap() as i64) as i32),
             _ => Err(invalid(key, "Expected an integer >= 1")),
         }
     };
-    let completion_limit = max_tok_clamped("max_completion_tokens", DEFAULT_MAX_TOKENS)?;
+    let completion_limit = max_tok_clamped("max_completion_tokens", default_max_tokens())?;
     let max_tokens = max_tok_clamped("max_tokens", completion_limit)?;
     let reasoning_effort = match root.get("reasoning_effort").and_then(JsonVal::as_str) {
         Some("none") => 0,
@@ -1738,9 +1757,9 @@ fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41Re
             .ok_or_else(|| anthropic_invalid_error(&format!("{key}: expected an integer in [{min}, {max}]")))
     };
     let max_tokens = match root.get("max_tokens") {
-        None | Some(JsonVal::Null) => DEFAULT_MAX_TOKENS,
+        None | Some(JsonVal::Null) => default_max_tokens(),
         Some(JsonVal::Num(n)) => match n.parse::<i64>().ok() {
-            Some(v) if v >= 1 => v.min(MAX_TOKENS_CAP as i64) as i32,
+            Some(v) if v >= 1 => v.min(max_tokens_cap() as i64) as i32,
             _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
         },
         _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
@@ -5409,9 +5428,9 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     if ["max_tokens", "max_completion_tokens"].iter()
         .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
     {
-        params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
+        params.max_tokens = remaining.min(default_max_tokens() as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
+        params.max_tokens = remaining.min(max_tokens_cap() as usize) as i32;
     }
     backend
         .submit_request_full_cancellable(params, prompt_ids, images, opts, grammar, timeout, disconnected)
@@ -5730,7 +5749,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         return anthropic_invalid_error("prompt exceeds max_model_len");
     }
     if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
+        params.max_tokens = remaining.min(max_tokens_cap() as usize) as i32;
     }
     let submit_opts = ffi::Ds41SubmitOpts {
         flags: resolved_model.glp_flag,
@@ -6527,7 +6546,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         return;
     }
     if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
+        params.max_tokens = remaining.min(max_tokens_cap() as usize) as i32;
     }
 
     let submitted = trace_start.map(|_| Instant::now());
@@ -7547,9 +7566,9 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         .iter()
         .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
     {
-        params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
+        params.max_tokens = remaining.min(default_max_tokens() as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
+        params.max_tokens = remaining.min(max_tokens_cap() as usize) as i32;
     }
     drop(root);
 

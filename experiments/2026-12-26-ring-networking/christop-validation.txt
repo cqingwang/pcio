@@ -1,0 +1,10 @@
+== ring --verify
+module=ring_networking transport=oneshot-ring4 profile=tp4-ring nodes=4 contract=ok
+module=ring_networking node=spark-a live=ok
+module=ring_networking node=spark-b live=ok
+module=ring_networking node=spark-c live=ok
+module=ring_networking node=spark-d live=ok
+== API
+health=200 noauth=401
+{"object":"list","data":[{"id":"deepseek-v4.1-flash","object":"model","created":1798295682,"owned_by":"vllm","root":"/models/DeepSeek-V4.1-Flash-1214","parent":null,"max_model_len":1048576,"permission":[{"id":"modelperm-b30fb40ee809bb05","object":"model_permission","created":1798295682,"allow_create_engine":false,"allow_sampling":true,"allow_logprobs":true,"allow_search_indices":false,"allow_view"
+{"id":"chatcmpl-be6bd117fb72394c","object":"chat.completion","created":1798295682,"model":"deepseek-v4.1-flash","choices":[{"index":0,"message":{"role":"assistant","content":"OK","refusal":null,"audio":null,"function_call":null,"reasoning":null},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null,"weight_versions":null}],"service_tier":null,"system_fingerprint":"vllm-0.35.0rc1.dev499+gf07ca0633.d20261208-tp4-3ab97a68","usage":{"prompt_tokens":9,"total

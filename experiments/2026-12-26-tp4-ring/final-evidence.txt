@@ -1,0 +1,50 @@
+Date UTC: 2026-12-27T01:15:13Z
+Branch: release/q4
+--- local ring validate ---
+module=ring_networking transport=oneshot-ring4 profile=tp4-ring nodes=4 contract=ok
+--- remote live ---
+stack: kernel=7.0.0-1027-nvidia-64k driver=620.73.04 cuda=Build cuda_13.5.r13.5/compiler.39514324_0
+module=ring_networking transport=oneshot-ring4 profile=tp4-ring nodes=4 contract=ok
+module=ring_networking node=spark-a live=ok
+module=ring_networking node=spark-b live=ok
+module=ring_networking node=spark-c live=ok
+module=ring_networking node=spark-d live=ok
+TARGET	pcio
+MANAGED_ENV_KEYS	31
+MANAGED_ENV_SHA256	040c7e9109fb2a177d2679a76c3fa61c0758cab4f02fc55a085d03ff95775b66
+managed_env=ok
+gpu_clock_cap=active 2200 50b8c106-029c-484a-998d-08371765583a
+host_ring=active ip_forward=1
+api=200 nokey=401 models=[('deepseek-v4.1-flash', 1048576)]
+docker_containers=0
+launch_gen=
+spark-a pid=1820525 mem_avail=29207 MiB kvm=1 prefix_park_env=default
+spark-b pid=1769851 mem_avail=29582 MiB kvm=1 prefix_park_env=default
+spark-c pid=1770946 mem_avail=29764 MiB kvm=1 prefix_park_env=default
+spark-d pid=1785280 mem_avail=29757 MiB kvm=1 prefix_park_env=default
+--- runtime sha256 ---
+238fa073c52265c7e2a371425649fe37800f7144cc432f1232da6a79bb8fd803  /opt/runtime_assets/pcio/bin/ds41-serve
+cd26c18915ac6ea67510a59e87f79cf9a7043063dfa444e9131c8900a95ea2d3  /opt/runtime_assets/pcio/bin/libds41_fast.so
+795589e1695b04f7b197581bd95c97ba7990e7432a6d716be032bc0c8d1fd9c4  /opt/runtime_assets/pcio/pack-tp4/pack_manifest.json
+c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b  /opt/runtime_assets/pcio/pack-tp4/tokenizer.json
+--- live env (spark-a rank0) ---
+DS41_ENGRAM_CACHE_MIB=8192
+DS41_ENGRAM_SAFETY_FLOOR_MIB=4096
+DS41_KV_TOKENS=4194304
+DS41_KV_VMM=1
+DS41_MAX_MODEL_LEN=1048576
+DS41_MAX_SLOTS=4
+DS41_MAX_TOKENS=65536
+DS41_PEERS=198.18.0.1:29610,198.18.2.1:29610,198.18.4.1:29610,198.18.6.1:29610
+DS41_RING_DIRECT=1
+DS41_RING_PREFILL_AG=1
+DS41_RING_PREFILL_RS=1
+DS41_RING_ZERO_COPY=1
+DS41_SPARKNET_MAP=/opt/runtime_assets/pcio/ring/nodes-ring4.local.json
+SPARKNET_ROCE_PROXY_CPU=fast
+SPARKNET_ROCE_QP_TIMEOUT=10
+--- old sparkring ---
+spark-a pkg=absent etc=absent active_units=0
+spark-b pkg=absent etc=absent active_units=0
+spark-c pkg=absent etc=absent active_units=0
+spark-d pkg=absent etc=absent active_units=0

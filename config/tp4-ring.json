@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "submodule": "spark/pcio",
+    "tag": "v0.19.0",
+    "commit": "d84207f5b47268bd465c257140498f2c469e0dfc",
+    "docs": [
+      "docs/running.md",
+      "docs/switchless-ring.md"
+    ]
+  },
+  "platform": {
+    "transport": "oneshot-ring4",
+    "profile": "tp4-ring",
+    "sparknet_submodule": "spark/ring_networking",
+    "head_node": "spark-a",
+    "management_port": 29610,
+    "control_plane": "wired",
+    "inner_port": 8199,
+    "api_port": 8888,
+    "runtime_assets": "/opt/runtime_assets/pcio",
+    "bin_dir": "/opt/runtime_assets/pcio/bin",
+    "pack_dir": "/opt/runtime_assets/pcio/pack-tp4",
+    "ring_map": "/opt/runtime_assets/pcio/ring/nodes-ring4.local.json",
+    "run_dir": "/opt/runtime_assets/pcio/run",
+    "kv_policy": {
+      "vmm": true,
+      "vmm_slab_pages": 2048,
+      "vmm_init_slabs": 8,
+      "vmm_min_slabs": 16,
+      "vmm_headroom_slabs": 2,
+      "vmm_pressure_margin_mib": 1024,
+      "vmm_engram_reserve_mib": 4096
+    },
+    "memory": {
+      "engram_cache_mib": 8192,
+      "engram_safety_floor_mib": 4096,
+      "min_free_mib": 3072,
+      "preboot_compact": 0,
+      "verify_engram": 1
+    },
+    "engine_env": {
+      "DS41_SPEC_K": "5",
+      "DS41_DRIVER_BURST_CAP_US": "12000",
+      "DS41_RING_DIRECT": "1",
+      "DS41_RING_ZERO_COPY": "1",
+      "DS41_RING_PREFILL_AG": "1",
+      "DS41_RING_PREFILL_RS": "1",
+      "SPARKNET_ROCE_PROXY_CPU": "fast",
+      "SPARKNET_ROCE_QP_TIMEOUT": "10"
+    }
+  }
+}
