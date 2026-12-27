@@ -1,4 +1,4 @@
-Date UTC: 2026-12-27T05:06:22Z
+Date UTC: 2026-12-27T05:47:27Z
 Branch: release/q4
 module=ring_networking transport=oneshot-ring4 profile=tp4-ring nodes=4 contract=ok
 module=ring_networking transport=oneshot-ring4 profile=tp4-ring nodes=4 contract=ok
@@ -9,7 +9,7 @@ module=ring_networking node=spark-d live=ok
 TARGET	pcio
 MANAGED_ENV_KEYS	31
 MANAGED_ENV_SHA256	ced6c7b190463ed3eed53138a6a324725440a288281eb75e631c14cda0608ae8
-launch_gen=20261227T045935Z-79986-4f9ee8e319d644a4
+launch_gen=20261227T054437Z-715654-c60b0bffc7cf42b0
 a44609f1abf03fff93909e797a91a7ea0c0246c31d28993597655092a61dbefa  /opt/runtime_assets/pcio/bin/ds41-serve
 cd26c18915ac6ea67510a59e87f79cf9a7043063dfa444e9131c8900a95ea2d3  /opt/runtime_assets/pcio/bin/libds41_fast.so
 795589e1695b04f7b197581bd95c97ba7990e7432a6d716be032bc0c8d1fd9c4  /opt/runtime_assets/pcio/pack-tp4/pack_manifest.json
@@ -17,10 +17,13 @@ c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b  /opt/runtime_a
 responses_verbosity_low=http_200 ignored=['text.verbosity']
 responses_verbosity_high=http_200 ignored=['text.verbosity']
 responses_verbosity_spark=http_200 ignored=['text.verbosity']
-spark-a mem_avail=29162 MiB ds41_sha=a44609f1abf03fff93909e797a91a7ea0c0246c31d28993597655092a61dbefa
-spark-b mem_avail=29539 MiB ds41_sha=a44609f1abf03fff93909e797a91a7ea0c0246c31d28993597655092a61dbefa
-spark-c mem_avail=29457 MiB ds41_sha=a44609f1abf03fff93909e797a91a7ea0c0246c31d28993597655092a61dbefa
-spark-d mem_avail=29559 MiB ds41_sha=a44609f1abf03fff93909e797a91a7ea0c0246c31d28993597655092a61dbefa
+spark-a mem_avail=8580 MiB pcio=1 qwen4=1 ds41_sha=a44609f1abf03fff93909e797a91a7ea0c0246c31d28993597655092a61dbefa
+spark-b mem_avail=9122 MiB pcio=1 qwen4=1 ds41_sha=a44609f1abf03fff93909e797a91a7ea0c0246c31d28993597655092a61dbefa
+spark-c mem_avail=8980 MiB pcio=1 qwen4=1 ds41_sha=a44609f1abf03fff93909e797a91a7ea0c0246c31d28993597655092a61dbefa
+spark-d mem_avail=7264 MiB pcio=1 qwen4=1 ds41_sha=a44609f1abf03fff93909e797a91a7ea0c0246c31d28993597655092a61dbefa
 --- dash ---
 {"ok":true,"bindHost":"0.0.0.0","authMode":"open-remote","errors":[],"warnings":["SSH identity is not mounted"],"version":"2.95.0"}
-{'backend': 'ds41', 'available': True, 'slotsTotal': 4, 'kvCacheTokens': 4194304, 'kvCacheUsage': 0, 'totalPromptTokens': 210494, 'totalOutputTokens': 866}
+spark-a {'vram_available': 8574, 'backend': 'ds41', 'slotsTotal': 4, 'kvCacheTokens': 4194304}
+spark-b {'vram_available': 9113, 'backend': None, 'slotsTotal': None, 'kvCacheTokens': None}
+spark-c {'vram_available': 8967, 'backend': None, 'slotsTotal': None, 'kvCacheTokens': None}
+spark-d {'vram_available': 7261, 'backend': 'vllm', 'slotsTotal': 0, 'kvCacheTokens': 1056768}
