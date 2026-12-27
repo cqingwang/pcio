@@ -26,7 +26,10 @@ namespace ds41::comm {
 // ============================================================================
 
 inline constexpr size_t kSingleRailThresholdBytes = 16384;
-inline constexpr uint8_t kDefaultRoceQpTimeout    = 10; // 4.096 us * 2^10 = 4.19 ms (was 14 = 67.1 ms)
+// Ack timeout of the queue pairs, 4.096 us * 2^14 = 67.1 ms per try (adaptive retransmission varies single tries). After
+// the last retry the queue pair is dead, and with it the whole cluster, so the tries must last longer than a short pause
+// of a peer (10 = 4.19 ms did not) and end before the host's waits above them (5 s).
+inline constexpr uint8_t kDefaultRoceQpTimeout    = 14;
 inline constexpr uint8_t kDefaultRoceTrafficClass = 0;  // 0 = default (non-PFC); 106 = DSCP 26 / ECN / TC3
 
 // Parses a RoCEv2 GRH traffic_class integer in [0..255].
@@ -421,7 +424,7 @@ public:
     bool arm_ctrl_recv_notify();
     void ack_ctrl_recv_events();
 
-    // Resolves DS41_ROCE_QP_TIMEOUT env var (default 10 = 4.19 ms, clamped to [6, 20]).
+    // Resolves DS41_ROCE_QP_TIMEOUT env var (default 14 = 67.1 ms, clamped to [6, 20]).
     static uint8_t resolve_qp_timeout_env() noexcept;
     // Resolves DS41_RDMA_TRAFFIC_CLASS env var (default 0, integer 0..255).
     static uint8_t resolve_traffic_class_env(bool warn_on_invalid = false) noexcept;

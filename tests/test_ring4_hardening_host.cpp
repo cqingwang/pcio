@@ -608,6 +608,16 @@ void test_engine_wiring() {
     std::printf("[PASS] test_engine_wiring\n");
 }
 
+// The calculated time of all tries (retry_cnt 7): longer than a short pause of a peer, and well below the 5 s of the host's
+// waits even if each try takes four times as long, which the InfiniBand specification allows. No wait runs here, and the
+// spin limits of the GPU are not covered: they count rounds, not time.
+void test_default_qp_timeout() {
+    const double try_ms = 4.096e-3 * static_cast<double>(1u << ds41::comm::kDefaultRoceQpTimeout);
+    CHECK(7.0 * try_ms >= 400.0, "a short pause of the network must not end the cluster");
+    CHECK(8.0 * 4.0 * try_ms <= 2500.0, "the queue pair must give up before the host does");
+    std::printf("[PASS] test_default_qp_timeout\n");
+}
+
 } // namespace
 
 int main() {
@@ -627,6 +637,7 @@ int main() {
     test_healthy_and_disabled_paths_unchanged();
     test_failed_ctrl_never_bypasses_over_tcp();
     test_engine_wiring();
+    test_default_qp_timeout();
     std::printf("PASS: test_ring4_hardening_host\n");
     return 0;
 }

@@ -43,7 +43,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 4. Add the Sparknet variables to `DS41_ENV` in `cluster.conf`. Keep the array on one line, because the launcher rejects multi-line arrays:
 
    ```bash
-   DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_SPARKNET_MAP=/path/to/nodes-ring4.local.json SPARKNET_ROCE_PROXY_CPU=fast SPARKNET_ROCE_QP_TIMEOUT=10)
+   DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_SPARKNET_MAP=/path/to/nodes-ring4.local.json SPARKNET_ROCE_PROXY_CPU=fast)
    ```
 
 5. Launch with `scripts/cluster_start.sh --config cluster.conf`.
@@ -69,7 +69,7 @@ Only `DS41_SPARKNET_MAP` is required.
 | `DS41_SPARKNET_TOPOLOGY` | Auto-detected | `ring4`, or `direct`/`switched` if the map has routes to all three peers. `mesh4` (forwarding by the NIC) is not supported |
 | `DS41_SPARKNET_SINGLE_LANE_MAX_BYTES` | `24576` | Single-lane threshold for host collectives, up to `1048576`. Must match on all ranks |
 | `SPARKNET_ROCE_PROXY_CPU` | Host thread not pinned | Set it to `fast`: the host thread gets its own fast core. The relay thread already defaults to `fast` when the variable is unset |
-| `SPARKNET_ROCE_QP_TIMEOUT` | `14` | Queue pair timeout as a power of two. `10` (about 4&nbsp;ms) recovers faster from a lost packet |
+| `SPARKNET_ROCE_QP_TIMEOUT` | `14` | Queue pair timeout as a power of two. Leave it at `14`: with `10`, which this page recommended before, a short pause of the network can stop the engine |
 | `SPARKNET_ROCE_HOST_WAKE` | `1` on safe builds; forced `0` on `ring4` with `sparknet >= v0.9.0` | The host thread sleeps after 0.5&nbsp;s without work, which keeps an idle node cool. It stays awake while tokens are generated, so this costs nothing per step. On `ring4` with `sparknet >= v0.9.0`, `ds41-fast` forces `host_wake=0` before `roce_mesh_create()` and re-asserts it after `roce_mesh_start()` and `roce_start()` so the relay thread cannot oversleep. The relay then polls every ≤3&nbsp;ms when idle |
 | `DS41_RDMA_TRAFFIC_CLASS`, `SPARKNET_ROCE_TRAFFIC_CLASS` | `0` | Leave at `0`. Direct cables need no PFC or ECN; the value `106` is for switches. The second variable wins if both are set |
 

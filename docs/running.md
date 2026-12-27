@@ -241,7 +241,7 @@ The [published TP=4 numbers](tp4.md#results) use the [CUDA 13.5.79 build](#optio
 
 ```bash
 # Keep the array on one line. Fast-stack flags are now built-in C++/Rust defaults.
-DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000)
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_ROCE_QP_TIMEOUT=14)
 # With the CUDA 13.5.79 build, also set these two (same paths on all nodes).
 # DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 or 13.1.1.3 (/usr/local/cuda-13.0/lib64).
 DS41_CUDA_LIB_DIR=/path/to/cuda-13.5/lib64
@@ -575,6 +575,12 @@ scripts/cluster_start.sh --config cluster.conf
 ```
 
 `cluster_start.sh` alone refuses with `already running`. If the error comes back, check the drive or the cable that the log names before you go on.
+
+#### Two to four Sparks: set a longer network limit
+
+From v0.6.0 to v0.19.0, a short pause of the network between the Sparks could stop the engine, even with good cables. Requests then get an error, and `/health` answers 503 until you start the server again. The log of v0.19.0 has, for example, `first fault: timeout (5)` on some nodes and `first fault: transport failed (3)` on another. The network card gave up too soon. With a limit of `14` it keeps trying several times longer.
+
+Add `DS41_ROCE_QP_TIMEOUT=14` to the `DS41_ENV=(...)` line of your `cluster.conf` and start the server again. The example files already have it. With sparknet, as on a [ring of four Sparks](switchless-ring.md), remove `SPARKNET_ROCE_QP_TIMEOUT=10` from that line instead.
 
 ## Qualify and measure
 

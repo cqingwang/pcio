@@ -21,7 +21,7 @@ DS41_PREBOOT_COMPACT=1
 
 # Operational TP4 overrides (see docs/tuning.md for built-in defaults and advanced knobs).
 # Keep the array on one line.
-DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000)
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_ROCE_QP_TIMEOUT=14)
 
 # The fast decode, prefill, VMM KV, concurrent decode, mixed prefill/decode, C1 adaptive
 # depth/PLD, LM-head PDL, batched KV snapshot, shared-prefix and prefill-order features of

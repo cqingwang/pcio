@@ -952,6 +952,12 @@ class LauncherTests(unittest.TestCase):
         stop_cfg_out = self.invoke(script=STOP, config=combined_cfg)
         self.assertEqual(stop_cfg_out.count("acquire "), 4)
 
+    def test_examples_set_the_network_limit(self):
+        # Up to v0.19.0 the built-in limit is 10 (4 ms), which a short pause of a peer exceeds.
+        for example, nodes in ((EXAMPLE2, 2), (EXAMPLE3, 3), (EXAMPLE, 4)):
+            out = self.invoke(config=example.read_text())
+            self.assertEqual(out.count("DS41_ROCE_QP_TIMEOUT=14 "), nodes, example.name)
+
     def test_two_node_config_and_dry_run(self):
         for config in ("DS41_HOSTS=(spark-01 spark-02)\n", EXAMPLE2.read_text()):
             out = self.invoke("--port", "8200", config=config)

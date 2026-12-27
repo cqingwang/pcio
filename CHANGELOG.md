@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed, two to four Sparks:** a short pause of the network between the Sparks could stop the engine. The network card now keeps trying for longer. With v0.19.0, add `DS41_ROCE_QP_TIMEOUT=14` to `DS41_ENV` in your `cluster.conf` and start again. With sparknet, as on a ring of four Sparks, remove `SPARKNET_ROCE_QP_TIMEOUT=10` instead ([details](docs/running.md#two-to-four-sparks-set-a-longer-network-limit)).
+
 ## v0.19.0 — 2026-12-25
 
 Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The model is larger than their memory, so the most used experts stay in RAM and the engine reads the others from the SSD. The weights are the original ones. Two Sparks need one QSFP cable and no switch, one Spark needs no network.
