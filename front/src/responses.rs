@@ -268,8 +268,12 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
                         ));
                     }
                 }
-                if field(&value, "verbosity").is_some_and(|v| v.as_str() != Some("medium")) {
-                    return Err(unsupported("text.verbosity", "Only the default verbosity 'medium' is supported"));
+                if let Some(v) = field(&value, "verbosity") {
+                    match v.as_str() {
+                        Some("medium") => {}
+                        Some(_) => r.ignored.push("text.verbosity".to_string()),
+                        None => return Err(invalid("text.verbosity", "Expected a string")),
+                    }
                 }
             }
             "tools" => r.tools = value,

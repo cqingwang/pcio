@@ -368,7 +368,6 @@ fn unsupported_parameters_are_rejected_by_name() {
         (r#""include":["message.output_text.logprobs"]"#, "include"),
         (r#""service_tier":"priority""#, "service_tier"),
         (r#""text":{"format":{"type":"json_schema","name":"n","schema":{"type":"string","pattern":"^[a-z]+$"}}}"#, "text.format"),
-        (r#""text":{"verbosity":"low"}"#, "text.verbosity"),
         (r#""stream_options":{"include_obfuscation":true}"#, "stream_options.include_obfuscation"),
         (r#""reasoning":{"effort":"extreme"}"#, "reasoning.effort"),
         (r#""max_output_tokens":0"#, "max_output_tokens"),
@@ -415,6 +414,38 @@ fn ignored_parameters_are_stated_and_not_echoed() {
         ds41.get("ignored_parameters").unwrap().to_json_string(),
         r#"["user","prompt_cache_key","include[reasoning.encrypted_content]","reasoning.summary"]"#
     );
+}
+
+#[test]
+fn text_verbosity_is_accepted_and_reported_ignored() {
+    let b = Backend::new(&[("a", 1), ("b", 1), ("c", 1)]);
+    let st = new_store();
+    for verbosity in ["low", "high", "spark"] {
+        let v = post(
+            &b,
+            &st,
+            &format!(r#"{{"input":"x","text":{{"verbosity":"{verbosity}"}}}}"#),
+        );
+        let ignored = v
+            .get("ds41")
+            .unwrap()
+            .get("ignored_parameters")
+            .unwrap()
+            .to_json_string();
+        assert!(
+            ignored.contains("\"text.verbosity\""),
+            "verbosity={verbosity} ignored={ignored}"
+        );
+    }
+    let (status, v) = call(
+        &b,
+        &st,
+        "POST",
+        ROUTE,
+        r#"{"input":"x","text":{"verbosity":1}}"#,
+    );
+    assert!(status.contains("400"), "{status}: {}", v.to_json_string());
+    assert_eq!(text(v.get("error").unwrap(), "param"), "text.verbosity");
 }
 
 #[test]

@@ -479,8 +479,8 @@ As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one reque
 
 | Handling | Parameters |
 | :--- | :--- |
-| Rejected with HTTP `400` and the parameter name | `background`, `conversation`, `prompt`, `max_tool_calls`, `context_management`, `truncation: "auto"`, `text.format` other than `text`, `text.verbosity` other than `medium`, log probabilities, `service_tier` other than `auto` or `default`, hosted tools such as `web_search`, `allowed_tools`, `item_reference` and file inputs, `file_id`, and any unknown parameter |
-| No effect; listed in `ds41.ignored_parameters` | `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `client_metadata`, `reasoning.summary`, `include: ["reasoning.encrypted_content"]`, a tool's `strict`, image `detail` |
+| Rejected with HTTP `400` and the parameter name | `background`, `conversation`, `prompt`, `max_tool_calls`, `context_management`, `truncation: "auto"`, `text.format` other than `text`, log probabilities, `service_tier` other than `auto` or `default`, hosted tools such as `web_search`, `allowed_tools`, `item_reference` and file inputs, `file_id`, and any unknown parameter |
+| No effect; listed in `ds41.ignored_parameters` | `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `client_metadata`, `text.verbosity` (any string; only the default `medium` is silent), `reasoning.summary`, `include: ["reasoning.encrypted_content"]`, a tool's `strict`, image `detail` |
 | Given to the model as an instruction, not enforced; listed in `ds41.advisory_parameters` | `tool_choice` `required` or a named tool, a custom tool's grammar |
 
 The `ds41` object in every response also has the effective `reasoning_effort`. `POST /v1/responses/{id}/cancel` returns an error because there is no background mode; close the connection to cancel.
