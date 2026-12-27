@@ -27,6 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-url", default="http://127.0.0.1:8888")
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--glp-model", default="")
     args = parser.parse_args(argv)
     base = args.base_url.rstrip("/")
     auth = {"Authorization": f"Bearer {args.api_key}"}
@@ -46,24 +47,41 @@ def main(argv: list[str] | None = None) -> int:
     models = [item.get("id") for item in json.loads(raw).get("data", [])]
     if args.model not in models:
         raise SystemExit(f"/v1/models missing {args.model}: {models}")
-    body = {
+    smoke_models = [args.model]
+    if args.glp_model:
+        if args.glp_model not in models:
+            raise SystemExit(f"/v1/models missing GLP model {args.glp_model}: {models}")
+        smoke_models.append(args.glp_model)
+    reply_lens: dict[str, int] = {}
+    for model in smoke_models:
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply with OK only."}],
+            "max_tokens": 16,
+            "temperature": 0,
+        }
+        status, raw = _request(f"{base}/v1/chat/completions", method="POST", headers=auth, body=body)
+        if status != 200:
+            raise SystemExit(f"/v1/chat/completions ({model}) expected 200, got {status}: {raw[:300]!r}")
+        payload = json.loads(raw)
+        choices = payload.get("choices") or []
+        if not choices:
+            raise SystemExit(f"chat completion ({model}) returned no choices")
+        message = choices[0].get("message") or {}
+        text = (message.get("content") or message.get("reasoning_content") or "").strip()
+        if not text:
+            raise SystemExit(f"chat completion ({model}) returned empty content")
+        reply_lens[model] = len(text)
+    result = {
+        "ok": True,
         "model": args.model,
-        "messages": [{"role": "user", "content": "Reply with OK only."}],
-        "max_tokens": 16,
-        "temperature": 0,
+        "models": models,
+        "reply_len": reply_lens[args.model],
     }
-    status, raw = _request(f"{base}/v1/chat/completions", method="POST", headers=auth, body=body)
-    if status != 200:
-        raise SystemExit(f"/v1/chat/completions expected 200, got {status}: {raw[:300]!r}")
-    payload = json.loads(raw)
-    choices = payload.get("choices") or []
-    if not choices:
-        raise SystemExit("chat completion returned no choices")
-    message = choices[0].get("message") or {}
-    text = (message.get("content") or message.get("reasoning_content") or "").strip()
-    if not text:
-        raise SystemExit("chat completion returned empty content")
-    print(json.dumps({"ok": True, "model": args.model, "models": models, "reply_len": len(text)}))
+    if args.glp_model:
+        result["glp_model"] = args.glp_model
+        result["glp_reply_len"] = reply_lens[args.glp_model]
+    print(json.dumps(result))
     return 0
 
 

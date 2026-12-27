@@ -5,17 +5,21 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SPARK="$(cd "$ROOT/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT/.env.pcio}"
+RUNTIME_ASSETS="${RUNTIME_ASSETS:-/opt/runtime_assets/pcio}"
 
-die() { echo "ERROR: $*" >&2; exit 1; }
 info() { echo "[+] $*"; }
 
-[ -f "$ENV_FILE" ] || die "missing managed env: $ENV_FILE"
-set -a
-# shellcheck disable=SC1090
-source "$ENV_FILE"
-set +a
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+else
+  # .env.pcio 是 deploy.sh start 生成的受管输出，sync_to.sh 不保留未跟踪文件；
+  # stop 不能因此跳过 native 进程清理。停服只依赖固定运行时资产路径。
+  info "managed env not found: $ENV_FILE; using runtime defaults (RUNTIME_ASSETS=$RUNTIME_ASSETS)"
+fi
 
-RUNTIME_ASSETS="${RUNTIME_ASSETS:-/opt/runtime_assets/pcio}"
 gw_pidfile="$RUNTIME_ASSETS/run/gateway.pid"
 if [ -f "$gw_pidfile" ]; then
   gw_pid="$(cat "$gw_pidfile" 2>/dev/null || true)"

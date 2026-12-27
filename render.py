@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -91,6 +92,81 @@ def _parse_api_url(raw: str) -> tuple[str, int]:
     if not match:
         raise RecipeError(f"engines.pcio.api_url must be http://0.0.0.0:<port>/v1/models: {raw}")
     return match.group(1), int(match.group(2))
+
+
+GGUF_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.gguf")
+
+
+def _glp_projection(platform: dict, served: str) -> dict:
+    """Validate the site GLP block and project it to cluster.conf settings.
+
+    ``platform.glp.enabled: false`` (or an absent block) is the explicit stock
+    opt-out: no DS41_GLP_* setting is rendered and no GLP kernel runs. When
+    enabled, every field is locked fail-closed before a single line is written.
+    """
+    raw = platform.get("glp")
+    if raw is None:
+        return {"enabled": False}
+    if not isinstance(raw, dict):
+        raise RecipeError("pcio site profile platform.glp must be a mapping")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise RecipeError("pcio site profile platform.glp.enabled must be true or false")
+    if not enabled:
+        return {"enabled": False}
+
+    file_name = str(raw.get("file", "")).strip()
+    if not GGUF_NAME_RE.fullmatch(file_name):
+        raise RecipeError(
+            "pcio site profile platform.glp.file must be a plain .gguf file name: "
+            f"{file_name or '<empty>'}"
+        )
+    sha256 = _sha256_field(raw.get("sha256"), "pcio site profile platform.glp.sha256")
+    alpha_raw = raw.get("alpha")
+    if isinstance(alpha_raw, bool) or not isinstance(alpha_raw, (int, float)):
+        raise RecipeError("pcio site profile platform.glp.alpha must be a number")
+    alpha = float(alpha_raw)
+    if not math.isfinite(alpha) or not 0.0 < alpha <= 8.0:
+        raise RecipeError(
+            f"pcio site profile platform.glp.alpha must be in (0.0, 8.0], got {alpha_raw!r}"
+        )
+    dual_model = raw.get("dual_model", True)
+    if not isinstance(dual_model, bool):
+        raise RecipeError("pcio site profile platform.glp.dual_model must be true or false")
+    model_name = str(raw.get("model_name", "")).strip()
+    if model_name and not dual_model:
+        raise RecipeError("pcio site profile platform.glp.model_name requires dual_model: true")
+    if dual_model:
+        if not model_name:
+            raise RecipeError("pcio site profile platform.glp.model_name is required with dual_model: true")
+        if model_name.startswith("--") or any(ch.isspace() for ch in model_name):
+            raise RecipeError(
+                f"pcio site profile platform.glp.model_name is not a valid model id: {model_name!r}"
+            )
+        if model_name == served:
+            raise RecipeError("pcio site profile platform.glp.model_name must differ from the stock model name")
+    return {
+        "enabled": True,
+        "file": file_name,
+        "path": f"{platform['runtime_assets']}/glp/{file_name}",
+        "sha256": sha256,
+        "alpha": alpha,
+        "alpha_value": format(alpha, ".10g"),
+        "dual_model": dual_model,
+        "model_name": model_name if dual_model else "",
+    }
+
+
+def _glp_cluster_lines(glp: dict) -> list[str]:
+    if not glp.get("enabled"):
+        return []
+    lines = [
+        f"DS41_GLP_FILE={glp['path']}",
+        f"DS41_GLP_ALPHA={glp['alpha_value']}",
+    ]
+    if glp["dual_model"]:
+        lines += ["DS41_GLP_DUAL_MODEL=1", f"DS41_GLP_MODEL_NAME={glp['model_name']}"]
+    return lines
 
 
 def render_all(config_path: Path) -> tuple[list[dict], str, dict]:
@@ -183,6 +259,7 @@ def render_all(config_path: Path) -> tuple[list[dict], str, dict]:
     memory = platform.get("memory") or {}
     kv_policy = platform.get("kv_policy") or {}
     engine_env = platform.get("engine_env") or {}
+    glp = _glp_projection(platform, served)
     engram_cache_mib = int(memory.get("engram_cache_mib", 8192))
     min_free_mib = int(memory.get("min_free_mib", 3072))
     preboot_compact = int(memory.get("preboot_compact", 0))
@@ -262,12 +339,14 @@ def render_all(config_path: Path) -> tuple[list[dict], str, dict]:
             f"DS41_RUN_DIR={platform['run_dir']}",
             "DS41_ENV=(" + " ".join(env_tokens) + ")",
             f"DS41_EXTRA_ARGS=(--model-name {served})",
+            *_glp_cluster_lines(glp),
             "",
         ]
     )
     units = []
     for rank, node in enumerate(order):
         record = topology[node]
+        public_glp = {k: v for k, v in glp.items() if k != "alpha_value"}
         units.append(
             {
                 "schema_version": 1,
@@ -282,6 +361,7 @@ def render_all(config_path: Path) -> tuple[list[dict], str, dict]:
                     "inner_port": int(platform["inner_port"]),
                     "api_key": api_key,
                     "served_model_name": served,
+                    "glp": public_glp,
                 },
                 "sizing": {
                     "max_request": max_request,
@@ -317,6 +397,10 @@ def render_all(config_path: Path) -> tuple[list[dict], str, dict]:
                     "DS41_SPARKNET_MAP": platform["ring_map"],
                     "DS41_PREBOOT_COMPACT": str(preboot_compact),
                     "DS41_VERIFY_ENGRAM": str(verify_engram),
+                    "DS41_GLP_FILE": glp.get("path", ""),
+                    "DS41_GLP_ALPHA": glp.get("alpha_value", ""),
+                    "DS41_GLP_DUAL_MODEL": "1" if glp.get("dual_model") else "",
+                    "DS41_GLP_MODEL_NAME": glp.get("model_name", ""),
                 },
             }
         )
@@ -364,6 +448,9 @@ def main() -> int:
                     "head": units[0]["node"],
                     "api": units[0]["api"]["url"],
                     "served_model_name": units[0]["api"]["served_model_name"],
+                    "glp_enabled": units[0]["api"]["glp"]["enabled"],
+                    "glp_model_name": units[0]["api"]["glp"].get("model_name", ""),
+                    "glp_alpha": units[0]["api"]["glp"].get("alpha"),
                     "max_request": units[0]["sizing"]["max_request"],
                     "max_token": units[0]["sizing"]["max_token"],
                     "kv_tokens": units[0]["sizing"]["kv_tokens"],

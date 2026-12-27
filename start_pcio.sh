@@ -33,6 +33,7 @@ chmod 700 "$RUNTIME_ASSETS/run"
 info "rendering pcio site configuration from $SPARK/config.yaml"
 python3 "$ROOT/render.py" --config "$SPARK/config.yaml" --mode render --output "$RUNTIME_ASSETS/rendered" >/dev/null
 install -m 600 "$RUNTIME_ASSETS/rendered/nodes-ring4.local.json" "$SPARKNET_MAP_PATH"
+GLP_MODEL_NAME="$(sed -n 's/^DS41_GLP_MODEL_NAME=//p' "$RUNTIME_ASSETS/rendered/cluster.conf" | tail -n 1)"
 
 info "staging sparknet node map to workers"
 for target in $WORKER_SSH_TARGETS; do
@@ -94,10 +95,14 @@ if [ "$ready" != 1 ]; then
   die "pcio gateway did not become healthy on :$PORT"
 fi
 
-if ! python3 "$ROOT/api_check.py" --base-url "http://127.0.0.1:$PORT" --api-key "$API_KEY" --model "$SERVED_MODEL_NAME"; then
+api_check_args=(--base-url "http://127.0.0.1:$PORT" --api-key "$API_KEY" --model "$SERVED_MODEL_NAME")
+if [ -n "$GLP_MODEL_NAME" ]; then
+  api_check_args+=(--glp-model "$GLP_MODEL_NAME")
+fi
+if ! python3 "$ROOT/api_check.py" "${api_check_args[@]}"; then
   kill "$gw_pid" 2>/dev/null || true
   rm -f "$RUNTIME_ASSETS/run/gateway.pid"
   bash "$ROOT/scripts/cluster_stop.sh" --config "$RUNTIME_ASSETS/rendered/cluster.conf" >/dev/null 2>&1 || true
   die "pcio API smoke check failed; rolled back pcio only"
 fi
-echo "pcio ready on $PORT (served_model_name=$SERVED_MODEL_NAME, max_request=$MAX_REQUEST, max_token=$MAX_TOKEN)"
+echo "pcio ready on $PORT (served_model_name=$SERVED_MODEL_NAME${GLP_MODEL_NAME:+, glp_model_name=$GLP_MODEL_NAME}, max_request=$MAX_REQUEST, max_token=$MAX_TOKEN)"

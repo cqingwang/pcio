@@ -48,6 +48,17 @@
       "DS41_RING_PREFILL_RS": "1",
       "SPARKNET_ROCE_PROXY_CPU": "fast",
       "SPARKNET_ROCE_QP_TIMEOUT": "10"
+    },
+    "glp": {
+      "enabled": true,
+      "repo": "Mike7jaz/DeepSeek-V4.1-Flash-1214-abliterated-cyber-GLP-27-L11-37-a0.65",
+      "revision": "4d8d09c267aa3c008faecc106bb912ae78eeb9a4",
+      "file": "glp.deepseek-v41-flash-1214-GLP-27-L11-37-a0.65.gguf",
+      "sha256": "sha256:d2a32d3f5f397003cea9d89ddafeb48cbc82a4f4b2a6fd0bff6d61ef0d875243",
+      "alpha": 0.65,
+      "dual_model": true,
+      "model_name": "deepseek-v4.1-flash-weightless",
+      "notes": "与 christop 1214 站点相同的 GLP-27 spec-v3 向量（hc_fold_pre_engram，L11-37，alpha 0.65）；pcio 默认以 --glp + --glp-dual-model 同时服务 stock 与 weightless，DS41_GLP_FILE 固定为 /opt/runtime_assets/pcio/glp/<file>，四机必须同路径同 SHA-256。"
     }
   }
 }
