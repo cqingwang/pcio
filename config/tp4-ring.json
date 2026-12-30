@@ -41,6 +41,7 @@
     },
     "engine_env": {
       "DS41_SPEC_K": "5",
+      "DS41_PAGE_KINDS": "0",
       "DS41_DRIVER_BURST_CAP_US": "12000",
       "DS41_RING_DIRECT": "1",
       "DS41_RING_ZERO_COPY": "1",

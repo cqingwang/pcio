@@ -296,6 +296,7 @@ def render_all(config_path: Path) -> tuple[list[dict], str, dict]:
         "DS41_RING_ZERO_COPY",
         "DS41_RING_PREFILL_AG",
         "DS41_RING_PREFILL_RS",
+        "DS41_PAGE_KINDS",
     ):
         if str(engine_env.get(key, "")).strip():
             env_tokens.append(f"{key}={str(engine_env[key]).strip()}")
