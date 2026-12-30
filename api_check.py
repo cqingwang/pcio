@@ -28,6 +28,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--glp-model", default="")
+    parser.add_argument(
+        "--extra-model",
+        action="append",
+        default=[],
+        help="additional model id to smoke test (repeatable)",
+    )
     args = parser.parse_args(argv)
     base = args.base_url.rstrip("/")
     auth = {"Authorization": f"Bearer {args.api_key}"}
@@ -52,6 +58,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.glp_model not in models:
             raise SystemExit(f"/v1/models missing GLP model {args.glp_model}: {models}")
         smoke_models.append(args.glp_model)
+    extra_models = [m for m in args.extra_model if m and m not in smoke_models]
+    for model in extra_models:
+        if model not in models:
+            raise SystemExit(f"/v1/models missing extra model {model}: {models}")
+        smoke_models.append(model)
     reply_lens: dict[str, int] = {}
     for model in smoke_models:
         body = {
@@ -81,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.glp_model:
         result["glp_model"] = args.glp_model
         result["glp_reply_len"] = reply_lens[args.glp_model]
+    if extra_models:
+        result["extra_models"] = {model: reply_lens[model] for model in extra_models}
     print(json.dumps(result))
     return 0
 
