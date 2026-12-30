@@ -25,7 +25,9 @@ struct VisionJobGpu {
             ds41::vision_job::JobTable::fail(j, DS41_ERR_OOM_FLOOR);
             return false;
         }
-        return engine->vision_encoder.begin_units(j.id, j.plan, err);
+        if (engine->vision_encoder.begin_units(j.id, j.plan, err)) return true;
+        if (engine->vision_encoder.last_alloc_oom()) ds41::vision_job::JobTable::fail(j, DS41_ERR_OOM_FLOOR);
+        return false;
     }
     bool run(ds41::vision_job::Job& j, const ds41::vision_job::Ticket& t, std::string* err) {
         return engine->vision_encoder.run_unit(t, j.patches.get(), stream, ds41::vision::VisionConfig1214{}, err);

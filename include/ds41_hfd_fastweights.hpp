@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_hfd_fastweights.hpp — Pass 15N: HFD-1214
+// include/ds41_hfd_fastweights.hpp — HFD-1214
 //   Hippocampal Fast-Weights & Dopaminergic Predictive-Coding Online
 //   Distillation (Host Control, Slot Lifecycle, Config, & Exact CPU Reference)
 //
@@ -54,7 +54,7 @@ static constexpr int32_t kRankHigh               = 32;    // C1..C8 (2.07 MB/slo
 static constexpr int32_t kRankLow                = 16;    // C9..C16 (1.03 MB/slot)
 static constexpr int32_t kMaxRank                = 32;
 static constexpr int32_t kMaxVerifiedRowsPerStep = 8;     // matches kMaxSpecK = 8
-static constexpr int32_t kMaxSlots               = 64;    // matches ds41::kMaxSlots
+static constexpr int32_t kMaxSlots               = 128;   // matches ds41::kMaxSlots
 static constexpr float   kMaxDeltaLogitHardCap   = 3.0f;  // strict safety cap |delta_L| <= 3.0
 
 // Deterministic SplitMix64 salts for zero-weight orthogonal key projection

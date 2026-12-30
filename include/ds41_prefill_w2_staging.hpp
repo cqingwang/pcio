@@ -24,6 +24,18 @@ DS41_PP_HD constexpr int tile_row(int work, int siblings) noexcept {
            siblings == 1 ? work : work / siblings;
 }
 
+// Up to eight M tiles of one expert, four columns at a time. Keep the
+// expert order for each column so a ticket never waits on a later job.
+DS41_PP_HD constexpr void block_w2(int rows, int& moff, int& col) noexcept {
+    const int base = moff / 1024 * 1024;
+    const int left = (rows - base + 127) / 128;
+    const int height = left < 8 ? left : 8;
+    const int group = (moff - base) / 128 * 5 + col / 4;
+    const int band = height == 8 ? group / 8 : group / height;
+    moff = base + (group - band * height) * 128;
+    col = band * 4 + col % 4;
+}
+
 // Only the shared projection is independent of the TX descriptor. B0 can
 // wait for the A tail and B1 for its deferred drains. From band 3 on, a
 // reservation recycles a slot from this half and can trail a lag-1 RX.

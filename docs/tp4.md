@@ -32,6 +32,15 @@ Leave `DS41_RDMA_TRAFFIC_CLASS` at `0` unless your switch is set up for lossless
 
 Then follow [From Hugging Face to the first request](running.md#from-hugging-face-to-the-first-request) with `WORLD=4`.
 
+### Pictures behind a switch
+
+On a switchless ring, pictures use the cables. **Behind a switch they still go over TCP** to the addresses in `DS41_PEERS`, and so does the part of the prompt with the picture. If that network is slow, for example Wi-Fi, running answers wait, and a delay of more than 30&nbsp;s stops the engine. Two ways out:
+
+- use addresses on the 200G network in `DS41_PEERS`, or
+- send pictures over RDMA, on all four Sparks. Add `DS41_VISION_ROCE_BCAST=1` **inside** the parentheses of your `DS41_ENV=( ... )` in `cluster.conf`. A second `DS41_ENV=` line would replace all your other settings.
+
+It is off by default because it has not been run on four Sparks behind a switch yet. On two and three Sparks and on a ring of four the same way is the default and tested.
+
 ## Results
 
 **v0.15.0, measured on 2026-12-22** on four DGX Sparks behind a 200G switch: default settings, no `DS41_ENV` overrides, CUDA 13.5.79 build with `libcublasLt` 13.11.0.59, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz.

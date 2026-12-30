@@ -1,13 +1,13 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w1w3_warp_tma.cuh — Pass 16A Lossless (0-ULP)
+// include/ds41_prefill_w1w3_warp_tma.cuh — Lossless (0-ULP)
 //   3-Stage 90.9 KiB SMEM Expert-Local Prefill MoE W1W3 Kernel
 //   + Partitioned [A | B] CSR Kernels for Hybrid 16K W1W3 / Split 8K+8K W2
 //   (Blackwell GB10 sm_121a)
 //
 // Included inside `namespace ds41::runtime { namespace { ... } }` from
 // `src/ds41_tp4_runtime.cu` (right after `ds41_prefill_ldmatrix_moe.cuh`),
-// or standalone inside `tests/test_p16a_w1w3_gpu.cu`.
+// or standalone inside `tests/test_w1w3_kernels_gpu.cu`.
 //
 // GB10 sm_121a Silicon-Verified Microarchitecture (100% 0-ULP bit-exact):
 //   1. 3-stage unrolled-by-3 `cp.async` pipeline (`cp.async.wait_group 1` in
@@ -216,7 +216,7 @@ __global__ void rt_moe_pack_csr_scatter_ab_kernel(
     }
 }
 
-// Pass 21B: Zero-Unpack Direct `moe_ag_buf` Partitioned [A | B] CSR Histogram & Scatter!
+// Zero-Unpack Direct `moe_ag_buf` Partitioned [A | B] CSR Histogram & Scatter!
 // Reads `eids` (`+5280`) and `rw` (`+5304`) directly from packed `moe_ag_buf [M, 5328]`
 // with exact 0-ULP bit-identical block partitioning and scatter order.
 __global__ void rt_moe_pack_csr_hist_ab_packed_kernel(
@@ -246,8 +246,8 @@ __global__ void rt_moe_pack_csr_hist_ab_packed_kernel(
         const int tok = i / ds41::kTopK;
         const int slot = i - tok * ds41::kTopK;
         const int32_t* ep = reinterpret_cast<const int32_t*>(ag_a + static_cast<size_t>(tok) * row_bytes + eids_off);
-        const int e = __ldg(ep + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_a[e], 1);
+        bool ok;
+        atomicAdd(&sm_a[ds41::router_guard::ring_row_expert(ep, tok, slot, ok)], 1);
     }
 
     const int chunk_b = (n_pairs_b + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
@@ -257,8 +257,8 @@ __global__ void rt_moe_pack_csr_hist_ab_packed_kernel(
         const int tok = i / ds41::kTopK;
         const int slot = i - tok * ds41::kTopK;
         const int32_t* ep = reinterpret_cast<const int32_t*>(ag_b + static_cast<size_t>(tok) * row_bytes + eids_off);
-        const int e = __ldg(ep + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_b[e], 1);
+        bool ok;
+        atomicAdd(&sm_b[ds41::router_guard::ring_row_expert(ep, tok, slot, ok)], 1);
     }
     __syncthreads();
 
@@ -301,14 +301,13 @@ __global__ void rt_moe_pack_csr_scatter_ab_packed_kernel(
         const int tok = i / ds41::kTopK;
         const int slot = i - tok * ds41::kTopK;
         const uint8_t* row_p = ag_a + static_cast<size_t>(tok) * row_bytes;
-        const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) {
-            const int dst = atomicAdd(&sm_cur_a[e], 1);
-            expert_rows[dst] = tok;
-            pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
-            if (tok_to_pairs) tok_to_pairs[i] = dst;
-            if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
-        }
+        bool ok;
+        const int e = ds41::router_guard::ring_row_expert(reinterpret_cast<const int32_t*>(row_p + eids_off), tok, slot, ok);
+        const int dst = atomicAdd(&sm_cur_a[e], 1);
+        expert_rows[dst] = tok;
+        pair_rw[dst] = ok ? __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot) : 0.0f;
+        if (tok_to_pairs) tok_to_pairs[i] = dst;
+        if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
     }
 
     const int chunk_b = (n_pairs_b + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
@@ -318,14 +317,13 @@ __global__ void rt_moe_pack_csr_scatter_ab_packed_kernel(
         const int tok_b = i / ds41::kTopK;
         const int slot = i - tok_b * ds41::kTopK;
         const uint8_t* row_p = ag_b + static_cast<size_t>(tok_b) * row_bytes;
-        const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
-        if (e >= 0 && e < ds41::kNumRoutedExperts) {
-            const int dst = atomicAdd(&sm_cur_b[e], 1);
-            expert_rows[dst] = tok_offset_b + tok_b;
-            pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
-            if (tok_to_pairs) tok_to_pairs[n_pairs_a + i] = dst;
-            if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
-        }
+        bool ok;
+        const int e = ds41::router_guard::ring_row_expert(reinterpret_cast<const int32_t*>(row_p + eids_off), tok_b, slot, ok);
+        const int dst = atomicAdd(&sm_cur_b[e], 1);
+        expert_rows[dst] = tok_offset_b + tok_b;
+        pair_rw[dst] = ok ? __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot) : 0.0f;
+        if (tok_to_pairs) tok_to_pairs[n_pairs_a + i] = dst;
+        if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
     }
 }
 
@@ -361,8 +359,8 @@ __global__ void rt_moe_pack_csr_hist_ab4_packed_kernel(
             const int tok = i / ds41::kTopK;
             const int slot = i - tok * ds41::kTopK;
             const int32_t* ep = reinterpret_cast<const int32_t*>(ag + static_cast<size_t>(tok) * row_bytes + eids_off);
-            const int e = __ldg(ep + slot);
-            if (e >= 0 && e < ds41::kNumRoutedExperts) atomicAdd(&sm_cnt[h][e], 1);
+            bool ok;
+            atomicAdd(&sm_cnt[h][ds41::router_guard::ring_row_expert(ep, tok, slot, ok)], 1);
         }
     };
     count_half(0, ag_a1, n_pairs_a1);
@@ -416,13 +414,12 @@ __global__ void rt_moe_pack_csr_scatter_ab4_packed_kernel(
             const int tok = i / ds41::kTopK;
             const int slot = i - tok * ds41::kTopK;
             const uint8_t* row_p = ag + static_cast<size_t>(tok) * row_bytes;
-            const int e = __ldg(reinterpret_cast<const int32_t*>(row_p + eids_off) + slot);
-            if (e >= 0 && e < ds41::kNumRoutedExperts) {
-                const int dst = atomicAdd(&sm_cur[h][e], 1);
-                expert_rows[dst] = tok_off + tok;
-                pair_rw[dst] = __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot);
-                if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
-            }
+            bool ok;
+            const int e = ds41::router_guard::ring_row_expert(reinterpret_cast<const int32_t*>(row_p + eids_off), tok, slot, ok);
+            const int dst = atomicAdd(&sm_cur[h][e], 1);
+            expert_rows[dst] = tok_off + tok;
+            pair_rw[dst] = ok ? __ldg(reinterpret_cast<const float*>(row_p + rw_off) + slot) : 0.0f;
+            if (pair_slot) pair_slot[dst] = static_cast<uint8_t>(slot);
         }
     };
     scatter_half(0, ag_a1, n_pairs_a1, tok_off_a1);
@@ -458,7 +455,7 @@ __global__ void rt_moe_build_tiles_range_kernel(
 }
 
 // ============================================================================
-// Pass 16A: 3-Stage Unrolled-by-3 90.9 KiB SMEM Expert-Local W1W3 Kernel
+// 3-Stage Unrolled-by-3 90.9 KiB SMEM Expert-Local W1W3 Kernel
 //   `rt_prefill_moe_w1w3_p16a_kernel<M_TILE, PERSISTENT>`
 //
 //   - `PERSISTENT = false` (default, silicon-fastest on GB10):

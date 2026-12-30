@@ -1,6 +1,7 @@
 // tests/test_m192_fast_gpu.cu — DS41_DECODE_M192_FAST on one GB10 (no NIC, no model pack)
 //
 //   make test-m192-fast-gpu
+//   make test-mid-conc-gpu    draft logits and target draws across row counts
 //   build/test_m192_fast_gpu [attn] [engram] [shared] [router] [w1w3] [head] [step]    default: all
 //
 // For M = 65, 80, 96, 128, 129, 144, 160, 191 and 192, what a decode pass launches with mask 0 against
@@ -33,6 +34,8 @@
 //
 // Exit code: 0 all bytes equal, 1 a mismatch, 2 no GB10 or a CUDA error. Speed is only printed.
 #include "../src/ds41_tp4_runtime.cu"
+#include "ds41_profiled_budget.hpp"
+#include "ds41_spec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -650,6 +653,84 @@ struct Head {
     }
 };
 
+void check_mid_conc() {
+    Head h;
+    constexpr int V = Head::V;
+    const auto* w = reinterpret_cast<const int8_t*>(bytes(h.mem, size_t(V) * H, 31, 0));
+    const auto* scale = h.mem.upload(std::vector<float>(V, 0.001f));
+    auto draft = [&](int m, int chunk) {
+        GPU(cudaMemsetAsync(h.logits, chunk, size_t(m) * V * sizeof(float), S));
+        for (int i = 0; i < m; i += chunk) {
+            require(dspark_int8::launch_dspark_int8_head(h.x + i * H, w, scale, h.logits + i * V,
+                    std::min(chunk, m - i), V, H, S), "draft head", m);
+            GPU(cudaGetLastError());
+        }
+        return host(h.logits, size_t(m) * V);
+    };
+    for (int c : {22, 24, 26, 27, 31}) {
+        const auto ref = draft(3 * c, 2 * c);
+        require(ref == draft(3 * c, 3 * c), "draft logits", 3 * c);
+    }
+
+    // Same (request, position) in two layouts. Put the additional rows in a second stock pass.
+    using Budget = ds41::GlobalScoredPrefixBudget;
+    namespace pb = ds41::profiled_budget;
+    BF* source = h.mem.alloc<BF>(Mmax * H);
+    for (int c : {20, 24, 31}) {
+        auto layout = [&](bool on) {
+            const conc_unify::DraftPolicy policy{on};
+            const int rows = policy.predraft_b18_rows(c, true, Budget::row_budget(c), 4, true, 3, 192);
+            std::vector<std::vector<float>> surv(c);
+            for (int b = 0; b < c; ++b) surv[b].assign(Budget::predraft_slot_cap(c, b, 3, rows, 0), 1.f);
+            const auto plan = pb::plan(surv, 3, 192, 0.f, 0, pb::CostTable{});
+            std::vector<int> order;
+            for (int b = 0; b < c; ++b)
+                for (int j = 0; j <= plan.drafts[b]; ++j) order.push_back(4 * b + j);
+            return order;
+        };
+        auto stock = layout(false);
+        const auto wide = layout(true);
+        require(stock.size() == 64 && wide.size() == (c == 20 ? 80u : 96u), "planner", c);
+        for (int r : wide) if (std::find(stock.begin(), stock.end(), r) == stock.end()) stock.push_back(r);
+        require(stock.size() == wide.size(), "missing stock row", c);
+        for (int winners : {0, Mmax}) {
+            h.plant(winners);
+            GPU(cudaMemcpyAsync(source, h.x, Mmax * H * sizeof(BF), cudaMemcpyDeviceToDevice, S));
+            auto draws = [&](const std::vector<int>& order, int chunk) {
+                Bytes out(Mmax * 12);
+                for (int i = 0; i < int(order.size()); i += chunk) {
+                    const int m = std::min(chunk, int(order.size()) - i);
+                    std::vector<uint64_t> seeds(m), pos(m);
+                    std::vector<float> temps(m);
+                    for (int j = 0; j < m; ++j) {
+                        const int r = order[i + j];
+                        GPU(cudaMemcpyAsync(h.x + j * H, source + r * H, H * sizeof(BF), cudaMemcpyDeviceToDevice, S));
+                        seeds[j] = 1234 + r / 4;
+                        pos[j] = 262140 + r % 4;
+                        temps[j] = r / 4 % 2 ? 1.f : 0.f;
+                    }
+                    to_device(h.seeds, seeds.data(), m);
+                    to_device(h.pos, pos.data(), m);
+                    to_device(h.temps, temps.data(), m);
+                    GPU(cudaMemsetAsync(h.score, chunk, m * sizeof(double), S));
+                    GPU(cudaMemsetAsync(h.id, chunk, m * sizeof(int32_t), S));
+                    h.launch(m192::kDefaultMask, m);
+                    const auto scores = host(h.score, m), ids = host(h.id, m);
+                    for (int j = 0; j < m; ++j) {
+                        auto* p = out.data() + order[i + j] * 12;
+                        std::memcpy(p, scores.data() + j * 8, 8);
+                        std::memcpy(p + 8, ids.data() + j * 4, 4);
+                    }
+                }
+                return out;
+            };
+            const auto ref = draws(stock, 64);
+            require(ref == draws(wide, 96), "target scores and IDs", c);
+        }
+    }
+    std::puts("PASS mid-concurrency draft logits, target scores and IDs");
+}
+
 // ---------------------------------------------------------------- one step
 double at(const char* name, int m, bool on) {
     for (const Line& l : g_lines) if (l.name == name && l.m == m) return on ? l.on : l.off;
@@ -668,6 +749,10 @@ int run(int argc, char** argv) {
     std::printf("%s, %d SMs\n", prop.name, g_sms);
     GPU(cudaStreamCreateWithFlags(&S, cudaStreamNonBlocking));
     GPU(cudaStreamCreateWithFlags(&Aux, cudaStreamNonBlocking));
+    if (argc == 2 && !std::strcmp(argv[1], "mid")) {
+        check_mid_conc();
+        return 0;
+    }
 
     const char* const parts[] = {"attn", "engram", "shared", "router", "w1w3", "head", "step"};
     for (int i = 1; i < argc; ++i)

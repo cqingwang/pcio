@@ -80,10 +80,23 @@ struct TpFeaturePolicy {
     bool nvme_offload     = false; // W in {1, 2}
     bool lazy_vision      = false; // W in {1, 2}
     bool one_w2           = false; // W = 2: one W2 pass per prefill layer over all experts (DS41_TP2_PREFILL_ONE_W2)
+    bool short_last_chunk = false; // W = 2: DS41_PREFILL_EARLY_W13, DS41_PREFILL_FEW_GUESSES and DS41_PREFILL_SEED_BESIDE
+    bool w2_row_table     = false; // W = 2: a reduce of the ring that stores its rows by a table (DS41_PREFILL_W2_GROUP)
+    bool w2_groups        = false; // W = 2: that pass in two groups of rows without DS41_PREFILL_W2_GROUP
+    bool w2_row_parts     = false; // W = 4: the same for the four parts of a pair of chunks, each with an output of its own
     bool default_z2b_mxfp8 = false; // W in {3, 4}
-    bool long_core_l2pf   = false; // W = 2: 12 MB beside the attention core instead of 2 MB (DS41_ATTN_L2PF_MB)
+    bool long_core_l2pf   = false; // W in {2, 4}: 12 MB beside the attention core instead of 2 MB (DS41_ATTN_L2PF_MB)
+    bool gap_l2pf_no_miss = false; // W = 1: DS41_GAP_L2PF behind the experts skips the layers with a missing expert
     bool roce_td_verbs    = false; // W = 2: thread-domain verbs without DS41_ROCE_TD_VERBS (ds41_roce_td_verbs.hpp)
+    bool plan_in_range    = false; // W = 4: DS41_SAMPLED_STREAM_PLAN only at some temperatures, without thinking (TreeCostV2Config)
     bool whole_mhc        = false; // W = 1: a prefill chunk has all rows on this rank for its mHC steps (DS41_PREFILL_MHC_W1)
+    bool rotate_idle      = false; // W = 1: a rotated expert is copied while the GPU waits for a later layer (DS41_TP1_ROTATE_IDLE)
+    bool read_ahead_tail  = false; // W = 1: the read ahead begins behind the last bytes of a demand read (DS41_OFFLOAD_READ_AHEAD_TAIL)
+    bool shared_copy      = false; // W = 1: a shared prefill pass copies cold experts to scratch memory (DS41_PREFILL_SHARED_COPY)
+    bool renamed_copies   = false; // W = 3: when no earlier text fits word for word, drafts from one with other names (SkeletonSamIndex)
+    bool prefix_branches  = false; // W in {1, 2, 4}: DS41_PREFIX_BRANCHES, another choice of the cached states that go first
+    bool cancel_ends_now  = false; // W in {1, 2, 4}: a cancelled prompt ends in the step that saw it, not in the next one
+    bool picture_defaults = false; // W in {2, 4}: images in slices by default, and more rows of new images if the RAM allows it
 
     // Any projection that reads only this rank's rows and gathers the rest.
     constexpr bool sharded_reads() const noexcept { return sharded_qkv || sharded_engram || sharded_main_proj; }
@@ -108,10 +121,24 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.nvme_offload      = uses_nvme_offload(c.world_size);
     p.lazy_vision       = uses_nvme_offload(c.world_size);
     p.one_w2            = two;
+    p.short_last_chunk  = two;
+    p.w2_row_table      = two;
+    p.w2_groups         = two;
+    p.w2_row_parts      = four;
     p.default_z2b_mxfp8 = (c.world_size == 3 || c.world_size == 4);
-    p.long_core_l2pf    = two;
+    p.long_core_l2pf    = even;
+    p.gap_l2pf_no_miss  = c.world_size == 1;
     p.roce_td_verbs     = two;
+    p.plan_in_range     = four;
     p.whole_mhc         = c.world_size == 1;
+    p.rotate_idle       = c.world_size == 1;
+    p.read_ahead_tail   = c.world_size == 1; // not measured on two
+    p.shared_copy       = c.world_size == 1;
+    p.renamed_copies    = c.world_size == 3; // costs more than it brings on the others, not measured on three
+    p.prefix_branches   = eq_shares; // neither calculated nor run on three
+    p.cancel_ends_now   = eq_shares; // has not run on three ranks
+    p.picture_defaults  = even; // has not run on three ranks. One has too little free RAM beside chats: slices want one more copy of the rows.
+                                // Requests above 32 MiB: the same sizes, default_body_bytes() in front/src/limits.rs
     return p;
 }
 constexpr TpFeaturePolicy tp_feature_policy(int world_size) noexcept { return tp_feature_policy(TpCapabilities{world_size, 0}); }

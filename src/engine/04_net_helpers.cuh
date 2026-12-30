@@ -79,6 +79,20 @@ bool set_tcp_nodelay(int fd) noexcept {
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0;
 }
 
+inline bool control_keepalive(int fd) noexcept {
+    const int idle = 180, interval = 15, probes = 6, one = 1;
+#ifdef __APPLE__
+    constexpr int idle_opt = TCP_KEEPALIVE;
+#else
+    constexpr int idle_opt = TCP_KEEPIDLE;
+#endif
+    // Enable last, so a failed option cannot leave a shorter system default armed.
+    return ::setsockopt(fd, IPPROTO_TCP, idle_opt, &idle, sizeof(idle)) == 0 &&
+           ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) == 0 &&
+           ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes)) == 0 &&
+           ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) == 0;
+}
+
 bool send_all(int fd, const void* buf, size_t len) noexcept {
     const auto* p = static_cast<const uint8_t*>(buf);
     size_t sent = 0;
@@ -263,6 +277,20 @@ inline bool closed_by_peer(int fd) noexcept {
     char c = 0;
     const ssize_t n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
     return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+// Connects one link. The server waits for its client once. The client tries up to 20 times (a wrong device fails at once, a
+// refused connection takes 5 s), but not again after `until`, and not when rank 0 is gone (`rank0_fd`).
+template <class Attempt>
+bool connect_link(bool server, int rank0_fd, std::chrono::steady_clock::time_point until, Attempt&& attempt) {
+    for (int i = 0; i < (server ? 1 : 20); ++i) {
+        if (i > 0) {
+            ::usleep(100000);
+            if (std::chrono::steady_clock::now() >= until || (rank0_fd >= 0 && closed_by_peer(rank0_fd))) return false;
+        }
+        if (attempt()) return true;
+    }
+    return false;
 }
 
 // recv_all_deadline() with a line in the log every `note_sec` while nothing comes, and the reason if it fails.

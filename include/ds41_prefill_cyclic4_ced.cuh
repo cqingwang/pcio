@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_cyclic4_ced.cuh — Pass 15M (#4 & #5B):
+// include/ds41_prefill_cyclic4_ced.cuh — (#4 & #5B):
 //   1. Cyclic-4 SP (`owner(m) = m & 3`, local index `m >> 2`) Exact 0-Byte
 //      Per-Layer CED Trim for L20..L39 (`DS41_CED_CYCLIC4_SP=1` default). The same with `m % 3` for three ranks
 //      (`DS41_TP3_CYCLIC3_CED=1`, opt-in)
@@ -12,7 +12,9 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_force_prefill_fast.hpp"
 #include "ds41_prefill_superbatch.cuh"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
@@ -24,6 +26,7 @@
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include "ds41_router_guard.cuh"
 #endif
 
 namespace ds41::cyclic4_ced {
@@ -95,6 +98,37 @@ inline constexpr int ced_compute_tail(int layer_id) noexcept {
     if (layer_id < 20 || layer_id >= ds41::kNumLayers) return 0;
     if (layer_id == ds41::kNumLayers - 1) return 1;
     return ced_win_tail(layer_id + 1);
+}
+
+// DS41_SHORT_PREFILL (four ranks, default 0): the chunk that ends one text prompt, 256 to 2,560 rows.
+//   1  256 to 639 rows are split over the ranks, as chunks from kSpMinRows rows on are. Unlike bit 16 of
+//      DS41_FORCE_PREFILL_FAST it leaves chunks with images and the reads of the Engram store as they are.
+//   2  layers 20 to 36 keep their queries and their top-k on the rank that owns the rows, until the first
+//      row is trimmed. Three ranks always do that for the attention.
+//   4  640 to 2,560 rows take the paired W2 tiles and the sized W1/W3 queues of the cyclic tail in every layer.
+// No bit changes the output. The ranks agree on the mask in prewarm_prefill_cluster_agreed().
+enum ShortPrefill { kSplit256 = 1, kBlockDecoder = 2, kBlockExperts = 4 };
+inline constexpr int kShortMaxRows = 2560;
+
+inline int short_mask(int world) noexcept {
+    const char* v = std::getenv("DS41_SHORT_PREFILL");
+    if (world != ds41::kWorldSize || !v || *v < '1' || *v > '7' || v[1]) return 0;
+    return *v - '0';
+}
+
+inline constexpr int short_pass(int mask, int m, bool text, bool final, bool single) noexcept {
+    if (!text || !final || !single || m < force_prefill_fast::kSp256MinRows || m > kShortMaxRows) return 0;
+    return mask & (m < prefix_resume::kSpMinRows ? kSplit256 | kBlockDecoder : kBlockDecoder | kBlockExperts);
+}
+
+// Do layers source to source + 3 all find the top-k of their queries on the rank that searched it? The queries of the
+// last one decide: a trim there moves the rows to other ranks even while its input window is still whole.
+template<class Ready>
+inline bool block_index_local(int source, int m, Ready ready) noexcept {
+    if (source < 20 || source > 32 || source % 4 || m > ced_compute_tail(source + 3)) return false;
+    for (int l = source; l <= source + 3; ++l)
+        if (!ready(l)) return false;
+    return true;
 }
 
 // Per-(src, dst) metadata for a single 1-shot Block-SP -> Cyclic-4 SP All-to-All transition.
@@ -201,8 +235,9 @@ inline constexpr bool cyclic3_banks_fit(int max_batch_tokens) noexcept {
 inline constexpr int kCyclic3MinRows = 500;
 
 // Three ranks: may a chunk of M rows take the cyclic tail, with `behind` tokens of the prompt after it? The block tail
-// crops at L24, L28 and L32 and leaves the split where fewer than `sp_min_m` rows are left. Then its attention sums
-// over the ranks and has other last bits. So the tail is cyclic only if neither layout leaves the split before L36.
+// crops at L24, L28 and L32 and leaves the split where fewer than `sp_min_m` rows are left. The attention has the same
+// sums there, (r0 + r1) + r2 over the same columns, but other kernels run, and a cyclic tail was never compared with a
+// block tail that leaves early. So the tail is cyclic only if neither layout leaves the split before L36.
 inline constexpr bool cyclic3_chunk_ok(int M, int behind, int sp_min_m) noexcept {
     const auto rows = [=](int layer) { return std::min(M, ced_win_tail(layer) - behind); };
     return behind >= 0 && rows(32) >= sp_min_m && rows(35) >= kCyclic3MinRows;
@@ -233,14 +268,14 @@ inline int env_prefill_moe_p13c_max_m(int world) noexcept {
     return (parsed < 0) ? 0 : parsed;
 }
 
-// Pass 18E: Fuse Cyclic-4 SP Indexer AllGather (`topk[512]` + `topk_n[1]` -> 1x 2064B/row AG).
+// Fuse Cyclic-4 SP Indexer AllGather (`topk[512]` + `topk_n[1]` -> 1x 2064B/row AG).
 inline bool env_ced_c4_fused_idx_ag() noexcept {
     const char* v = std::getenv("DS41_CED_C4_FUSED_IDX_AG");
     if (!v || !*v) return true; // default ON (0-ULP, eliminates 1 AG + 1 kernel per idx layer)
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
-// Pass 18E: Keep already-active Cyclic-4 SP alive through L35 (M=636) & L36 (M=509, idx source!),
+// Keep already-active Cyclic-4 SP alive through L35 (M=636) & L36 (M=509, idx source!),
 // exiting at L37 (M=382, right BEFORE DSpark tap 0 at L37 so zero tap RoCE!).
 // Does NOT affect the entry threshold (`sp_eligible`).
 inline int env_ced_c4_cont_min_m() noexcept {
@@ -588,15 +623,8 @@ __global__ void rt_cyclic4_unpack_moe_ag_kernel(
         } else if (col < 330u) {
             sc_4[g * 10u + (col - 320u)] = v;
         } else {
-            uint32_t* ep = reinterpret_cast<uint32_t*>(eids_full + g * 6u);
-            uint32_t* rp = reinterpret_cast<uint32_t*>(rw_full + g * 6u);
-            if (col == 330u) {
-                ep[0] = v.x; ep[1] = v.y; ep[2] = v.z; ep[3] = v.w;
-            } else if (col == 331u) {
-                ep[4] = v.x; ep[5] = v.y; rp[0] = v.z; rp[1] = v.w;
-            } else {
-                rp[2] = v.x; rp[3] = v.y; rp[4] = v.z; rp[5] = v.w;
-            }
+            ds41::router_guard::ring_row_unpack(
+                src_4 + src_row * kC4MoeAgRowU4 + 330u, static_cast<int>(col) - 330, static_cast<int>(g), eids_full + g * 6u, rw_full + g * 6u);
         }
     }
 }
@@ -721,7 +749,7 @@ __global__ void rt_cyclic4_gather_qr_kernel(
     }
 }
 
-// Pass 18E: Pack Cyclic-4 SP Indexer outputs (`topk[M_sp_q, 512]` + `topk_n[M_sp_q]`)
+// Pack Cyclic-4 SP Indexer outputs (`topk[M_sp_q, 512]` + `topk_n[M_sp_q]`)
 // into `packed_q[M_sp_q, 2064B]` (129 x uint4/row) for ONE fused AllGather instead of two.
 __global__ void rt_cyclic4_pack_idx_topk_kernel(
     const int32_t* __restrict__ topk_sp_q,   // [M_sp_q, 512]
@@ -746,7 +774,7 @@ __global__ void rt_cyclic4_pack_idx_topk_kernel(
     }
 }
 
-// Pass 18E: Unpack `[4, stride_q, 2064B]` -> contiguous `d_topk_q[M_q, 512]` + `d_topk_n_q[M_q]`
+// Unpack `[4, stride_q, 2064B]` -> contiguous `d_topk_q[M_q, 512]` + `d_topk_n_q[M_q]`
 // in a single vectorized uint4 pass (0-ULP identical to 2 separate AGs + 2 unpack kernels).
 template <int W = 4>
 __global__ void rt_cyclic4_unpack_idx_topk_kernel(

@@ -53,7 +53,7 @@ __device__ __forceinline__ float4 dev_ld_cg_f32x4(const float4* p) {
 #endif
 }
 
-// Pass 14D: SP Prefill `wo_a -> wo_b` 9.70x Token-Owner All-to-All pack/unpack/canonical-reduce kernels
+// SP Prefill `wo_a -> wo_b` 9.70x Token-Owner All-to-All pack/unpack/canonical-reduce kernels
 //   Row format: 2048 B FP8 + 64 B UE8M0 = 2112 B/row (132 x uint4, 16B aligned!).
 static constexpr int kSpWoA2aRowBytes  = 2112;
 static constexpr int kSpWoA2aRowU4     = 132; // 128 fp8 + 4 scale
@@ -61,7 +61,7 @@ static constexpr int kSpQkvAgRowBytes  = 2352; // 1280 qr_fp8 + 48 (40 qr_sc + 8
 static constexpr int kSpQkvAgRowU4     = 147;
 static constexpr int kSpMoeAgRowBytes  = ds41::pingpong::kSingleBatchMoeAgRowBytes; // Legacy single-layer/CED: 5120 fp8 + 160 sc + 24 eids + 24 rw = 333 x uint4
 static constexpr int kSpMoeAgRowU4     = 333;
-static constexpr int kPpMoeAgRowBytes  = ds41::prefill_p21b::kMoeAgRowBytes; // Pass 24C Ping-Pong: 5376 B (42 x 128B L2-line aligned!)
+static constexpr int kPpMoeAgRowBytes  = ds41::prefill_p21b::kMoeAgRowBytes; // Ping-Pong: 5376 B (42 x 128B L2-line aligned!)
 static_assert(kPpMoeAgRowBytes == ds41::pingpong::kSpMoeAgRowBytes, "Ping-pong wire stride mismatch");
 static constexpr int kPpMoeAgRowU4     = kPpMoeAgRowBytes / 16;              // 336 x uint4
 static constexpr int kSpH4PackRowBytes = 40976; // 4*5120*2 h4 + 16 pre_mix = 2561 x uint4
@@ -168,7 +168,7 @@ inline void launch_sp_wob_reduce(int world, unsigned int blocks, const float* y,
     else                 rt_sp_wo_a2a_reduce4_to_bf16_kernel<><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
 }
 
-// Pass 14D/24C: Packed MoE SP AllGather (fp8[5120B] + sc[160B] + eids[24B] + rw[24B] [+ 48B L2-line pad in Ping-Pong])
+// Packed MoE SP AllGather (fp8[5120B] + sc[160B] + eids[24B] + rw[24B] [+ 48B L2-line pad in Ping-Pong])
 __global__ void rt_sp_pack_moe_ag_kernel(
     const uint8_t* __restrict__ fp8_sp,  // [M_sp, 5120]
     const uint8_t* __restrict__ sc_sp,   // [M_sp, 160]
@@ -238,20 +238,13 @@ __global__ void rt_sp_unpack_moe_ag_kernel(
         } else if (col < 330u) {
             sc_4[m * 10u + (col - 320u)] = v;
         } else {
-            uint32_t* ep = reinterpret_cast<uint32_t*>(eids_full + m * 6u);
-            uint32_t* rp = reinterpret_cast<uint32_t*>(rw_full + m * 6u);
-            if (col == 330u) {
-                ep[0] = v.x; ep[1] = v.y; ep[2] = v.z; ep[3] = v.w;
-            } else if (col == 331u) {
-                ep[4] = v.x; ep[5] = v.y; rp[0] = v.z; rp[1] = v.w;
-            } else {
-                rp[2] = v.x; rp[3] = v.y; rp[4] = v.z; rp[5] = v.w;
-            }
+            ds41::router_guard::ring_row_unpack(
+                src_4 + m * ru4 + 330u, static_cast<int>(col) - 330, static_cast<int>(m), eids_full + m * 6u, rw_full + m * 6u);
         }
     }
 }
 
-// Pass 14D: CED Surviving-Row SP Pack / Unpack kernels (40,976 B/row = 4*5120*2 h4 + 16 pre_mix = 2561 uint4)
+// CED Surviving-Row SP Pack / Unpack kernels (40,976 B/row = 4*5120*2 h4 + 16 pre_mix = 2561 uint4)
 struct SpCedRange4 {
     int lo[4];
     int cnt[4];

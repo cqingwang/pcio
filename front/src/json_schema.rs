@@ -65,6 +65,9 @@ pub fn env_json_schema_enabled() -> bool {
     }
     std::env::var("DS41_JSON_SCHEMA").ok().as_deref() == Some("1")
 }
+/// Error text for a request with a schema when the engine does not announce `DS41_CAP_GRAMMAR_MASK`.
+pub const NO_GRAMMAR_MASKS: &str = "This engine cannot enforce JSON schemas (DS41_CAP_GRAMMAR_MASK is missing). \
+    If DS41_BATCH_INVARIANT_EXACT and DS41_TC_DECODE_GEMV are both 0, set one of them to 1 on every node and restart";
 /// Hard cap on total compiled literal-trie nodes (shrunk to fit post-compile -> < 2 MiB resident).
 pub const MAX_LITERAL_TRIE_NODES: usize = 16_384;
 pub const MAX_SCHEMA_NODES: usize = 1024;
@@ -2677,8 +2680,58 @@ struct TrieNode {
     tokens: Vec<u32>,
 }
 
+fn trie_insert(nodes: &mut Vec<TrieNode>, bytes: &[u8], tid: u32) {
+    let mut cur = 0usize;
+    for &b in bytes {
+        cur = match nodes[cur].edges.binary_search_by_key(&b, |&(eb, _)| eb) {
+            Ok(idx) => nodes[cur].edges[idx].1 as usize,
+            Err(ins) => {
+                let nid = nodes.len() as u32;
+                nodes.push(TrieNode::default());
+                nodes[cur].edges.insert(ins, (b, nid));
+                nid as usize
+            }
+        };
+    }
+    nodes[cur].tokens.push(tid);
+}
+
+/// What a token does inside a JSON string, from a character boundary on.
+enum InString {
+    /// It stays inside, if the string has room for this many characters more (a character that it only starts counts).
+    Stays(u64),
+    Closes,
+    Refused,
+}
+
+fn in_string(bytes: &[u8]) -> InString {
+    let (mut mode, mut chars, mut room) = (StrMode::Normal, 0u64, 0u64);
+    for &b in bytes {
+        mode = match step_str_byte(mode, b) {
+            Ok(StrStep::Close) => return InString::Closes,
+            Ok(StrStep::Continue { next, .. }) => {
+                room = chars + 1;
+                next
+            }
+            Ok(StrStep::Char { next, .. }) => {
+                chars += 1;
+                room = chars;
+                next
+            }
+            Err(()) => return InString::Refused,
+        };
+    }
+    InString::Stays(room)
+}
+
 pub struct VocabTrie {
     nodes: Vec<TrieNode>,
+    /// The tokens that stay inside a string, as a bitmask, and a trie of those that close it. Together they are all
+    /// that can be allowed there, so the mask of a string state does not walk the whole vocabulary. `string_room` has the
+    /// characters that the first ones need below a length limit, the longest first.
+    string_stays: Vec<u32>,
+    string_room: Vec<(u64, u32)>,
+    string_closes: Vec<TrieNode>,
     id_to_bytes: HashMap<u32, Vec<u8>>,
     #[allow(dead_code)]
     vocab_size: usize,
@@ -2699,6 +2752,8 @@ impl VocabTrie {
         eos_token_id: Option<u32>,
     ) -> Self {
         let mut nodes = vec![TrieNode::default()];
+        let mut string_closes = vec![TrieNode::default()];
+        let mut string_room: Vec<(u64, u32)> = Vec::new();
         let mut id_to_bytes = HashMap::with_capacity(tokens.len());
         let mut max_id = vocab_size;
         let mut max_tok_bytes = 1u64;
@@ -2711,23 +2766,20 @@ impl VocabTrie {
                 continue;
             }
             max_tok_bytes = max_tok_bytes.max(bytes.len() as u64);
-            let mut cur = 0usize;
-            for &b in &bytes {
-                let next = match nodes[cur].edges.binary_search_by_key(&b, |&(eb, _)| eb) {
-                    Ok(idx) => nodes[cur].edges[idx].1 as usize,
-                    Err(ins) => {
-                        let nid = nodes.len() as u32;
-                        nodes.push(TrieNode::default());
-                        nodes[cur].edges.insert(ins, (b, nid));
-                        nid as usize
-                    }
-                };
-                cur = next;
+            trie_insert(&mut nodes, &bytes, tid);
+            match in_string(&bytes) {
+                InString::Stays(room) => string_room.push((room, tid)),
+                InString::Closes => trie_insert(&mut string_closes, &bytes, tid),
+                InString::Refused => {}
             }
-            nodes[cur].tokens.push(tid);
             id_to_bytes.insert(tid, bytes);
         }
         let words = vocab_words(max_id);
+        let mut string_stays = vec![0u32; words];
+        string_room.sort_unstable_by(|a, b| b.cmp(a));
+        for &(_, tid) in &string_room {
+            string_stays[(tid >> 5) as usize] |= 1u32 << (tid & 31);
+        }
         let mut unarmed = vec![0xFFFF_FFFFu32; words];
         let rem_bits = max_id & 31;
         if rem_bits != 0 && !unarmed.is_empty() {
@@ -2741,6 +2793,9 @@ impl VocabTrie {
         }
         Self {
             nodes,
+            string_stays,
+            string_room,
+            string_closes,
             id_to_bytes,
             vocab_size: max_id,
             words,
@@ -2951,51 +3006,76 @@ impl SchemaMask {
         0u32
     }
 
-    /// Compute (and bounded-cache) the allowed-token bitset `[vocab_words]` for `state` via pruned trie DFS.
-    pub fn allowed(&self, state: u32) -> Arc<Vec<u32>> {
-        let canon_key = {
-            let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(cur) = g.machines.get(state as usize) else {
-                return Arc::new(vec![0u32; self.vocab.words()]);
-            };
-            let key = canonicalize_for_mask(cur, &self.compiled.table, self.vocab.max_tok_bytes);
-            if let Some(cached) = g.allowed_cache.get(&key) {
-                return Arc::clone(cached);
-            }
-            key
-        };
+    /// The state as the masks see it (see `canonicalize_for_mask`), and its mask if that is cached.
+    fn mask_state(&self, state: u32) -> Option<(Machine, Option<Arc<Vec<u32>>>)> {
+        let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = g.machines.get(state as usize)?;
+        let key = canonicalize_for_mask(cur, &self.compiled.table, self.vocab.max_tok_bytes);
+        let cached = g.allowed_cache.get(&key).map(Arc::clone);
+        Some((key, cached))
+    }
 
-        let mut bits = vec![0u32; self.vocab.words()];
-        if let Some(eos) = self.vocab.eos_token_id {
-            if can_emit_eos(&self.compiled, &canon_key) {
-                let w = (eos as usize) >> 5;
-                if w < bits.len() {
-                    bits[w] |= 1u32 << (eos & 31);
-                }
+    /// Inside a string, at a character boundary: how many characters may follow. None anywhere else.
+    fn string_room(&self, m: &Machine) -> Option<u64> {
+        match m.stack.last() {
+            Some(&Frame::Str { si, mode: StrMode::Normal, len }) => {
+                Some(self.compiled.table[si as usize].max_len.map_or(u64::MAX, |mx| mx.saturating_sub(len)))
             }
+            Some(Frame::ObjKeyAny { mode: StrMode::Normal, .. }) => Some(u64::MAX),
+            _ => None,
         }
-        if !is_machine_complete(&canon_key) {
-            // Iterative DFS over the vocabulary byte trie, pruning immediately on refused bytes.
-            let mut stack: Vec<(usize, Machine)> = Vec::with_capacity(64);
-            stack.push((0usize, canon_key.clone()));
-            while let Some((nid, mach)) = stack.pop() {
-                let node = &self.vocab.nodes[nid];
-                for &(byte, child_id) in &node.edges {
-                    if let Some(next_m) = feed_byte(&self.compiled, mach.clone(), byte) {
-                        let child = &self.vocab.nodes[child_id as usize];
-                        for &tid in &child.tokens {
-                            let w = (tid as usize) >> 5;
-                            if w < bits.len() {
-                                bits[w] |= 1u32 << (tid & 31);
-                            }
-                        }
-                        if !child.edges.is_empty() && !is_machine_complete(&next_m) {
-                            stack.push((child_id as usize, next_m));
-                        }
+    }
+
+    /// Hands every token of `nodes` that `m` allows to `visit`, until that returns false. A refused byte ends its branch.
+    fn walk(&self, nodes: &[TrieNode], m: &Machine, mut visit: impl FnMut(u32) -> bool) {
+        if is_machine_complete(m) {
+            return;
+        }
+        let mut stack: Vec<(usize, Machine)> = Vec::with_capacity(64);
+        stack.push((0usize, m.clone()));
+        while let Some((nid, mach)) = stack.pop() {
+            for &(byte, child_id) in &nodes[nid].edges {
+                if let Some(next_m) = feed_byte(&self.compiled, mach.clone(), byte) {
+                    let child = &nodes[child_id as usize];
+                    if !child.tokens.iter().all(|&tid| visit(tid)) {
+                        return;
+                    }
+                    if !child.edges.is_empty() && !is_machine_complete(&next_m) {
+                        stack.push((child_id as usize, next_m));
                     }
                 }
             }
         }
+    }
+
+    /// Compute (and bounded-cache) the allowed-token bitset `[vocab_words]` for `state` via pruned trie DFS.
+    pub fn allowed(&self, state: u32) -> Arc<Vec<u32>> {
+        let canon_key = match self.mask_state(state) {
+            None => return Arc::new(vec![0u32; self.vocab.words()]),
+            Some((_, Some(cached))) => return cached,
+            Some((key, None)) => key,
+        };
+        let (mut bits, nodes) = if let Some(room) = self.string_room(&canon_key) {
+            let mut bits = self.vocab.string_stays.clone();
+            for &(_, tid) in self.vocab.string_room.iter().take_while(|&&(need, _)| need > room) {
+                bits[(tid as usize) >> 5] &= !(1u32 << (tid & 31));
+            }
+            (bits, &self.vocab.string_closes)
+        } else {
+            (vec![0u32; self.vocab.words()], &self.vocab.nodes)
+        };
+        let mut set = |tid: u32| {
+            if let Some(w) = bits.get_mut((tid as usize) >> 5) {
+                *w |= 1u32 << (tid & 31);
+            }
+            true
+        };
+        if let Some(eos) = self.vocab.eos_token_id {
+            if can_emit_eos(&self.compiled, &canon_key) {
+                set(eos);
+            }
+        }
+        self.walk(nodes, &canon_key, set);
 
         let arc = Arc::new(bits);
         let mut g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -3004,6 +3084,23 @@ impl SchemaMask {
         }
         g.allowed_cache.insert(canon_key, Arc::clone(&arc));
         arc
+    }
+
+    /// Does `state` allow any token? The same as a non-empty `allowed(state)`, but it stops at the first one.
+    fn allows_any(&self, state: u32) -> bool {
+        let m = match self.mask_state(state) {
+            None => return false,
+            Some((_, Some(cached))) => return cached.iter().any(|&w| w != 0),
+            Some((m, None)) => m,
+        };
+        let mut any = self.vocab.eos_token_id.is_some() && can_emit_eos(&self.compiled, &m);
+        if !any {
+            self.walk(&self.vocab.nodes, &m, |_| {
+                any = true;
+                false
+            });
+        }
+        any
     }
 
     /// Build per-row verify masks (`VeloEngine#59` `schema_verify_masks` semantics + EOS masking
@@ -3087,6 +3184,28 @@ pub enum AdvanceStatus {
     DeadEnd,
 }
 
+/// What the engine asks about the tokens of one request (`ds41_grammar_hooks_t`).
+pub trait GrammarSession: Send + Sized + 'static {
+    /// One mask for each draft and one more. Rows with `out_row_active` 0 allow everything.
+    fn build_verify_masks_into(&self, drafts: &[i32], words: usize, out_masks: &mut [u32], out_row_active: &mut [u8]) -> Result<(), ()>;
+    fn advance_committed(&mut self, tokens: &[i32]) -> AdvanceStatus;
+
+    /// Convert this owned session into a non-copyable RAII `OwnedGrammarHooks` handle.
+    fn into_c_hooks(self) -> ffi::OwnedGrammarHooks {
+        let ptr = Box::into_raw(Box::new(self)) as *mut c_void;
+        // Safety: `ptr` is uniquely owned and `c_destroy` frees it exactly once; all callbacks
+        // contain panics via `catch_unwind`.
+        unsafe {
+            ffi::OwnedGrammarHooks::from_raw(ffi::Ds41GrammarHooks {
+                user_ctx: ptr,
+                build_verify_masks: Some(c_build_verify_masks::<Self>),
+                advance_committed: Some(c_advance_committed::<Self>),
+                destroy: Some(c_destroy::<Self>),
+            })
+        }
+    }
+}
+
 pub struct SchemaSession {
     mask: Arc<SchemaMask>,
     state: u32,
@@ -3109,8 +3228,10 @@ impl SchemaSession {
     pub fn current_state(&self) -> u32 {
         self.state
     }
+}
 
-    pub fn build_verify_masks_into(
+impl GrammarSession for SchemaSession {
+    fn build_verify_masks_into(
         &self,
         drafts: &[i32],
         req_vocab_words: usize,
@@ -3174,7 +3295,7 @@ impl SchemaSession {
         Ok(())
     }
 
-    pub fn advance_committed(&mut self, tokens: &[i32]) -> AdvanceStatus {
+    fn advance_committed(&mut self, tokens: &[i32]) -> AdvanceStatus {
         for &tok_i32 in tokens {
             if tok_i32 < 0 {
                 return AdvanceStatus::DeadEnd;
@@ -3197,7 +3318,7 @@ impl SchemaSession {
                     if self.mask.is_complete(ns) {
                         return AdvanceStatus::Complete;
                     }
-                    if self.mask.allowed(ns).iter().all(|&w| w == 0) {
+                    if !self.mask.allows_any(ns) {
                         return AdvanceStatus::DeadEnd;
                     }
                     if Arc::strong_count(&self.mask) == 1 {
@@ -3208,24 +3329,9 @@ impl SchemaSession {
         }
         AdvanceStatus::Continue
     }
-
-    /// Convert this owned session into a non-copyable RAII `OwnedGrammarHooks` handle.
-    pub fn into_c_hooks(self) -> ffi::OwnedGrammarHooks {
-        let ptr = Box::into_raw(Box::new(self)) as *mut c_void;
-        // Safety: `ptr` is uniquely owned and `c_destroy` frees it exactly once; all callbacks
-        // contain panics via `catch_unwind`.
-        unsafe {
-            ffi::OwnedGrammarHooks::from_raw(ffi::Ds41GrammarHooks {
-                user_ctx: ptr,
-                build_verify_masks: Some(c_build_verify_masks),
-                advance_committed: Some(c_advance_committed),
-                destroy: Some(c_destroy),
-            })
-        }
-    }
 }
 
-unsafe extern "C" fn c_build_verify_masks(
+unsafe extern "C" fn c_build_verify_masks<S: GrammarSession>(
     user_ctx: *mut c_void,
     draft_tokens: *const i32,
     num_drafts: usize,
@@ -3249,7 +3355,7 @@ unsafe extern "C" fn c_build_verify_masks(
         None => return -1,
     };
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let sess = &*(user_ctx as *const SchemaSession);
+        let sess = &*(user_ctx as *const S);
         let drafts = if num_drafts == 0 {
             &[][..]
         } else {
@@ -3265,7 +3371,7 @@ unsafe extern "C" fn c_build_verify_masks(
     res.unwrap_or(-1)
 }
 
-unsafe extern "C" fn c_advance_committed(
+unsafe extern "C" fn c_advance_committed<S: GrammarSession>(
     user_ctx: *mut c_void,
     tokens: *const i32,
     num_tokens: usize,
@@ -3280,7 +3386,7 @@ unsafe extern "C" fn c_advance_committed(
         return -1;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let sess = &mut *(user_ctx as *mut SchemaSession);
+        let sess = &mut *(user_ctx as *mut S);
         let slice = std::slice::from_raw_parts(tokens, num_tokens);
         match sess.advance_committed(slice) {
             AdvanceStatus::Continue => 0,
@@ -3291,10 +3397,10 @@ unsafe extern "C" fn c_advance_committed(
     res.unwrap_or(-1)
 }
 
-unsafe extern "C" fn c_destroy(user_ctx: *mut c_void) {
+unsafe extern "C" fn c_destroy<S: GrammarSession>(user_ctx: *mut c_void) {
     if !user_ctx.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            drop(Box::from_raw(user_ctx as *mut SchemaSession));
+            drop(Box::from_raw(user_ctx as *mut S));
         }));
     }
 }
@@ -4081,6 +4187,96 @@ mod tests {
             assert!(parsed.get("name").and_then(JsonVal::as_str).is_some());
             assert!(parsed.get("age").and_then(JsonVal::as_f64).is_some());
             assert!(parsed.get("active").and_then(JsonVal::as_bool).is_some());
+        }
+    }
+
+    /// Vocabulary with tokens that open, stay in, close and leave a string, escapes and split characters.
+    fn string_vocab() -> Arc<VocabTrie> {
+        let mut toks: Vec<(u32, Vec<u8>)> = (0u8..=255).map(|b| (b as u32, vec![b])).collect();
+        let multi: &[&[u8]] = &[
+            b"ab", b"abcdef", b" the", b"\"", b"\",", b"\":", b"\": ", b"\",\"", b"\"}", b"\"]", b"\"],", b"ab\"", b"ab\"}", b"ab\",\"k", b"a\nb", b"\n", b"\\n",
+            b"\\", b"\\\"", b"a\\", b"\\u00e9", b"\\ud83d\\ude00", b"\\ud83d", b"\\udc00", b"n\"", b"\xC3\xA9", b"\xC3", b"\xA9\"", b"\xF0\x9F\x98", b"\x80\"", b"{\"", b"{\"k\":", b"12", b"3}", b"true",
+            b"}}", b"]}", b"  ", b"\":\"", b"\"x\"", b"e\":1}", b"name", b"name\":\"",
+        ];
+        toks.extend(multi.iter().enumerate().map(|(i, b)| (300 + i as u32, b.to_vec())));
+        Arc::new(VocabTrie::from_tokens(toks, 400, Some(399)))
+    }
+
+    const MASK_CASES: &[(&str, &str)] = &[
+        (r#"{"type":"string"}"#, "\"ab\\n\\u00e9\\ud83d\\ude00\u{e9}\u{1F600} x\""),
+        (r#"{"type":"string","maxLength":9}"#, "\"abcdefghi\""),
+        (r#"{"type":"string","maxLength":3}"#, "\"\\n\u{e9}\u{1F600}\""),
+        (r#"{"type":"array","items":{"type":"string","maxLength":2}}"#, "[\"\\ud83d\\ude00\\u00e9\",\"\"]"),
+        (r#"{"type":"string","minLength":4,"maxLength":40}"#, "\"abcdefghijabcdefghijabcdefghijabcdefghij\""),
+        (r#"{"type":"object","properties":{"name":{"type":"string"},"k":{"type":"integer","minimum":3,"maximum":14}},"required":["name","k"],"additionalProperties":false}"#, "{\"name\":\"ab\", \"k\":12}"),
+        (r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#, "{\"other\": [1, true, {\"x\":null}],\"name\":\"ab\"}"),
+        (r#"{"type":"array","minItems":2,"maxItems":3,"items":{"type":"string","enum":["ab","abcdef","x"]}}"#, "[\"ab\",\"abcdef\", \"x\"]"),
+        (r#"{"type":["number","null","boolean"]}"#, "-12.5e3"),
+        (r#"{}"#, "{\"a\":[{\"b\":\"c\"}]}"),
+    ];
+
+    #[test]
+    fn masks_agree_with_feeding_the_bytes_of_each_token() {
+        for &(schema, doc) in MASK_CASES {
+            let vocab = string_vocab();
+            let new = || CompiledSchema::compile_value(&parse_json(schema).unwrap()).unwrap().into_mask(Arc::clone(&vocab), None);
+            let (sm, unmasked) = (new(), new()); // the second never gets a mask into its cache
+            assert!(accepts_doc(&sm, doc), "{schema}");
+            for n in 0..=doc.len() {
+                let (st, st2) = (sm.step_bytes(0, &doc.as_bytes()[..n]).unwrap(), unmasked.step_bytes(0, &doc.as_bytes()[..n]).unwrap());
+                let mask = sm.allowed(st);
+                for t in 0..vocab.vocab_size() as u32 {
+                    let bit = (mask[(t >> 5) as usize] >> (t & 31)) & 1 != 0;
+                    let fed = if t == 399 { sm.can_eos(st) } else { vocab.id_to_bytes.get(&t).is_some_and(|b| sm.step_bytes(st, b).is_some()) };
+                    assert_eq!(bit, fed, "{schema} after {:?}, token {t}", &doc.as_bytes()[..n]);
+                }
+                assert!(mask.iter().any(|&w| w != 0) && unmasked.allows_any(st2));
+            }
+        }
+        // A string that no token can end is a dead end for both.
+        let vocab = Arc::new(VocabTrie::from_tokens(vec![(0, b"\"".to_vec()), (1, b"A".to_vec()), (2, b"X".to_vec())], 8, Some(7)));
+        let sm = CompiledSchema::compile_value(&parse_json(r#"{"type":"string","enum":["AB"]}"#).unwrap()).unwrap().into_mask(vocab, None);
+        let st = sm.step_bytes(0, b"\"A").unwrap();
+        assert!(!sm.allows_any(st) && sm.allowed(st).iter().all(|&w| w == 0) && !sm.allows_any(st));
+    }
+
+    /// The same with the real tokenizer (DS41_TOKENIZER_JSON), with the times of both ways.
+    #[test]
+    fn string_masks_with_the_real_tokenizer() {
+        let Ok(p) = std::env::var("DS41_TOKENIZER_JSON") else { return };
+        let vocab = crate::tokenizer1214::BpeTokenizer1214::from_hf_json(std::path::Path::new(&p)).unwrap().grammar_vocab();
+        for &(schema, doc) in MASK_CASES {
+            let sm = CompiledSchema::compile_value(&parse_json(schema).unwrap()).unwrap().into_mask(Arc::clone(&vocab), None);
+            let (mut old, mut new, mut one, mut steps) = (0.0f64, 0.0f64, 0.0f64, 0);
+            for n in (0..=doc.len()).filter(|&n| std::str::from_utf8(&doc.as_bytes()[..n]).is_ok()) {
+                let st = sm.step_bytes(0, &doc.as_bytes()[..n]).unwrap();
+                let (m, cached) = sm.mask_state(st).unwrap();
+                let t = std::time::Instant::now();
+                let any = sm.allows_any(st);
+                let t_any = t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let mask = sm.allowed(st);
+                let t_new = t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let mut full = vec![0u32; vocab.words()];
+                sm.walk(&vocab.nodes, &m, |tid| {
+                    full[(tid >> 5) as usize] |= 1 << (tid & 31);
+                    true
+                });
+                if sm.can_eos(st) {
+                    full[0] |= 2;
+                }
+                if cached.is_none() && sm.string_room(&m).is_some() {
+                    old += t.elapsed().as_secs_f64();
+                    new += t_new;
+                    one += t_any;
+                    steps += 1;
+                }
+                assert!(*mask == full && any, "{schema} after {:?}", &doc[..n]);
+            }
+            if steps > 0 {
+                println!("{schema}: {steps} string states not seen before, mask {:.2} ms, over the whole vocabulary {:.2} ms, any token {:.4} ms", 1e3 * new / steps as f64, 1e3 * old / steps as f64, 1e3 * one / steps as f64);
+            }
         }
     }
 

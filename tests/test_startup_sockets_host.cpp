@@ -66,7 +66,7 @@
 
 // Two limits that the protocol header reads from the GPU runtime.
 namespace ds41::runtime {
-inline constexpr int kMaxPrefillBatch = 16384;
+inline constexpr int kMaxPrefillBatch = 18432;
 struct Ds41KvPool { static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches; };
 } // namespace ds41::runtime
 
@@ -101,6 +101,7 @@ struct Mesh {
     bool connected_ = false;
     bool poisoned_ = false;
     bool ctrl_spin_enabled_ = false;
+    bool link_guard_ = false;
     int ctrl_spin_us_ = 0;
     int rank0_ctrl_fd_ = -1;
     std::array<int, ds41::kWorldSize> worker_ctrl_fds_{{-1, -1, -1, -1}};
@@ -151,7 +152,7 @@ int free_base_port() {
 }
 
 int connect_to(int port) {
-    for (int i = 0; i < 400; ++i) {
+    for (int i = 0; i < 4000; ++i) { // 20 s: a busy machine may start the listener late
         const int s = loopback_socket();
         const sockaddr_in a = loopback(port);
         if (::connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0) return s;
@@ -207,6 +208,69 @@ bool connect_rank(Mesh& m, int base, int layers = 43, CtrlTransport tr = CtrlTra
     if (!m.connect_control_sockets(m.rank_, m.world_size_, peers_at(m.world_size_, base), base, layers, tr)) return false;
     m.connected_ = true;
     return true;
+}
+
+void test_idle_control() {
+    for (int world : {1, 2, 3, 4}) {
+        Cluster c(world);
+        auto& root = *c.mesh[0];
+        for (int r = 1; r < world; ++r) {
+            int fds[2];
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+            root.worker_ctrl_fds_[r] = fds[0];
+            c.mesh[r]->rank0_ctrl_fd_ = fds[1];
+        }
+        for (int missing = 0; missing <= world; ++missing) {
+            const bool on = missing == world;
+            c.run([&](Mesh& m) {
+                m.connected_ = true;
+                int32_t rows = 8192 - m.rank_;
+                int whose = -1;
+                return m.agree_on_smallest(rows, whose, "chunk", m.rank_ != missing) &&
+                       rows == 8192 - (world - 1) && whose == world - 1;
+            });
+            CHECK(c.all_ok());
+            for (auto& m : c.mesh) CHECK(m->link_guard_ == on);
+            uint32_t ms = 0;
+            CHECK(root.idle_control_ok(&ms) && ms == (on && world > 1 ? 1000u : 0u));
+        }
+        if (world == 1) continue;
+        CHECK(!control_keepalive(root.worker_ctrl_fds_[1])); // no TCP options on a local socket
+        uint32_t ms = 1;
+        CHECK(send_all(c.mesh[1]->rank0_ctrl_fd_, "x", 1));
+        CHECK(root.idle_control_ok(&ms) && ms == 1);
+        char ch = 0;
+        CHECK(::recv(root.worker_ctrl_fds_[1], &ch, 1, MSG_DONTWAIT) == 1 && ch == 'x');
+        c.mesh.back()->close_all();
+        CHECK(!root.idle_control_ok(&ms));
+
+        // No listener or traffic needed to read the options back.
+        for (auto& m : c.mesh) m->close_all();
+        for (int r = 1; r < world; ++r) {
+            root.worker_ctrl_fds_[r] = loopback_socket();
+            c.mesh[r]->rank0_ctrl_fd_ = loopback_socket();
+        }
+        for (auto& m : c.mesh) CHECK(m->enable_link_guard());
+        for (int r = 1; r < world; ++r) {
+            for (int fd : {c.mesh[0]->worker_ctrl_fds_[r], c.mesh[r]->rank0_ctrl_fd_}) {
+                const auto option = [&](int level, int name) {
+                    int value = 0;
+                    socklen_t len = sizeof(value);
+                    CHECK(::getsockopt(fd, level, name, &value, &len) == 0);
+                    return value;
+                };
+                CHECK(option(SOL_SOCKET, SO_KEEPALIVE) != 0);
+#ifdef __APPLE__
+                CHECK(option(IPPROTO_TCP, TCP_KEEPALIVE) == 180);
+#else
+                CHECK(option(IPPROTO_TCP, TCP_KEEPIDLE) == 180);
+#endif
+                CHECK(option(IPPROTO_TCP, TCP_KEEPINTVL) == 15);
+                CHECK(option(IPPROTO_TCP, TCP_KEEPCNT) == 6);
+            }
+        }
+    }
+    std::puts("[PASS] idle controls, unanimous guard, unread data, missing last worker");
 }
 
 void test_plain_start() {
@@ -289,8 +353,16 @@ void test_silent_stranger_is_dropped() {
     g_connect_sec = 3;
     std::vector<int> fds;
     std::thread s([&] {
-        for (int i = 0; i < 20; ++i) fds.push_back(connect_to(base + 101)); // more than rank 0 keeps
-        CHECK(closed_within(fds[0], 2500));
+        fds.push_back(connect_to(base + 101));
+        // More than rank 0 keeps, but no faster than it takes them: only five fit in the queue of the port, and Linux
+        // lets the next one wait a full second. Three of those, and rank 0 has stopped listening, as it should.
+        const sockaddr_in a = loopback(base + 101);
+        for (int i = 1; i < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const int fd = connect_until(a, Clock::now() + std::chrono::milliseconds(100));
+            if (fd >= 0) fds.push_back(fd);
+        }
+        CHECK(closed_within(fds[0], 2500) && closed_within(fds.back(), 2500));
     });
     const double sec = seconds_of([&] { c.run([&](Mesh& m) { return connect_rank(m, base); }, /*absent=*/1); });
     s.join();
@@ -456,6 +528,32 @@ void test_connect_has_a_limit() {
     std::printf("[PASS] a connection attempt ends at the deadline (%zu connected, the last one took %.2f s)\n", in.size(), sec);
 }
 
+// All attempts of a client together have one limit, and none follows when rank 0 has left.
+void test_link_attempts_end() {
+    int fd[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    const auto never = Clock::time_point::max();
+    const auto tries = [&](bool server, int rank0_fd, Clock::time_point until, int works_at, int ms = 0) {
+        int        n    = 0;
+        const bool done = connect_link(server, rank0_fd, until, [&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            return ++n == works_at;
+        });
+        CHECK(done == (n == works_at));
+        return n;
+    };
+    CHECK(tries(false, fd[0], never, 3) == 3 && tries(false, -1, never, 3) == 3); // no connection to rank 0 is not a dead rank 0
+    CHECK(tries(true, fd[0], never, 3) == 1);
+    CHECK(tries(false, fd[0], Clock::now(), 1) == 1); // the first attempt always runs
+    const auto began = Clock::now();
+    CHECK(tries(false, fd[0], began + std::chrono::milliseconds(700), 21, 200) <= 3);
+    CHECK(Clock::now() - began < std::chrono::milliseconds(1500)); // without a limit 6 s
+    ::close(fd[1]);
+    CHECK(tries(false, fd[0], never, 21) == 1);
+    ::close(fd[0]);
+    std::printf("[PASS] a client stops trying at its limit, and when rank 0 has left\n");
+}
+
 void test_waiting_is_reported() {
     int fd[2];
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
@@ -500,10 +598,12 @@ void engine::test_peer_list() {
     std::printf("[PASS] the list of ranks takes whole port numbers only\n");
 }
 
-int main() {
+int main(int argc, char** argv) {
     using namespace engine;
     test_peer_list();
     std::signal(SIGPIPE, SIG_IGN);
+    test_idle_control();
+    if (argc == 2 && std::strcmp(argv[1], "--idle-only") == 0) return 0;
     (void)::setenv("DS41_RDMA_SETUP_TIMEOUT_MS", "1000", 1);
     test_plain_start();
     test_strangers_do_not_take_a_port();
@@ -514,6 +614,7 @@ int main() {
     test_barrier_waits_for_slow_links();
     test_agreement_with_a_rank_that_left();
     test_connect_has_a_limit();
+    test_link_attempts_end();
     test_waiting_is_reported();
     std::printf("test_startup_sockets_host: OK\n");
     return 0;

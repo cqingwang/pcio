@@ -2,6 +2,7 @@
 
 #include "ds41_first_token.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -200,9 +201,18 @@ void test_engine_order() {
 
     // The prompt goes into the index before the first committed token does.
     const size_t hook = req.find("void on_committed_token(int32_t tok) {");
-    const size_t flush = req.find("sam_prompt.flush(sam, prompt);", hook);
-    const size_t append = req.find("sam.append_tokens(&tok, 1);", hook);
+    const size_t flush = req.find("sam_prompt.flush(*sam, prompt);", hook);
+    const size_t append = req.find("sam->append_tokens(&tok, 1);", hook);
     CHECK(hook != std::string::npos && flush < append && append != std::string::npos);
+
+    // Only three ranks have this index, and one condition says so. Whoever reads it asks first whether it is there.
+    for (int world = 1; world <= 4; ++world) CHECK(ds41::tp::tp_feature_policy(world).renamed_copies == (world == 3));
+    CHECK(count(req + step + api, "make_unique<ds41::SkeletonSamIndex>") == 1u && count(req + step + api, ".renamed_copies)") == 1u);
+    const size_t condition = api.find(".renamed_copies) {"), made = api.find("r.sam = std::make_unique<ds41::SkeletonSamIndex>();");
+    const size_t armed = api.find("r.sam_prompt.armed = true;"), at_once = api.find("if (!engine->first_token_first) r.sam_prompt.flush(*r.sam, r.prompt);");
+    const size_t enters = api.find("engine->reqs.emplace(params->request_id, std::move(r));");
+    CHECK(api.find("r.prompt.push_back(ds41::kBosTokenId);") < condition && condition < made && made < armed && armed < at_once && at_once < enters && enters != std::string::npos);
+    CHECK(count(step, "r.sam->") == 1u && step.find("if (r.sam && static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len) {") < step.find("r.sam->"));
 
     // Both ticks after a step obey the same decision.
     CHECK(api.find("if (!defer_maint && engine->nvme_kv && !nvme_kv_tick_locked(engine))") != std::string::npos);

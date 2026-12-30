@@ -32,7 +32,7 @@
 //     ced_exact_win_tail_for_layer(20) = 128 + 127 * 19 = 2541 rows, so
 //     P - 2541 >= s + 2540, i.e. s <= P - 5081. We use the conservative
 //     2560 (= ced_keep_tail_for_layer(20), the non-exact trim) => P - 5100.
-//   - `ds41_swa_cone::min_replay_tokens()` = 3072 only covers the encoder cone
+//   - A replay of 3072 tokens only covers the encoder cone
 //     (2540) plus page guards; it ignores the trapezoid and is NOT sufficient.
 //
 // Two exactness levels (see the DS41_PREFIX_RESUME row in docs/tuning.md):
@@ -143,6 +143,11 @@ inline constexpr DispatchThresholds with_class_min(DispatchThresholds th, int32_
 inline constexpr uint32_t dispatch_class(int64_t m, const DispatchThresholds& th) noexcept {
     return (m > 1024 ? 1u : 0u) | (m >= th.sp_min_m ? 2u : 0u) | (m >= th.pp_min_m ? 4u : 0u) |
            (m >= th.kernel_min_m ? 8u : 0u);
+}
+
+// Do all text chunks of kDefaultClassMinRows rows and more run one class of kernels, however long they are?
+inline constexpr bool one_class(const DispatchThresholds& th) noexcept {
+    return std::max({th.sp_min_m, th.pp_min_m, th.kernel_min_m}) <= kDefaultClassMinRows;
 }
 
 // Smallest chunk in the class of a full chunk of `chunk` rows (for the startup log).
@@ -519,8 +524,8 @@ inline bool micro_cont_requested_in_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
     return e && *e && std::strcmp(e, "0") != 0;
 }
-// Strict opt-in ("1") used for three-rank continuation so malformed values like "false" never activate it.
-inline bool micro_cont_strict_opt_in_from_env() noexcept {
+// Exactly "1": also in a configuration that was never compared with a cold prefill (micro_cont_tail_ok).
+inline bool micro_cont_one_in_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
     return e && std::strcmp(e, "1") == 0;
 }
@@ -535,12 +540,12 @@ inline bool micro_cont_strict_opt_in_from_env() noexcept {
 inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact) noexcept {
     return park && binv_exact && ced_exact;
 }
-// The decoder tail of the exact trim. Four ranks need Cyclic-4 (DS41_CED_CYCLIC4_SP=1, the default). Three
-// ranks have no Cyclic-4 and crop the tail in blocks. Short continuations use the same kernels there, but
-// no test on three nodes has compared their bits yet, so they run only when `requested`
-// (DS41_PREFIX_MICRO_CONT=1 or DS41_L20_CKPT=1 is set). Otherwise such a turn replays about 5K rows.
-inline constexpr bool micro_cont_tail_ok(bool has_cyclic4, bool cyclic4_on, bool requested) noexcept {
-    return has_cyclic4 ? cyclic4_on : requested;
+// The decoder tail of the exact trim. `cyclic_on`: it really runs on cyclic rows. Four ranks need that (Cyclic-4,
+// DS41_CED_CYCLIC4_SP=1, the default). Two ranks have a block tail only. Three have a cyclic tail of their own
+// (DS41_TP3_CYCLIC3_CED, on by default), and with it 168 of 168 states of 56 continuations equal a cold prefill
+// (DS41_PREFIX_DIGEST=1). Their block tail was not compared, so it needs `asked`: DS41_PREFIX_MICRO_CONT=1 set by hand.
+inline constexpr bool micro_cont_tail_ok(int world, bool cyclic_on, bool asked) noexcept {
+    return world <= 2 || cyclic_on || (world == 3 && asked);
 }
 
 // The ranks of the cluster. Without sequence-parallel prefill several ranks run other mHC kernels in a cold chunk than
@@ -745,13 +750,16 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
 //   hit >  B, F between the two (only with DS41_PREFIX_CLASS_MIN_M above 1,025): refused.
 // Every row below hit must come from such chunks (Provenance::relaxed_end). Text prompts only: the
 // caller turns the rule off for prompts with images.
+// Checkpoint id for continuation-only pre-<think> checkpoint at P - 1 (see ds41_pre_think_ckpt.hpp).
+inline constexpr int32_t kCkptPreThink = 2;
+
 inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
                                               const Provenance& prov, const DispatchThresholds& th) noexcept {
     CkptGateResult r;
     const int32_t c = long_lane_chunk(chunk);
     const int32_t rows = prompt_len - hit;
     if (c <= kBinvSmallMaxM || hit <= 0 || rows <= 0 || rows > kBinvSmallMaxM) return r;
-    if (ckpt_id != 0) { // the finish-end checkpoint holds decode-written rows
+    if (ckpt_id != 0 && ckpt_id != kCkptPreThink) { // the finish-end checkpoint holds decode-written rows
         r.verdict = CkptGate::kNotPromptEnd;
         return r;
     }
@@ -810,6 +818,21 @@ inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prom
     }
     r.verdict = CkptGate::kContinuationClass;
     return r;
+}
+
+// DS41_PREFIX_SCAN_SKIP (rank 0): no search through the parked prompts if none can beat the checkpoint.
+inline bool scan_skip_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_SCAN_SKIP");
+    return e && std::strcmp(e, "1") == 0;
+}
+
+// Both planners replay at least kMinReplay rows. Ties keep the checkpoint.
+// Keep image diagnostics even when no donor can win.
+template<class Marks>
+inline bool skip_parked_scan(int32_t prompt, int32_t hit, const Marks& images,
+                             const std::vector<Marks>& slots) noexcept {
+    return hit > 0 && hit <= prompt && prompt - hit <= kMinReplay && images.empty() &&
+           std::all_of(slots.begin(), slots.end(), [](const auto& m) { return m.empty(); });
 }
 
 // Should a resume plan replace the checkpoint match (hit_len, exact)? Never against an
@@ -910,6 +933,7 @@ struct InflightRequest {
     // Best reuse the parked slots offer: matched tokens and first recomputed position.
     int32_t  parked_tokens = 0;
     int32_t  parked_start = 0;
+    bool     may_hold = true;  // false: only donors that already hold what the plan keeps
 };
 
 inline bool live_donor_eligible(const LiveDonor& d, const InflightRequest& rq) noexcept {
@@ -968,7 +992,7 @@ InflightChoice choose_live_donor(const InflightRequest& rq, const std::vector<Li
             const Plan p = plan_best(rq.level, in);
             if (worth(p)) take(now, InflightAction::kAttach, p, d);
         }
-        if (d.prefilling()) {
+        if (rq.may_hold && d.prefilling()) {
             in.donor_len = d.prompt_len;
             in.lcp = lcp;
             in.prov = predict_prompt_provenance(d.prov, d.prefill_done, d.first_chunk, d.prompt_len, rq.chunk, rq.disp,
@@ -982,6 +1006,21 @@ InflightChoice choose_live_donor(const InflightRequest& rq, const std::vector<Li
         return later;
     }
     return now;
+}
+
+// The longest beginning of `rq` that the cache can hold once the running requests have ended, at most: what they share with it,
+// also what they have still to read. The checkpoint at the end of a prompt needs no replay, so it can hold more than any plan above.
+template <class ReuseCap>
+int32_t shared_with_running(const InflightRequest& rq, const std::vector<LiveDonor>& donors, ReuseCap&& reuse_cap) {
+    int32_t best = 0;
+    for (LiveDonor d : donors) {
+        d.waiting = false; // it reads its prompt later
+        if (!live_donor_eligible(d, rq)) continue;
+        const int32_t match = common_prefix_len(d.tokens, static_cast<size_t>(d.prompt_len),
+                                                rq.prompt, static_cast<size_t>(rq.prompt_len));
+        best = std::max(best, std::min(match, static_cast<int32_t>(reuse_cap(d, match))));
+    }
+    return best;
 }
 
 // State of a held request (inactive by default).

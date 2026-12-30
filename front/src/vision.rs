@@ -1,16 +1,19 @@
 //! Clean-room image decoding and DeepSeek-V4.1-Flash-1214 vision preprocessing.
 //!
-//! Zero external crates: uses vendored `stb_image.h` (PNG + JPEG only, bounded
-//! memory allocator via `img/decode.c`) and pure-Rust base64 + PIL-compatible
+//! Zero external crates: uses vendored `stb_image.h` (PNG + JPEG) and a
+//! vendored single-file libwebp decoder (`img/vendor/webpdec.h`, WebP lossy,
+//! lossless, alpha and first-frame animation), both behind the bounded-memory
+//! allocator of `img/decode.c`, plus pure-Rust base64 and PIL-compatible
 //! antialiased bicubic resize (`ImageOps.pad(..., method=BICUBIC)`).
 
 use crate::ffi;
 use crate::vision_cache::{FeatureBuf, FeatureCache, Grid, Lookup, SourceId, FEATURE_DIM};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::os::raw::{c_int, c_uchar};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 
 pub const VISION_PATCH_SIZE: u32 = 14;
 pub const VISION_PATCH_DIM: usize = 3 * 14 * 14; // 588
@@ -20,15 +23,17 @@ pub const VISION_MAX_VIT_DIM: u32 = VISION_MAX_IMAGE_TOKENS * VISION_DOWNSAMPLE_
 pub const VISION_MAX_PATCHES: u64 = 16_384;
 pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 
-pub const MAX_IMAGES_PER_REQUEST: usize = 32;
-pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 16_384;
+pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
+/// Of them so many can lie behind the reused prefix, with `limits::new_vision_tokens` together.
+pub const MAX_NEW_IMAGES: usize = 128;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
-pub const MAX_OUTSTANDING_VISION_HOST_BYTES: usize = 256 * 1024 * 1024; // 256 MiB aggregate cap
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
 pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const DECODE_MEM_BUDGET: usize = 192 * 1024 * 1024;
+/// What all decoders together take for a moment, whatever the format: 568 MiB. What goes above the default limits leaves them room.
+pub const DECODING_BYTES: usize = MAX_CONCURRENT_IMAGE_DECODES * (DECODE_MEM_BUDGET + 3 * MAX_IMAGE_PIXELS as usize);
 
 extern "C" {
     fn ds41_img_info(
@@ -47,27 +52,101 @@ extern "C" {
         expected_h: c_int,
         budget: usize,
     ) -> c_int;
+
+    fn ds41_webp_info(
+        data: *const c_uchar,
+        len: c_int,
+        w: *mut c_int,
+        h: *mut c_int,
+        budget: usize,
+    ) -> c_int;
+
+    fn ds41_webp_decode_rgb(
+        data: *const c_uchar,
+        len: c_int,
+        dst_rgb: *mut c_uchar,
+        expected_w: c_int,
+        expected_h: c_int,
+        budget: usize,
+    ) -> c_int;
 }
 
 // ============================================================================
-// Watchdog-safe Decode Concurrency Semaphore (max 2 concurrent C decodes)
-// and Aggregate Outstanding Host Patch Slab Reservation (<= 256 MiB)
+// Watchdog-safe Decode Concurrency Semaphore (max 2 concurrent C decodes, 6 looks into the cache)
+// and Aggregate Outstanding Host Patch Slab Reservation (<= limits::host_patch_bytes, 256 MiB by default)
 // ============================================================================
 
 struct DecodeSemaphore {
+    places: usize,
     active: Mutex<usize>,
     cv: Condvar,
 }
 
-fn decode_semaphore() -> &'static DecodeSemaphore {
-    static SEM: OnceLock<DecodeSemaphore> = OnceLock::new();
-    SEM.get_or_init(|| DecodeSemaphore {
-        active: Mutex::new(0),
-        cv: Condvar::new(),
-    })
+/// Places for the decoders. Nobody waits for one of them with an image file in memory.
+static DECODERS: DecodeSemaphore = DecodeSemaphore { places: MAX_CONCURRENT_IMAGE_DECODES, active: Mutex::new(0), cv: Condvar::new() };
+/// Places for a look into the feature cache, which needs the whole file for a moment. So a cached image does not wait for a
+/// decoder. Whoever gets a decoder at once keeps its place here meanwhile, so there are four more places than decoders.
+static LOOKS: DecodeSemaphore = DecodeSemaphore { places: MAX_CONCURRENT_IMAGE_DECODES + 4, active: Mutex::new(0), cv: Condvar::new() };
+
+struct DecodePermit(&'static DecodeSemaphore);
+
+/// Front end only: the images of one request alone need more than the budget. This number minus the MiB is the error code.
+const IMAGES_NEVER_FIT: i32 = -1_000_000;
+/// The same: more images behind the reused prefix than the engine takes.
+const TOO_MANY_NEW: i32 = -10_000_000;
+
+/// Can the engine take these images, those behind the reused prefix, at all? If not, the code for `never_fit_text`.
+pub fn new_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
+    let (count, tokens) = images.fold((0, 0), |(n, t), i| (n + 1, t + i.span_tokens));
+    if count > MAX_NEW_IMAGES || tokens > crate::limits::new_vision_tokens() { Err(TOO_MANY_NEW) } else { Ok(()) }
 }
 
-struct DecodePermit;
+/// Prepares the images of a request. `files`: their base64 texts in the order of the prompt. The last one comes first, because only
+/// the last images can be new if the request is to go through: MAX_NEW_IMAGES with `limits::new_vision_tokens` together. The ones before
+/// them need only their size and identity. So a request never holds more than one with nothing but new images, and no more images
+/// are decoded. An error comes with the index of the image.
+pub fn prepare_images(files: &[&str], cache: &FeatureCache, request: &Preparing) -> Result<Vec<PreparedImage>, (usize, String)> {
+    let (mut images, mut tokens, mut can_be_new) = (Vec::with_capacity(files.len()), 0, true);
+    for (i, file) in files.iter().enumerate().rev() {
+        can_be_new &= images.len() < MAX_NEW_IMAGES;
+        let mut prepare = || {
+            request.check()?;
+            let mut img = if can_be_new { resolve_image_until(file, cache, request)? } else { resolve_size(file, cache, request)? };
+            tokens += img.span_tokens;
+            if can_be_new && tokens > crate::limits::new_vision_tokens() {
+                can_be_new = false;
+                img = PreparedImage::from_grid(img.grid(), img.source_id, None, Vec::new())?;
+            }
+            Ok(img)
+        };
+        images.push(prepare().map_err(|err| (i, err))?);
+    }
+    images.reverse();
+    Ok(images)
+}
+
+/// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
+pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
+    let bytes: usize = images.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
+    if bytes > crate::limits::host_patch_bytes() { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
+}
+
+/// The same for the next submit, by what the engine said to this one: only images that it did not skip, because those in the reused
+/// prefix need no pixels. With encoder jobs only cached images that are to be compared bring any.
+fn next_pixels_can_fit(images: &[PreparedImage], jobs: bool) -> Result<(), i32> {
+    pixels_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {
+        (!jobs || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
+    }))
+}
+
+pub fn never_fit_text(rc: i32) -> Option<String> {
+    let old = "Old images of the conversation count again if it is no longer cached, for example after a restart of the server: remove some of them or start a new conversation";
+    if rc == TOO_MANY_NEW {
+        return Some(format!("too many new images for one request: the server reads up to {MAX_NEW_IMAGES} at a time, with {} tokens together. Send new images over several turns. {old}", crate::limits::new_vision_tokens()));
+    }
+    let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), crate::limits::host_patch_bytes() >> 20);
+    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones, or raise DS41_VISION_HOST_MIB on the server. {old}"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitResolveError {
@@ -92,6 +171,13 @@ enum DecodeWaitError {
 }
 
 impl DecodeSemaphore {
+    fn try_acquire(&'static self) -> Option<DecodePermit> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let free = *active < self.places;
+        *active += usize::from(free);
+        free.then(|| DecodePermit(self)) // not `then_some`: that makes a permit in any case, and its drop gives a place back
+    }
+
     fn acquire_until(
         &self,
         deadline: Option<std::time::Instant>,
@@ -114,37 +200,18 @@ impl DecodeSemaphore {
             // Always recheck disconnect and deadline BEFORE granting a permit, even when
             // capacity became available concurrently while waiting to reacquire the mutex.
             if let Err(err) = check_abort() {
-                if *active < MAX_CONCURRENT_IMAGE_DECODES {
+                if *active < self.places {
                     self.cv.notify_all();
                 }
                 return Err(err);
             }
-            if *active < MAX_CONCURRENT_IMAGE_DECODES {
+            if *active < self.places {
                 *active += 1;
                 return Ok(());
             }
-            if let Some(dl) = deadline {
-                let now = std::time::Instant::now();
-                if now >= dl {
-                    return Err(DecodeWaitError::TimedOut);
-                }
-                let slice = dl
-                    .saturating_duration_since(now)
-                    .min(std::time::Duration::from_millis(50));
-                let (guard, timeout_res) = self
-                    .cv
-                    .wait_timeout(active, slice)
-                    .unwrap_or_else(|e| e.into_inner());
-                active = guard;
-                if timeout_res.timed_out() && std::time::Instant::now() >= dl {
-                    if *active < MAX_CONCURRENT_IMAGE_DECODES {
-                        self.cv.notify_all();
-                    }
-                    return Err(DecodeWaitError::TimedOut);
-                }
-            } else {
-                active = self.cv.wait(active).unwrap_or_else(|e| e.into_inner());
-            }
+            let slice = std::time::Duration::from_millis(50); // then look at the connection again
+            let slice = deadline.map_or(slice, |dl| dl.saturating_duration_since(std::time::Instant::now()).min(slice));
+            active = self.cv.wait_timeout(active, slice).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -157,23 +224,34 @@ impl DecodeSemaphore {
 }
 
 impl DecodePermit {
-    fn acquire() -> Self {
-        Self::acquire_until(None, &|| false)
-            .expect("unbounded DecodePermit::acquire cannot time out or disconnect")
-    }
-
     fn acquire_until(
         deadline: Option<std::time::Instant>,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<Self, DecodeWaitError> {
-        decode_semaphore().acquire_until(deadline, disconnected)?;
-        Ok(DecodePermit)
+        DECODERS.acquire_until(deadline, disconnected)?;
+        Ok(DecodePermit(&DECODERS))
     }
+
+    /// A file is taken out of the text of a request only by whoever has a place.
+    fn file(&self, base64: &str) -> Result<Vec<u8>, String> {
+        decode_base64(base64)
+    }
+}
+
+#[cfg(test)]
+pub fn take_all_places() -> impl Sized {
+    let all = |places: &'static DecodeSemaphore| -> Vec<_> { (0..places.places).map(|_| places.try_acquire().unwrap()).collect() };
+    [all(&DECODERS), all(&LOOKS)]
+}
+
+#[cfg(test)]
+pub fn take_decoders() -> impl Sized {
+    [DECODERS.try_acquire().unwrap(), DECODERS.try_acquire().unwrap()]
 }
 
 impl Drop for DecodePermit {
     fn drop(&mut self) {
-        decode_semaphore().release();
+        self.0.release();
     }
 }
 
@@ -187,6 +265,14 @@ pub struct VisionHostGuard<'a> {
 
 pub type VisionHostReservation = VisionHostGuard<'static>;
 
+/// How an error starts when other requests hold the memory for images.
+const BUDGET_EXCEEDED: &str = "vision host memory budget exceeded";
+
+/// The client may try again later: the answer is a 503 or 529 and not a 400.
+pub fn is_overload(err: &str) -> bool {
+    err.starts_with(BUDGET_EXCEEDED)
+}
+
 impl<'a> VisionHostGuard<'a> {
     pub fn try_reserve_in(counter: &'a AtomicUsize, bytes: usize, cap: usize) -> Result<Self, String> {
         if bytes == 0 {
@@ -199,7 +285,7 @@ impl<'a> VisionHostGuard<'a> {
                 .filter(|&v| v <= cap)
                 .ok_or_else(|| {
                     format!(
-                        "vision host memory budget exceeded (active={} + need={} > cap={} bytes)",
+                        "{BUDGET_EXCEEDED} (active={} + need={} > cap={} bytes)",
                         cur, bytes, cap
                     )
                 })?;
@@ -218,7 +304,8 @@ impl<'a> VisionHostGuard<'a> {
 
 impl VisionHostReservation {
     pub fn try_reserve(bytes: usize) -> Result<Self, String> {
-        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, MAX_OUTSTANDING_VISION_HOST_BYTES)
+        let held = OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire);
+        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, free_ram_limit(held, bytes, crate::limits::host_patch_bytes()))
     }
 }
 
@@ -236,6 +323,121 @@ pub fn outstanding_vision_host_bytes() -> usize {
     OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire)
 }
 
+/// Bounds for what all waiting requests keep together: image files (`KeptFile`) and the input that /v1/responses is
+/// going to store. With the default settings its longest conversation fits into the lower one (216 MiB of files, 32 MiB of input).
+/// Conversations that leave its store while a request uses them come on top (`count_kept`), at most as much as the store holds.
+const MIN_KEPT_FILE_BYTES: usize = 256 << 20;
+const MAX_KEPT_FILE_BYTES: usize = 1 << 30;
+static KEPT_FILE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The upper bound for the requests that wait for a look or a decoder (`Preparing`). They hold no files, only what they
+/// brought and the messages made from it. The lower bound is the same as above: twelve requests with an image of 15 MiB.
+const MAX_PREPARING_BYTES: usize = 2 << 30;
+static PREPARING_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The limit while `held` bytes are kept: with them MemAvailable stays above `floor`.
+pub(crate) fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
+    let bytes = available.map_or(0, |a| (held as u64).saturating_add(a).saturating_sub(floor));
+    (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, max)
+}
+
+/// The limit for `need` more bytes. Up to 256 MiB, the default of the limits, no look at the free RAM is needed.
+pub fn free_ram_limit(held: usize, need: usize, max: usize) -> usize {
+    if held.saturating_add(need) <= MIN_KEPT_FILE_BYTES {
+        MIN_KEPT_FILE_BYTES
+    } else {
+        kept_file_limit(held, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes() + DECODING_BYTES as u64, max)
+    }
+}
+
+/// Room for `need` bytes that a request keeps while it waits. The room is given back when the guard is dropped.
+pub fn reserve_kept(need: usize) -> Result<VisionHostReservation, String> {
+    reserve_waiting(&KEPT_FILE_BYTES, MAX_KEPT_FILE_BYTES, need)
+}
+
+fn reserve_waiting(counter: &'static AtomicUsize, max: usize, need: usize) -> Result<VisionHostReservation, String> {
+    let mut held = counter.load(Ordering::Acquire);
+    loop {
+        let all = held.saturating_add(need);
+        // These bytes are in memory already, so MemAvailable does not count them any more.
+        let limit = if all <= MIN_KEPT_FILE_BYTES {
+            MIN_KEPT_FILE_BYTES
+        } else {
+            kept_file_limit(all, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes(), max)
+        };
+        // Nothing needs no room, also while less than `held` is allowed.
+        let fits = need == 0 || all <= limit;
+        // The limit belongs to this `held`: if that has changed meanwhile, look again.
+        match counter.compare_exchange(held, if fits { all } else { held }, Ordering::AcqRel, Ordering::Acquire) {
+            Err(now) => held = now,
+            Ok(_) if fits => return Ok(VisionHostGuard { counter, bytes: need }),
+            Ok(_) => {
+                let mib = |b: usize| b.div_ceil(1 << 20);
+                return Err(format!(
+                    "{BUDGET_EXCEEDED}: waiting requests hold {} MiB of images and long inputs, this one needs {} MiB, the limit is {} MiB now; {}",
+                    mib(held), mib(need), mib(limit), if need > limit { "the input is too large, send less" } else { "try again later or send less" }
+                ));
+            }
+        }
+    }
+}
+
+impl VisionHostReservation {
+    /// Changes the size of a `reserve_kept`. Less always works, and nobody else gets the room in between.
+    pub fn resize_kept(mut self, bytes: usize) -> Result<Self, String> {
+        if bytes > self.bytes {
+            std::mem::forget(reserve_kept(bytes - self.bytes)?); // part of this one now
+        } else {
+            self.counter.fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+        }
+        self.bytes = bytes;
+        Ok(self)
+    }
+}
+
+/// Counts bytes that a waiting request holds already, also above the limit. New ones are refused until there is room again.
+pub fn count_kept(bytes: usize) -> VisionHostReservation {
+    KEPT_FILE_BYTES.fetch_add(bytes, Ordering::AcqRel);
+    VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes }
+}
+
+/// Bytes of a picture file whose pixels the engine may ask for later. They count until they are dropped.
+#[derive(Debug)]
+struct KeptFile {
+    bytes: Vec<u8>,
+    _reservation: VisionHostReservation,
+}
+
+impl KeptFile {
+    fn new(bytes: Vec<u8>) -> Result<Self, String> {
+        let _reservation = reserve_kept(bytes.len())?;
+        Ok(Self { bytes, _reservation })
+    }
+
+    fn none() -> Self {
+        Self { bytes: Vec::new(), _reservation: VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes: 0 } }
+    }
+}
+
+#[cfg(test)]
+pub fn kept_file_bytes() -> usize {
+    KEPT_FILE_BYTES.load(Ordering::Acquire)
+}
+
+/// What the thread of each request that waits for a decoder has allocated.
+#[cfg(test)]
+pub static HELD_BEHIND_DECODERS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn preparing_bytes() -> usize {
+    PREPARING_BYTES.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub fn fill_preparing(bytes: usize) -> VisionHostReservation {
+    reserve_waiting(&PREPARING_BYTES, MAX_PREPARING_BYTES, bytes).unwrap()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageGridPlan {
     pub n_vit_h: u32,
@@ -245,6 +447,13 @@ pub struct ImageGridPlan {
     pub best_height: u32,
     pub best_width: u32,
     pub span_tokens: u32,
+}
+
+impl ImageGridPlan {
+    fn grid(&self) -> Grid {
+        let ImageGridPlan { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens, .. } = *self;
+        Grid { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens }
+    }
 }
 
 #[derive(Debug)]
@@ -263,9 +472,9 @@ pub struct PreparedImage {
     pub features: Option<Arc<FeatureBuf>>,
     /// Where the engine copies the encoder output for the cache.
     features_out: Option<FeatureBuf>,
-    /// Source bytes of an image seen before whose features are not cached: decoded only if the
-    /// engine asks for it (it may lie inside the reused prefix).
-    raw: Vec<u8>,
+    /// Source bytes of an image seen before whose features are not cached or are to be compared
+    /// (DS41_VISION_CACHE_VERIFY): decoded only if the engine asks for it (it may lie inside the reused prefix).
+    raw: KeptFile,
     /// Submit without the patches: the engine must not run the ViT inside the call (`submit_resolving_with`).
     withhold_patches: bool,
     /// `features` come from an encoder job of this request, not from the cache.
@@ -276,6 +485,12 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
+    /// Bytes that stay in memory for this request: pixels, file and rows. The cache can let go of its rows meanwhile, so they count.
+    pub fn held_bytes(&self) -> usize {
+        let rows = [self.features.as_deref(), self.features_out.as_ref()].into_iter().flatten().map(|f| f.bytes() as usize);
+        std::mem::size_of_val(self.patches_f32.as_slice()) + self.raw.bytes.len() + rows.sum::<usize>()
+    }
+
     fn grid(&self) -> Grid {
         Grid {
             n_vit_h: self.n_vit_h,
@@ -298,7 +513,7 @@ impl PreparedImage {
             source_id,
             features,
             features_out: None,
-            raw,
+            raw: KeptFile::new(raw)?,
             withhold_patches: false,
             encoded: false,
             result: 0,
@@ -306,8 +521,17 @@ impl PreparedImage {
         })
     }
 
+    pub fn prepare_submit(&mut self, cache: &FeatureCache, jobs: bool) {
+        self.withhold_patches = jobs && self.features.is_none();
+        if self.withhold_patches {
+            self.features_out = None;
+        } else if !self.patches_f32.is_empty() && self.features.is_none() && self.features_out.is_none() {
+            self.features_out = cache.output_buffer(self.span_tokens);
+        }
+    }
+
     /// Hands the patches over to an encoder job.
-    fn take_encode_input(&mut self) -> Result<EncodeInput, SubmitResolveError> {
+    pub fn take_encode_input(&mut self) -> Result<EncodeInput, SubmitResolveError> {
         let rows = FeatureBuf::zeroed(self.span_tokens as usize * FEATURE_DIM)
             .ok_or(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))?;
         let none = VisionHostReservation::try_reserve(0).map_err(|_| SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))?;
@@ -321,30 +545,13 @@ impl PreparedImage {
         })
     }
 
-    fn has_pixels(&self) -> bool {
-        !self.patches_f32.is_empty() || self.features.is_some()
-    }
-
-    /// Decode and preprocess a deferred image now.
-    fn materialize(&mut self) -> Result<(), String> {
-        if !self.patches_f32.is_empty() {
-            return Ok(());
-        }
-        let p = prepare_image_from_bytes(&self.raw)?;
-        if p.grid() != self.grid() {
-            return Err("image grid changed between decodes".to_string());
-        }
-        self.patches_f32 = p.patches_f32;
-        self._host_reservation = p._host_reservation;
-        self.raw = Vec::new();
-        Ok(())
-    }
-
     /// Decode and preprocess a deferred image now, honouring an optional deadline and disconnect check.
+    /// `make_room` gives some pixel memory back and returns false if there is none.
     fn materialize_until(
         &mut self,
         deadline: Option<std::time::Instant>,
         disconnected: &dyn Fn() -> bool,
+        make_room: &mut dyn FnMut() -> bool,
     ) -> Result<(), SubmitResolveError> {
         if !self.patches_f32.is_empty() {
             return Ok(());
@@ -357,15 +564,30 @@ impl PreparedImage {
                 return Err(SubmitResolveError::TimedOut);
             }
         }
-        let p = prepare_image_from_bytes_until(&self.raw, deadline, disconnected)?;
+        let p = prepare_image_from_bytes_until(&self.raw.bytes, deadline, disconnected, make_room)?;
         if p.grid() != self.grid() {
             eprintln!("ds41-serve: deferred image decode failed: image grid changed between decodes");
             return Err(SubmitResolveError::Engine(ffi::DS41_ERR_INVALID_ARG));
         }
         self.patches_f32 = p.patches_f32;
         self._host_reservation = p._host_reservation;
-        self.raw = Vec::new();
+        if self.features.is_none() {
+            self.raw = KeptFile::none();
+        }
         Ok(())
+    }
+
+    /// Gives the pixels back that the engine was to compare with the features. The next `materialize_until` decodes them again.
+    fn release_comparison(&mut self) {
+        if self.features.is_some() && !self.patches_f32.is_empty() {
+            self.release_pixels();
+            self.result = ffi::DS41_IMAGE_NEEDED;
+        }
+    }
+
+    fn release_pixels(&mut self) {
+        self.patches_f32 = Vec::new();
+        self._host_reservation = VisionHostGuard { counter: &OUTSTANDING_HOST_PATCH_BYTES, bytes: 0 };
     }
 
     pub fn ffi_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
@@ -375,7 +597,8 @@ impl PreparedImage {
             } else {
                 self.patches_f32.as_ptr()
             },
-            features_bf16: self.features.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+            // Left out while `raw` waits: so the engine asks for the pixels, unless the prefix holds the image.
+            features_bf16: self.features.as_ref().filter(|_| self.raw.bytes.is_empty() || !self.patches_f32.is_empty()).map_or(std::ptr::null(), |f| f.as_ptr()),
             features_out: self.features_out.as_mut().map_or(std::ptr::null_mut(), FeatureBuf::as_mut_ptr),
             source_id: self.source_id,
             n_vit_h: self.n_vit_h,
@@ -384,36 +607,112 @@ impl PreparedImage {
             n_llm_w: self.n_llm_w,
             span_start: self.span_start,
             span_len: self.span_tokens,
-            flags: if verify { ffi::DS41_IMAGE_FLAG_VERIFY } else { 0 },
+            flags: if verify && self.features.is_some() { ffi::DS41_IMAGE_FLAG_VERIFY } else { 0 },
             result: 0,
         }
     }
 }
 
-/// Resolve source bytes to an image: cached features, a deferred decode for an image of an earlier
-/// admitted request, or a full decode.
-pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage, String> {
-    if !cache.is_active() {
-        return prepare_image_from_bytes(&raw);
+/// A request while its images are prepared. It counts from the first time it has to wait until it has all its images.
+/// This keeps many clients with long texts and large images away from the last free memory. It is not exact to the byte: a
+/// request that is built for it can hold a few times what it counts, as it can while its body arrives, where nothing counts.
+pub struct Preparing<'a> {
+    disconnected: &'a dyn Fn() -> bool,
+    /// What the request holds, without files and pixels.
+    bytes: Cell<usize>,
+    rooms: RefCell<Vec<VisionHostReservation>>,
+}
+
+impl<'a> Preparing<'a> {
+    pub fn new(disconnected: &'a dyn Fn() -> bool, bytes: usize) -> Self {
+        Self { disconnected, bytes: Cell::new(bytes), rooms: RefCell::default() }
     }
+
+    /// The request has `bytes` more now, for example a message for the prompt.
+    pub fn holds(&self, bytes: usize) {
+        self.bytes.set(self.bytes.get().saturating_add(bytes));
+    }
+
+    /// Before every step that takes time.
+    pub fn check(&self) -> Result<(), String> {
+        if (self.disconnected)() { Err("client disconnected".to_string()) } else { Ok(()) }
+    }
+
+    fn place(&self, places: &'static DecodeSemaphore) -> Result<DecodePermit, String> {
+        self.check()?;
+        if let Some(free) = places.try_acquire() {
+            return Ok(free);
+        }
+        let mut rooms = self.rooms.borrow_mut();
+        let counted: usize = rooms.iter().map(|r| r.bytes).sum();
+        let need = crate::response_store::above_free_part(self.bytes.get()).saturating_sub(counted);
+        if need > 0 {
+            rooms.push(reserve_waiting(&PREPARING_BYTES, MAX_PREPARING_BYTES, need)?);
+        }
+        #[cfg(test)]
+        if std::ptr::eq(places, &DECODERS) {
+            HELD_BEHIND_DECODERS.lock().unwrap().push(crate::responses::tests::held());
+        }
+        places.acquire_until(None, self.disconnected).map_err(|_| "client disconnected".to_string())?;
+        Ok(DecodePermit(places))
+    }
+}
+
+/// Resolve a file in base64 to an image: cached features, a deferred decode for an image of an earlier
+/// admitted request, or a full decode, unless the client is gone.
+pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
+    if !cache.is_active() {
+        let decoder = request.place(&DECODERS)?;
+        return prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder);
+    }
+    let look = request.place(&LOOKS)?;
+    let raw = look.file(base64)?;
     let id = cache.source_id(&raw);
     match cache.lookup(&id) {
         Lookup::Hit(grid, f) => {
             debug_assert_eq!(f.bytes(), grid.span_tokens as u64 * FEATURE_DIM as u64 * 2);
+            // To compare the features, the engine needs the pixels, too.
             let keep = if cache.verify() { raw } else { Vec::new() };
-            let mut img = PreparedImage::from_grid(grid, id, Some(f), keep)?;
-            if cache.verify() {
-                img.materialize()?;
-            }
-            Ok(img)
+            PreparedImage::from_grid(grid, id, Some(f), keep)
         }
         Lookup::Known(grid) => PreparedImage::from_grid(grid, id, None, raw),
         Lookup::Unknown => {
-            let mut img = prepare_image_from_bytes(&raw)?;
+            request.check()?;
+            let (raw, decoder) = match DECODERS.try_acquire() {
+                Some(free) => (raw, free),
+                None => {
+                    // Whoever waits gives the file back, and decodes the text again when it is its turn.
+                    drop(raw);
+                    drop(look);
+                    let decoder = request.place(&DECODERS)?;
+                    (decoder.file(base64)?, decoder)
+                }
+            };
+            let mut img = prepare_image_from_bytes_with_permit(raw, decoder)?;
             img.source_id = id;
             Ok(img)
         }
     }
+}
+
+/// The size and identity of an image, without rows, pixels or file. Of a new one only the header is read.
+fn resolve_size(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
+    let look = request.place(&LOOKS)?;
+    let raw = look.file(base64)?;
+    let id = if cache.is_active() { cache.source_id(&raw) } else { [0; 32] };
+    let grid = match cache.lookup(&id) {
+        Lookup::Hit(grid, _) | Lookup::Known(grid) => grid,
+        Lookup::Unknown => {
+            let (w, h) = image_size(&raw)?;
+            plan_image_grid_1214(w, h)?.grid()
+        }
+    };
+    PreparedImage::from_grid(grid, id, None, Vec::new())
+}
+
+#[cfg(test)]
+pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage, String> {
+    resolve_image_until(&crate::tests::to_base64(&raw), cache, &Preparing::new(&|| false, 0))
 }
 
 /// Patches for one encoder job (DS41_VISION_ASYNC=1) and the buffer for its rows.
@@ -435,6 +734,8 @@ pub struct EncodeRequest {
     pub deadline: Option<std::time::Instant>,
     /// Set by the waiting thread when it gives up.
     pub cancelled: Arc<AtomicBool>,
+    /// The answer if the server stops.
+    pub stopped_rc: i32,
     pub reply: SyncSender<Result<FeatureBuf, SubmitResolveError>>,
 }
 
@@ -455,8 +756,16 @@ impl EncodeQueue {
         self.waiting.push_back(req);
     }
 
+    /// The last job that the engine does not have yet and somebody still waits for.
+    pub fn take_back(&mut self) -> Option<EncodeRequest> {
+        self.waiting.retain(|req| !req.cancelled.load(Ordering::Acquire));
+        self.waiting.pop_back()
+    }
+
     /// Give up cancelled jobs, answer finished ones and start waiting ones. Call it before every step.
-    pub fn service(&mut self, engine: &ffi::LoadedEngine) {
+    /// Returns DS41_ERR_INTERNAL if the engine was lost while it started a job.
+    pub fn service(&mut self, engine: &ffi::LoadedEngine) -> Option<i32> {
+        let mut lost = None;
         let now = std::time::Instant::now();
         for (job, mut req) in std::mem::take(&mut self.running) {
             let done = if req.cancelled.load(Ordering::Acquire) {
@@ -482,7 +791,9 @@ impl EncodeQueue {
                 }
             };
             let _ = engine.vision_cancel(job); // the engine frees a job only when its owner lets go
-            let _ = req.reply.send(done.map(|()| req.input.rows));
+            let EncodeInput { rows, _host_reservation, .. } = req.input;
+            drop(_host_reservation); // before the answer: the thread that waits may need this memory for its next image
+            let _ = req.reply.send(done.map(|()| rows));
         }
         while let Some(req) = self.waiting.pop_front() {
             if req.cancelled.load(Ordering::Acquire) {
@@ -518,25 +829,31 @@ impl EncodeQueue {
                     break;
                 }
                 Err(rc) => {
+                    lost = lost.or((rc == ffi::DS41_ERR_INTERNAL).then_some(rc));
                     let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
                 }
             }
         }
+        lost
     }
 
     /// Answer everyone with `rc` without calling the engine (it has failed, or abort_all follows).
     pub fn fail_all(&mut self, rc: i32) {
+        self.fail_each(|_| rc);
+    }
+
+    fn fail_each(&mut self, rc: impl Fn(&EncodeRequest) -> i32) {
         for req in self.waiting.drain(..).chain(self.running.drain(..).map(|(_, r)| r)) {
-            let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
+            let _ = req.reply.send(Err(SubmitResolveError::Engine(rc(&req))));
         }
     }
 
     /// Shutdown: also end the jobs in the engine.
-    pub fn shut_down(&mut self, engine: &ffi::LoadedEngine, rc: i32) {
+    pub fn shut_down(&mut self, engine: &ffi::LoadedEngine) {
         for (job, _) in &self.running {
             let _ = engine.vision_cancel(*job);
         }
-        self.fail_all(rc);
+        self.fail_each(|req| req.stopped_rc);
     }
 }
 
@@ -567,8 +884,8 @@ pub fn submit_resolving_until<T>(
 /// images). If the engine needs pixels of a deferred image (DS41_ERR_IMAGE_DATA: it is not
 /// inside the reused prefix), decode it here, on the HTTP thread, and submit again.
 ///
-/// With `encode` (DS41_VISION_ASYNC=1) no submit carries patches to encode: the images the engine asks
-/// for go through `encode` first, one after the other, and are submitted as features.
+/// With `encode` the driver may let ready patches through. Images the engine asks for go
+/// through `encode` one after the other and are submitted as features.
 pub fn submit_resolving_with<T>(
     cache: &FeatureCache,
     mut prompt: Vec<i32>,
@@ -578,15 +895,11 @@ pub fn submit_resolving_with<T>(
     mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
-    for attempt in 0..3 {
+    let mut attempts = images.len() + 1;
+    while attempts > 0 {
+        attempts -= 1;
         for img in &mut images {
-            img.withhold_patches = encode.is_some() && img.features.is_none();
-            if img.withhold_patches {
-                continue;
-            }
-            if !img.patches_f32.is_empty() && img.features.is_none() && img.features_out.is_none() {
-                img.features_out = cache.output_buffer(img.span_tokens);
-            }
+            img.prepare_submit(cache, encode.is_some());
         }
         let (rc, out, p, imgs) = submit(prompt, images);
         prompt = p;
@@ -607,14 +920,32 @@ pub fn submit_resolving_with<T>(
             }
             return Ok(out);
         }
+        // The engine looks at the free RAM before it asks for pixels. Without encoder jobs, pixels that never fit are the better
+        // reason: no other time helps. An image that the engine said nothing about has 0 and counts only with pixels it already has.
+        if rc == ffi::DS41_ERR_OOM_FLOOR && encode.is_none() {
+            next_pixels_can_fit(&images, false).map_err(SubmitResolveError::Engine)?;
+        }
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
-        // First ask: decode what is needed. A second ask means the reusable prefix shrank in
-        // between (the donor was evicted): decode everything.
-        for img in images.iter_mut().filter(|i| {
-            (!i.has_pixels() || i.withhold_patches) && (attempt > 0 || i.result == ffi::DS41_IMAGE_NEEDED)
-        }) {
+        // Nothing to decode if the images behind the reused prefix are too many.
+        new_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED)).map_err(SubmitResolveError::Engine)?;
+        next_pixels_can_fit(&images, encode.is_some()).map_err(SubmitResolveError::Engine)?;
+        // An image gave its pixels to another one (`make_room` below), and now the engine does not use the prefix after all.
+        // Nothing can bring them back, so no decode or encoder job starts any more. The client can try again.
+        if images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.patches_f32.is_empty() && i.raw.bytes.is_empty()) {
+            return Err(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR));
+        }
+        // Another ask means that the reusable prefix shrank in between (the donor was evicted). Then an encoder job may need
+        // the room of the images that were decoded for the last attempt, to compare them.
+        if encode.is_some() && images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.features.is_none()) {
+            images.iter_mut().for_each(PreparedImage::release_comparison);
+        }
+        let (mut needed, mut rest): (Vec<_>, Vec<_>) = images.iter_mut().partition(|i| i.result == ffi::DS41_IMAGE_NEEDED);
+        // An encoder job gives the memory of its image back, so images that hold some go before those that need it,
+        // and those to compare, which keep it, go last.
+        needed.sort_by_key(|i| (i.features.is_some(), i.patches_f32.is_empty()));
+        for img in needed {
             if disconnected() {
                 return Err(SubmitResolveError::Disconnected);
             }
@@ -625,7 +956,23 @@ pub fn submit_resolving_with<T>(
             }
             if img.patches_f32.is_empty() {
                 cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
-                img.materialize_until(deadline, disconnected)?;
+                // While there is no room, images that the reused prefix holds give theirs, one at a time and the first ones
+                // first. The engine can still reuse less, and a shorter prefix holds those too. This request then holds memory where
+                // it used to fail, so another one that needs memory meanwhile can be told to try again.
+                let mut make_room = || {
+                    let next = rest.iter_mut().find(|i| i.result == ffi::DS41_IMAGE_SKIPPED && !i.patches_f32.is_empty());
+                    next.map(|i| i.release_pixels()).is_some()
+                };
+                img.materialize_until(deadline, disconnected, &mut make_room)?;
+                if encode.is_some() && !img.withhold_patches && img.features.is_none() {
+                    // A lone deferred picture can now submit directly. Allow a job if the encoder
+                    // got busy during decode. Materializing it consumed its only file.
+                    attempts += 1;
+                    continue;
+                }
+            }
+            if img.features.is_some() {
+                continue; // the engine encodes it again and compares
             }
             if let Some(encode) = encode.as_deref_mut() {
                 let rows = Arc::new(encode(img.take_encode_input()?)?);
@@ -728,12 +1075,14 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     if input.len() > MAX_BASE64_BYTES {
         return Err(format!("image base64 payload exceeds limit ({MAX_BASE64_BYTES} bytes)"));
     }
-    let mut clean: Vec<u8> = Vec::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if !b.is_ascii_whitespace() {
-            clean.push(b);
-        }
-    }
+    let mut filtered;
+    let clean = if input.bytes().any(|b| b.is_ascii_whitespace()) {
+        filtered = Vec::with_capacity(input.len());
+        filtered.extend(input.bytes().filter(|b| !b.is_ascii_whitespace()));
+        &filtered[..]
+    } else {
+        input.as_bytes()
+    };
     if clean.is_empty() {
         return Err("empty base64 image data".to_string());
     }
@@ -745,16 +1094,20 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         return Err(format!("decoded image exceeds limit ({MAX_RAW_IMAGE_BYTES} bytes)"));
     }
 
+    // 255: not in the alphabet
+    const VALUES: [u8; 256] = {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut t = [255; 256];
+        let mut i = 0;
+        while i < 64 {
+            t[alphabet[i] as usize] = i as u8;
+            i += 1;
+        }
+        t
+    };
     #[inline]
     fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
+        Some(VALUES[b as usize]).filter(|&v| v != 255)
     }
 
     let mut out = Vec::with_capacity(est_out);
@@ -790,18 +1143,18 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Validate supported image media types (`image/png`, `image/jpeg`, `image/jpg`).
+/// Validate supported image media types (`image/png`, `image/jpeg`, `image/jpg`, `image/webp`).
 pub fn is_supported_media_type(mt: &str) -> bool {
     let norm = mt.trim().to_ascii_lowercase();
-    matches!(norm.as_str(), "image/png" | "image/jpeg" | "image/jpg")
+    matches!(norm.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/webp")
 }
 
-/// Parse an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg);base64,...`.
-pub fn parse_data_image_url(url: &str) -> Result<Vec<u8>, String> {
+/// The base64 text in an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg|webp);base64,...`.
+pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("data:") {
         return Err(
-            "only inline data:image/(png|jpeg);base64,... URLs are supported (remote/file URLs are disabled)"
+            "only inline data:image/(png|jpeg|webp);base64,... URLs are supported (remote/file URLs are disabled)"
                 .to_string(),
         );
     }
@@ -813,42 +1166,77 @@ pub fn parse_data_image_url(url: &str) -> Result<Vec<u8>, String> {
     let media_type = parts.next().unwrap_or("");
     if !is_supported_media_type(media_type) {
         return Err(format!(
-            "unsupported image media type '{media_type}' (expected image/png or image/jpeg)"
+            "unsupported image media type '{media_type}' (expected image/png, image/jpeg or image/webp)"
         ));
     }
     let has_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
     if !has_base64 {
         return Err("data: image URL must specify ;base64 encoding".to_string());
     }
-    decode_base64(payload)
+    Ok(payload)
 }
 
-/// Check PNG or JPEG magic bytes before invoking C decoder.
+#[cfg(test)]
+pub fn parse_data_image_url(url: &str) -> Result<Vec<u8>, String> {
+    decode_base64(data_url_payload(url)?)
+}
+
+/// Check PNG or JPEG magic bytes before invoking the C decoder.
 fn has_valid_png_or_jpeg_magic(raw: &[u8]) -> bool {
     let is_png = raw.len() >= 8 && raw[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let is_jpeg = raw.len() >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF;
     is_png || is_jpeg
 }
 
-/// Decode raw PNG/JPEG bytes to RGB24 `(width, height, rgb_bytes)`.
-/// Production callers (`prepare_image_from_bytes`) hold a `DecodePermit` across decode + resize.
-pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+/// Check WebP magic bytes: a RIFF container whose four-cc at offset 8 is `WEBP`.
+fn is_webp_magic(raw: &[u8]) -> bool {
+    raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP"
+}
+
+/// Colour channels that the frame header of a JPEG names. Only for the message about a picture that the decoder refused.
+fn jpeg_channels(raw: &[u8]) -> Option<u8> {
+    let mut i = 2;
+    while raw.starts_with(&[0xFF, 0xD8]) && *raw.get(i)? == 0xFF {
+        match *raw.get(i + 1)? {
+            0xFF => i += 1, // a fill byte
+            m @ 0xC0..=0xCF if !matches!(m, 0xC4 | 0xC8 | 0xCC) => return raw.get(i + 9).copied(),
+            0x01 | 0xD0..=0xDA => return None, // the pixels begin, or a marker that has no place here
+            _ => i += 2 + jpeg_segment_len(raw, i)?,
+        }
+    }
+    None
+}
+
+fn jpeg_segment_len(raw: &[u8], i: usize) -> Option<usize> {
+    Some(usize::from(u16::from_be_bytes([*raw.get(i + 2)?, *raw.get(i + 3)?])))
+}
+
+/// Width and height of PNG/JPEG/WebP bytes, within the limits. Only the header is read.
+fn image_size(raw: &[u8]) -> Result<(u32, u32), String> {
     if raw.is_empty() {
         return Err("empty image data".to_string());
     }
     if raw.len() > MAX_RAW_IMAGE_BYTES || raw.len() > i32::MAX as usize {
         return Err("image payload too large".to_string());
     }
-    if !has_valid_png_or_jpeg_magic(raw) {
-        return Err("image bytes are neither valid PNG nor valid JPEG".to_string());
+    let webp = is_webp_magic(raw);
+    if !webp && !has_valid_png_or_jpeg_magic(raw) {
+        return Err("image bytes are neither valid PNG, valid JPEG nor valid WebP".to_string());
     }
     let mut w: c_int = 0;
     let mut h: c_int = 0;
     let info_ok = unsafe {
-        ds41_img_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024)
+        if webp {
+            ds41_webp_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024)
+        } else {
+            ds41_img_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024)
+        }
     };
     if info_ok == 0 || w <= 0 || h <= 0 {
-        return Err("failed to parse PNG/JPEG header".to_string());
+        if jpeg_channels(raw) == Some(4) {
+            return Err("JPEG with four colour channels (CMYK) is not supported, save the picture as RGB".to_string());
+        }
+        return Err(if webp { "failed to parse WebP header" } else { "failed to parse PNG/JPEG header" }.to_string());
     }
     let wu = w as u32;
     let hu = h as u32;
@@ -859,22 +1247,49 @@ pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
     if pixels == 0 || pixels > MAX_IMAGE_PIXELS {
         return Err(format!("image pixel count {pixels} exceeds max {MAX_IMAGE_PIXELS}"));
     }
-    let rgb_len = (pixels as usize)
+    Ok((wu, hu))
+}
+
+/// Decode raw PNG/JPEG/WebP bytes to RGB24 `(width, height, rgb_bytes)`.
+/// WebP (lossy, lossless, with or without alpha; animated files as their first
+/// frame, the frame Pillow returns) goes through the vendored single-file
+/// libwebp decoder behind the same bounded-memory allocator as stb_image.
+/// Production callers hold a `DecodePermit` across decode + resize.
+pub fn decode_image_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let (wu, hu) = image_size(raw)?;
+    let (w, h, webp) = (wu as c_int, hu as c_int, is_webp_magic(raw));
+    let rgb_len = (wu as usize * hu as usize)
         .checked_mul(3)
         .ok_or_else(|| "image RGB buffer size overflow".to_string())?;
     let mut rgb = vec![0u8; rgb_len];
     let dec_ok = unsafe {
-        ds41_img_decode_rgb(
-            raw.as_ptr(),
-            raw.len() as c_int,
-            rgb.as_mut_ptr(),
-            w,
-            h,
-            DECODE_MEM_BUDGET,
-        )
+        if webp {
+            ds41_webp_decode_rgb(
+                raw.as_ptr(),
+                raw.len() as c_int,
+                rgb.as_mut_ptr(),
+                w,
+                h,
+                DECODE_MEM_BUDGET,
+            )
+        } else {
+            ds41_img_decode_rgb(
+                raw.as_ptr(),
+                raw.len() as c_int,
+                rgb.as_mut_ptr(),
+                w,
+                h,
+                DECODE_MEM_BUDGET,
+            )
+        }
     };
     if dec_ok == 0 {
-        return Err("failed to decode PNG/JPEG pixel data (corrupted or exceeded memory budget)".to_string());
+        return Err(if webp {
+            "failed to decode WebP pixel data (corrupted or exceeded memory budget)"
+        } else {
+            "failed to decode PNG/JPEG pixel data (corrupted or exceeded memory budget)"
+        }
+        .to_string());
     }
     Ok((wu, hu, rgb))
 }
@@ -1097,10 +1512,10 @@ fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w:
     out
 }
 
-/// Full end-to-end preprocessing from raw PNG/JPEG bytes to `PreparedImage`.
+/// Full end-to-end preprocessing from raw PNG/JPEG/WebP bytes to `PreparedImage`.
+#[cfg(test)]
 pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
-    let decode_permit = DecodePermit::acquire();
-    prepare_image_from_bytes_with_permit(raw, decode_permit)
+    prepare_image_from_bytes_with_permit(raw.to_vec(), DecodePermit::acquire_until(None, &|| false).unwrap())
 }
 
 fn check_resolve_budget(
@@ -1122,6 +1537,7 @@ fn prepare_image_from_bytes_until(
     raw: &[u8],
     deadline: Option<std::time::Instant>,
     disconnected: &dyn Fn() -> bool,
+    make_room: &mut dyn FnMut() -> bool,
 ) -> Result<PreparedImage, SubmitResolveError> {
     check_resolve_budget(deadline, disconnected)?;
     let decode_permit = DecodePermit::acquire_until(deadline, disconnected).map_err(|e| match e {
@@ -1136,7 +1552,7 @@ fn prepare_image_from_bytes_until(
             ffi::DS41_ERR_INVALID_ARG
         })
     };
-    let (w, h, rgb) = decode_png_or_jpeg_rgb(raw).map_err(map_err)?;
+    let (w, h, rgb) = decode_image_rgb(raw).map_err(map_err)?;
     check_resolve_budget(deadline, disconnected)?;
     let plan = plan_image_grid_1214(w, h).map_err(map_err)?;
     let patch_bytes = (plan.n_vit_h as usize)
@@ -1144,7 +1560,12 @@ fn prepare_image_from_bytes_until(
         .and_then(|p| p.checked_mul(VISION_PATCH_DIM))
         .and_then(|e| e.checked_mul(std::mem::size_of::<f32>()))
         .ok_or_else(|| map_err("patch buffer size overflow".to_string()))?;
-    let host_reservation = VisionHostReservation::try_reserve(patch_bytes).map_err(map_err)?;
+    let host_reservation = loop {
+        match VisionHostReservation::try_reserve(patch_bytes) {
+            Err(_) if make_room() => {}
+            r => break r.map_err(map_err)?,
+        }
+    };
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
     drop(rgb);
     drop(decode_permit);
@@ -1161,7 +1582,7 @@ fn prepare_image_from_bytes_until(
         source_id: [0u8; 32],
         features: None,
         features_out: None,
-        raw: Vec::new(),
+        raw: KeptFile::none(),
         withhold_patches: false,
         encoded: false,
         result: 0,
@@ -1169,15 +1590,19 @@ fn prepare_image_from_bytes_until(
     })
 }
 
-fn prepare_image_from_bytes_with_permit(raw: &[u8], decode_permit: DecodePermit) -> Result<PreparedImage, String> {
-    let (w, h, rgb) = decode_png_or_jpeg_rgb(raw)?;
+fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermit) -> Result<PreparedImage, String> {
+    let (w, h, rgb) = decode_image_rgb(&raw)?;
     let plan = plan_image_grid_1214(w, h)?;
     let patch_bytes = (plan.n_vit_h as usize)
         .checked_mul(plan.n_vit_w as usize)
         .and_then(|p| p.checked_mul(VISION_PATCH_DIM))
         .and_then(|e| e.checked_mul(std::mem::size_of::<f32>()))
         .ok_or_else(|| "patch buffer size overflow".to_string())?;
-    let host_reservation = VisionHostReservation::try_reserve(patch_bytes)?;
+    let Ok(host_reservation) = VisionHostReservation::try_reserve(patch_bytes) else {
+        // No room now: treated like an image seen before, so submit_resolving_with sees all that the request needs.
+        return PreparedImage::from_grid(plan.grid(), [0; 32], None, raw);
+    };
+    drop(raw);
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
     drop(rgb);
     drop(decode_permit);
@@ -1193,7 +1618,7 @@ fn prepare_image_from_bytes_with_permit(raw: &[u8], decode_permit: DecodePermit)
         source_id: [0u8; 32],
         features: None,
         features_out: None,
-        raw: Vec::new(),
+        raw: KeptFile::none(),
         withhold_patches: false,
         encoded: false,
         result: 0,
@@ -1208,8 +1633,163 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn kept_files_get_what_is_free_within_two_bounds() {
+        const MIB: usize = 1 << 20;
+        let limit = |held: usize, available: u64| kept_file_limit(held * MIB, Some(available << 20), 3584 << 20, MAX_KEPT_FILE_BYTES) / MIB;
+        assert_eq!([limit(300, 9000), limit(300, 3684), limit(300, 3584), limit(300, 3583), limit(300, 0)], [1024, 400, 300, 299, 256]);
+        assert_eq!(kept_file_limit(300 * MIB, None, 0, MAX_KEPT_FILE_BYTES), 256 * MIB, "MemAvailable unknown");
+        // Requests that wait for a decoder may have more, if it is free.
+        let limit = |held: usize, available: u64| kept_file_limit(held * MIB, Some(available << 20), 3584 << 20, MAX_PREPARING_BYTES) / MIB;
+        assert_eq!([limit(300, 9000), limit(1500, 4000), limit(300, 3683), limit(300, 3000)], [2048, 1916, 399, 256]);
+    }
+
+    #[test]
+    fn base64_values_errors_and_line_breaks() {
+        const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const CHAR: &str = "invalid base64 character";
+        const PAD: &str = "invalid base64 padding";
+        // Every character in every place, against a value that is looked up in the alphabet.
+        for c in (0..=300).filter_map(char::from_u32) {
+            for at in 0..4 {
+                let mut q = ['Q'; 4];
+                q[at] = c;
+                let s: String = q.iter().collect();
+                let got = decode_base64(&s);
+                let v: Option<u32> = q.iter().try_fold(0, |v, &c| ALPHABET.find(c).map(|i| v << 6 | i as u32));
+                match v {
+                    Some(v) => assert_eq!(got.unwrap(), v.to_be_bytes()[1..]),
+                    None if c == '=' && at == 3 => assert_eq!(got.unwrap(), [0x41, 0x04]),
+                    None if c == '=' && at == 2 => assert_eq!(got.unwrap_err(), PAD),
+                    None if c.len_utf8() == 1 && !c.is_ascii_whitespace() => assert_eq!(got.unwrap_err(), CHAR),
+                    None => assert_eq!(got.unwrap_err(), "invalid base64 length (must be multiple of 4)"),
+                }
+            }
+        }
+        // The first fault counts.
+        for (s, e) in [("QQ=Q", PAD), ("QQ==QQQQ", PAD), ("QQQ=QQQQ", PAD), ("!Q=Q", CHAR), ("QQQQ!Q==", CHAR), ("QQ=!", PAD), ("QQ==QQ!Q", PAD),
+                       ("", "empty base64 image data"), (" \n\t", "empty base64 image data")] {
+            assert_eq!(decode_base64(s).unwrap_err(), e, "{s:?}");
+        }
+        // Line breaks and blanks anywhere change nothing.
+        let raw: Vec<u8> = (0..1000u32).map(|i| (i * i / 7) as u8).collect();
+        for n in 995..1000 {
+            let mut s = String::new();
+            for part in raw[..n].chunks(3) {
+                let v = part.iter().fold(0u32, |v, &b| v << 8 | b as u32) << (8 * (3 - part.len()));
+                (0..4).for_each(|i| s.push(if i <= part.len() { ALPHABET.as_bytes()[(v >> (18 - 6 * i)) as usize & 63] as char } else { '=' }));
+            }
+            let wrapped: String = s.chars().enumerate().flat_map(|(i, c)| [Some(c), [Some('\n'), Some(' '), None, None, Some('\r')][i % 5]].into_iter().flatten()).collect();
+            assert_eq!(decode_base64(&s).unwrap(), raw[..n]);
+            assert_eq!(decode_base64(&wrapped).unwrap(), raw[..n]);
+        }
+    }
+
+    #[test]
+    fn webp_media_types_and_data_urls() {
+        assert!(is_supported_media_type("image/webp"));
+        assert!(is_supported_media_type(" IMAGE/WEBP "));
+        assert!(!is_supported_media_type("image/webp2"));
+        assert!(!is_supported_media_type("image/gif"));
+        let b64 = crate::tests::webp_lossless_base64();
+        let raw = parse_data_image_url(&format!("data:image/webp;base64,{b64}")).expect("webp data URL");
+        assert_eq!(&raw[..4], b"RIFF");
+        assert_eq!(&raw[8..12], b"WEBP");
+        // The rejection of an unsupported type names the formats now accepted.
+        let err = parse_data_image_url(&format!("data:image/gif;base64,{b64}")).unwrap_err();
+        assert_eq!(err, "unsupported image media type 'image/gif' (expected image/png, image/jpeg or image/webp)");
+        assert!(parse_data_image_url(&format!("data:image/webp,notbase64")).is_err());
+    }
+
+    #[test]
+    fn webp_decode_lossy_lossless_alpha_and_first_frame() {
+        // Lossless: exact pixels of the reference decode (fixed gradient).
+        let (w, h, rgb) = decode_image_rgb(&crate::tests::webp_lossless_bytes()).expect("lossless WebP decode");
+        assert_eq!((w, h, rgb.len()), (64, 48, 64 * 48 * 3));
+        let px = |x: usize, y: usize| rgb[(y * 64 + x) * 3..(y * 64 + x) * 3 + 3].to_vec();
+        assert_eq!(px(0, 0), vec![0, 0, 0]);
+        assert_eq!(px(63, 0), vec![255, 0, 146]);
+        assert_eq!(px(0, 47), vec![0, 255, 108]);
+        assert_eq!(px(63, 47), vec![255, 255, 255]);
+        assert_eq!(px(32, 24), vec![129, 130, 129]);
+
+        // Lossy: dimensions and the exact pixels the reference decoder produces.
+        let (wy, hy, rgby) = decode_image_rgb(&crate::tests::webp_lossy_bytes()).expect("lossy WebP decode");
+        assert_eq!((wy, hy, rgby.len()), (64, 48, 64 * 48 * 3));
+        let pxy = |x: usize, y: usize| rgby[(y * 64 + x) * 3..(y * 64 + x) * 3 + 3].to_vec();
+        assert_eq!(pxy(0, 0), vec![4, 0, 8]);
+        assert_eq!(pxy(63, 47), vec![255, 255, 251]);
+
+        // Lossy with alpha: alpha is dropped, RGB matches the reference convert('RGB').
+        let (wa, ha, rgba) = decode_image_rgb(&crate::tests::webp_alpha_bytes()).expect("alpha WebP decode");
+        assert_eq!((wa, ha, rgba.len()), (48, 32, 48 * 32 * 3));
+        let pxa = |x: usize, y: usize| rgba[(y * 48 + x) * 3..(y * 48 + x) * 3 + 3].to_vec();
+        assert_eq!(pxa(0, 0), vec![11, 3, 6]);
+        assert_eq!(pxa(47, 31), vec![234, 230, 227]);
+
+        // Animated: frame 1 composited on the canvas, as Pillow returns it.
+        let (wn, hn, rgbn) = decode_image_rgb(&crate::tests::webp_anim_bytes()).expect("animated WebP decode");
+        assert_eq!((wn, hn, rgbn.len()), (40, 30, 40 * 30 * 3));
+        let pxn = |x: usize, y: usize| rgbn[(y * 40 + x) * 3..(y * 40 + x) * 3 + 3].to_vec();
+        assert_eq!(pxn(0, 0), vec![6, 0, 1]);
+        assert_eq!(pxn(39, 29), vec![252, 251, 254]);
+    }
+
+    #[test]
+    fn webp_first_frame_in_its_place_and_largest_picture() {
+        // 4x4 pixels, two frames. The first is 2x2 at (2, 2) with alpha 255, 128, 0 and 255, the file names a background color.
+        let raw = decode_base64("UklGRp4AAABXRUJQVlA4WAoAAAASAAAAAwAAAwAAQU5JTQYAAAAA/wD/AABBTk1GQgAAAAEAAAEAAAEAAAEAACgAAABWUDhMKgAAAC8BQAAQHyAWTEMS3YNNLJj8QQw28nsICgiK6ywvCow+kA1QpgqziP7HDkFOTUYoAAAAAAAAAAAAAwAAAwAAKAAAAFZQOEwPAAAALwPAAAAHEP2P/gciov8BAA==").unwrap();
+        let mut want = vec![0u8; 48]; // what Pillow gives for it
+        want[30..36].copy_from_slice(&[10, 20, 30, 40, 50, 60]);
+        want[42..].copy_from_slice(&[70, 80, 90, 200, 210, 220]);
+        assert_eq!(decode_image_rgb(&raw).unwrap(), (4, 4, want));
+        // 32 bytes with 8000x4000 lossless pixels of one color: 123 MiB for the pixels. The code tables of a file come on top, up to
+        // about 50 MiB more with those that libwebp's own encoder writes.
+        let (w, h, rgb) = decode_image_rgb(&decode_base64("UklGRhgAAABXRUJQVlA4TAwAAAAvP9/nA6hIGYrT/wA=").unwrap()).unwrap();
+        assert!((w, h) == (8000, 4000) && rgb.chunks_exact(3).all(|p| p == [12, 34, 56]));
+        // One column more is refused before anything is decoded.
+        let wider = decode_base64("UklGRhgAAABXRUJQVlA4TAwAAAAvQN/nA6hIGYrT/wA=").unwrap();
+        assert!(decode_image_rgb(&wider).unwrap_err().contains("pixel count 32004000 exceeds"));
+        // Alpha is not even read, because decoding it could take more memory than the picture.
+        let mut alpha = crate::tests::webp_alpha_bytes();
+        let want = decode_image_rgb(&alpha).unwrap();
+        let at = alpha.windows(4).position(|w| w == b"ALPH").unwrap();
+        alpha[at + 8] = 0xff; // a compression that does not exist
+        assert_eq!(decode_image_rgb(&alpha).unwrap(), want);
+    }
+
+    #[test]
+    fn webp_magic_truncation_and_content_dispatch() {
+        let good = crate::tests::webp_lossless_bytes();
+        assert!(is_webp_magic(&good));
+        // RIFF without the WEBP four-cc is not a WebP file.
+        let mut riff_only = good.clone();
+        riff_only[8..12].copy_from_slice(b"WAVE");
+        assert!(!is_webp_magic(&riff_only));
+        assert!(decode_image_rgb(&riff_only).is_err());
+        assert!(!is_webp_magic(b"RIFF"));
+        assert!(!is_webp_magic(b"RIFF\x00\x00\x00\x00WEB")); // 11 bytes, one short
+        // Truncated files fail cleanly (verified boundary points of the fixture).
+        for cut in [56usize, 227] {
+            assert!(decode_image_rgb(&good[..cut]).is_err(), "truncated at {cut}");
+        }
+        // The decoder dispatches on the actual bytes, not the declared media type: a PNG-labelled data URL carrying WebP
+        // bytes decodes as WebP, and a WebP-labelled one carrying PNG bytes as PNG.
+        let b64 = crate::tests::webp_lossless_base64();
+        for mt in ["image/png", "image/jpeg", "image/webp"] {
+            let raw = parse_data_image_url(&format!("data:{mt};base64,{b64}")).expect("media type valid");
+            let (w, h, _) = decode_image_rgb(&raw).expect("content-based dispatch decodes WebP bytes");
+            assert_eq!((w, h), (64, 48));
+        }
+        let png = crate::tests::tiny_valid_png_base64();
+        let raw = parse_data_image_url(&format!("data:image/webp;base64,{png}")).expect("media type valid");
+        let (w, h, _) = decode_image_rgb(&raw).expect("content-based dispatch decodes PNG bytes");
+        assert_eq!((w, h), (2, 2));
+    }
+
+    #[test]
     fn decode_semaphore_acquire_until_honours_deadline_and_disconnect() {
         let sem = DecodeSemaphore {
+            places: MAX_CONCURRENT_IMAGE_DECODES,
             active: Mutex::new(MAX_CONCURRENT_IMAGE_DECODES),
             cv: Condvar::new(),
         };
@@ -1224,6 +1804,10 @@ mod tests {
             .acquire_until(Some(Instant::now() + Duration::from_secs(5)), &|| true)
             .unwrap_err();
         assert!(matches!(err2, DecodeWaitError::Disconnected));
+        // Without a deadline as well, and also if the client goes away during the wait.
+        let t0 = Instant::now();
+        let err3 = sem.acquire_until(None, &|| t0.elapsed() > Duration::from_millis(80)).unwrap_err();
+        assert!(matches!(err3, DecodeWaitError::Disconnected));
 
         sem.release();
         assert!(sem
@@ -1248,6 +1832,7 @@ mod tests {
 
         // Saturated waiter woken by concurrent release AFTER deadline expires must NOT acquire permit.
         let sem2 = std::sync::Arc::new(DecodeSemaphore {
+            places: MAX_CONCURRENT_IMAGE_DECODES,
             active: Mutex::new(MAX_CONCURRENT_IMAGE_DECODES),
             cv: Condvar::new(),
         });
@@ -1268,6 +1853,7 @@ mod tests {
         // Two disconnecting waiters + one unbounded eligible waiter sharing a saturated semaphore:
         // releasing both occupied permits MUST wake the unbounded waiter without stranding it!
         let sem3 = std::sync::Arc::new(DecodeSemaphore {
+            places: MAX_CONCURRENT_IMAGE_DECODES,
             active: Mutex::new(MAX_CONCURRENT_IMAGE_DECODES),
             cv: Condvar::new(),
         });
@@ -1305,6 +1891,39 @@ mod tests {
         assert_eq!(*sem3.active.lock().unwrap(), 0);
     }
 
+    /// However many images a request has, it holds what one with 128 images and 26,214 tokens may hold: rows, pixels and files.
+    #[test]
+    fn a_long_conversation_holds_no_more_than_a_request_could_before() {
+        let cache = FeatureCache::new(u64::MAX, 0, false, Box::new(|| None));
+        cache.activate(b"w");
+        // Images that the server has seen, with rows or without. Their files can be anything, because nothing is decoded here.
+        let file = |h: u32, w: u32, rows: bool, i: usize| {
+            let raw = format!("{h} {w} {rows} {i}").into_bytes();
+            let grid = Grid { n_vit_h: h * 3, n_vit_w: w * 3, n_llm_h: h, n_llm_w: w, span_tokens: num_image_tokens(h, w) };
+            let rows = rows.then(|| FeatureBuf::zeroed(grid.span_tokens as usize * FEATURE_DIM).unwrap());
+            cache.admit(cache.source_id(&raw), grid, rows);
+            crate::tests::to_base64(&raw)
+        };
+        let holds = |i: &PreparedImage| i.features.is_some() || !i.raw.bytes.is_empty() || !i.patches_f32.is_empty();
+        // 1,024 small images, 60 of full HD, and both kinds in turns.
+        for (n, shapes, last) in [(1024, [(13, 13); 2], 128), (60, [(23, 41); 2], 27), (300, [(13, 13), (23, 41)], 44)] {
+            for rows in [[false; 2], [n == 60; 2], [false, n == 60]] {
+                let files: Vec<_> = (0..n).map(|i| file(shapes[i % 2].0, shapes[i % 2].1, rows[usize::from(i >= n / 2)], i)).collect();
+                let files: Vec<_> = files.iter().map(String::as_str).collect();
+                let images = prepare_images(&files, &cache, &Preparing::new(&|| false, 0)).unwrap();
+                let ids: Vec<_> = files.iter().map(|f| cache.source_id(&decode_base64(f).unwrap())).collect();
+                assert_eq!(images.iter().map(|i| i.source_id).collect::<Vec<_>>(), ids, "same order");
+                let first = images.iter().position(holds).unwrap();
+                assert!(images[first..].iter().all(holds) && n - first == last, "{n}: from {first}");
+                assert!(new_can_fit(images[first..].iter()).is_ok() && new_can_fit(images[first - 1..].iter()).is_err());
+            }
+        }
+        // An error comes with the place of the image.
+        let bad = [file(13, 13, false, 0), "AAAA".to_string(), file(13, 13, false, 1)];
+        let bad: Vec<_> = bad.iter().map(String::as_str).collect();
+        assert_eq!(prepare_images(&bad, &cache, &Preparing::new(&|| false, 0)).unwrap_err().0, 1);
+    }
+
     #[test]
     fn submit_resolving_until_aborts_before_deferred_decode_on_timeout_or_disconnect() {
         let cache = FeatureCache::new(0, 0, false, Box::new(|| None));
@@ -1319,7 +1938,7 @@ mod tests {
             source_id: [1u8; 32],
             features: None,
             features_out: None,
-            raw: vec![0u8; 16], // intentionally invalid image bytes: must NOT be decoded once expired/disconnected!
+            raw: KeptFile::new(vec![0u8; 16]).unwrap(), // intentionally invalid image bytes: must NOT be decoded once expired/disconnected!
             withhold_patches: false,
             encoded: false,
             result: ffi::DS41_IMAGE_NEEDED,
@@ -1383,6 +2002,29 @@ mod tests {
     }
 
     #[test]
+    fn cmyk_jpeg_is_named_in_the_error() {
+        // The start of a JPEG as Pillow writes it in CMYK (320x200): Adobe segment, one quantization table, frame header.
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xEE, 0, 14];
+        jpg.extend_from_slice(b"Adobe\0d\0\0\0\0\0"); // transform 0: CMYK
+        jpg.extend_from_slice(&[0xFF, 0xDB, 0, 67, 0]);
+        jpg.extend_from_slice(&[1; 64]);
+        let frame = jpg.len();
+        jpg.extend_from_slice(&[0xFF, 0xFF, 0xC0, 0, 20, 8, 0, 200, 1, 64, 4]);
+        jpg.extend_from_slice(&[b'C', 0x11, 0, b'M', 0x11, 0, b'Y', 0x11, 0, b'K', 0x11, 0]);
+        assert_eq!(jpeg_channels(&jpg), Some(4));
+        assert!(decode_image_rgb(&jpg).unwrap_err().contains("CMYK"));
+        for cut in 0..jpg.len() {
+            assert!(!matches!(jpeg_channels(&jpg[..cut]), Some(n) if n != 4), "cut at {cut}");
+            assert!(decode_image_rgb(&jpg[..cut]).is_err());
+        }
+        jpg.truncate(frame); // without a frame header the old message stays
+        assert_eq!(jpeg_channels(&jpg), None);
+        assert_eq!(decode_image_rgb(&jpg).unwrap_err(), "failed to parse PNG/JPEG header");
+        assert_eq!(jpeg_channels(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]), None); // a length of 0 cannot keep the loop in place
+        assert_eq!(jpeg_channels(b"\x89PNG\r\n\x1a\n"), None);
+    }
+
+    #[test]
     fn rattle_stb_jpeg_256_huff_png_palette_and_fixed_blocks() {
         // #31: Crafted JPEG with 256-symbol Huffman table (255 8-bit codes + 1 9-bit code)
         // previously triggered fast-table sentinel 255 collision and aborted the server!
@@ -1419,7 +2061,7 @@ mod tests {
         jpg.extend_from_slice(&[0x7F, 0x80, 0x00, 0x00]);
         jpg.extend_from_slice(&[0xFF, 0xD9]); // EOI
         assert!(
-            decode_png_or_jpeg_rgb(&jpg).is_err(),
+            decode_image_rgb(&jpg).is_err(),
             "#31 crafted 256-code <=9-bit JPEG must fail cleanly without aborting"
         );
 
@@ -1438,7 +2080,7 @@ mod tests {
         push_png_chunk(&mut png_pal, b"IDAT", &z_pal);
         push_png_chunk(&mut png_pal, b"IEND", &[]);
         for _ in 0..8 {
-            let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_pal).expect("paletted PNG decode");
+            let (w, h, rgb) = decode_image_rgb(&png_pal).expect("paletted PNG decode");
             assert_eq!((w, h), (2, 1));
             assert_eq!(rgb, vec![255, 0, 0, 0, 0, 0], "#32 out-of-range palette index must be deterministic zero");
         }
@@ -1476,7 +2118,7 @@ mod tests {
         push_png_chunk(&mut png_many, b"IDAT", &z_many);
         push_png_chunk(&mut png_many, b"IEND", &[]);
         let t0 = Instant::now();
-        let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_many).expect("50k fixed-block PNG decode");
+        let (w, h, rgb) = decode_image_rgb(&png_many).expect("50k fixed-block PNG decode");
         let elapsed = t0.elapsed();
         assert_eq!((w, h), (1, 1));
         assert_eq!(rgb, vec![12, 34, 56]);
@@ -1484,5 +2126,18 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "#33 50k empty fixed-Huffman blocks took {elapsed:?} (fixed table not reused)"
         );
+    }
+
+    #[test]
+    fn ffi_ref_marks_verify_only_for_cached_images() {
+        let grid = Grid { n_vit_h: 6, n_vit_w: 6, n_llm_h: 2, n_llm_w: 2, span_tokens: 7 };
+        let mut uncached = PreparedImage::from_grid(grid, [1u8; 32], None, Vec::new()).unwrap();
+        assert_eq!(uncached.ffi_ref(true).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+        assert_eq!(uncached.ffi_ref(false).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+
+        let feat = Arc::new(FeatureBuf::zeroed(7 * 5120).unwrap());
+        let mut cached = PreparedImage::from_grid(grid, [2u8; 32], Some(feat), Vec::new()).unwrap();
+        assert_ne!(cached.ffi_ref(true).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+        assert_eq!(cached.ffi_ref(false).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
     }
 }

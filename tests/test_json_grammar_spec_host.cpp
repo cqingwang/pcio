@@ -1,6 +1,7 @@
 #include "ds41_fast.h"
 #include "ds41_grammar_mask.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -9,8 +10,12 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
+
+extern "C" ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts, uint32_t own_draw); // src/mock_engine.cpp
 
 namespace {
 
@@ -164,7 +169,7 @@ struct ToyGrammarCtx {
     }
 };
 
-void test_controller_raii_and_wire_packing() {
+void test_controller_raii() {
     std::atomic<int> destroyed{0};
     {
         ds41::grammar::GrammarController gc;
@@ -190,28 +195,248 @@ void test_controller_raii_and_wire_packing() {
         assert(destroyed.load() == 2);
     }
     assert(destroyed.load() == 2);
+}
 
-    // Compact active-row wire packing round-trip
-    const uint32_t words = ds41::grammar::vocab_words(ds41::kVocabSize);
-    ds41::grammar::StagedGrammarMasks src;
-    src.reset(6, words);
-    src.row_active[1] = 1u;
-    src.row_active[4] = 1u;
-    src.row_ptr(1)[0] = 0xDEADBEEFu;
-    src.row_ptr(1)[words - 1] = 0x12345678u;
-    src.row_ptr(4)[17] = 0xCAFEBABEu;
-    assert(src.active_row_count() == 2);
-    assert(src.packed_wire_bytes() == 6u + 2u * static_cast<size_t>(words) * sizeof(uint32_t));
+// A random token-level grammar: which tokens a state allows, and where each leads, comes from a hash. It can wait for the end of
+// the thinking, be complete after some token, allow only the end token, or have no way on.
+struct RandomGrammarCtx {
+    uint64_t seed  = 0;
+    uint32_t per_mille = 0; // allowed tokens
+    int32_t  state = 0;
+    bool     armed = true;
 
-    std::vector<uint8_t> wire(src.packed_wire_bytes());
-    src.pack_wire_payload(wire.data());
+    uint64_t h(int32_t st, int32_t tok) const {
+        uint64_t x = seed + static_cast<uint64_t>(st) * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(tok) * 0xC2B2AE3D27D4EB4FULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+    }
+    // -1: refused, -2: complete
+    int32_t next(int32_t st, int32_t tok) const {
+        const uint64_t kind = h(st, 1000) % 16u;
+        if (kind == 0u) return -1;                          // no way on
+        if (kind == 1u) return tok == kTokEos ? -2 : -1;    // only the end token
+        if (tok == kTokEos) return kind == 2u ? -2 : -1;
+        const uint64_t v = h(st, tok);
+        if (v % 1000u >= per_mille) return -1;
+        return (v >> 32) % 24u == 0u ? -2 : static_cast<int32_t>((v >> 40) % 40u);
+    }
+    bool fill(int32_t st, uint32_t* mask, uint32_t words) const {
+        std::memset(mask, 0, words * sizeof(uint32_t));
+        bool any = false;
+        for (int32_t t = 0; t < kTestVocab; ++t) {
+            if (next(st, t) == -1) continue;
+            mask[t >> 5] |= 1u << (t & 31);
+            any = true;
+        }
+        return any;
+    }
+    static int32_t c_build(void* ctx, const int32_t* drafts, size_t nd, uint32_t words, uint32_t* masks, uint8_t* active) {
+        const auto* self = static_cast<const RandomGrammarCtx*>(ctx);
+        std::memset(active, 0, nd + 1u);
+        std::memset(masks, 0, (nd + 1u) * words * sizeof(uint32_t));
+        int32_t st = self->state;
+        bool armed = self->armed;
+        for (size_t j = 0; j <= nd; ++j) {
+            if (j > 0u) {
+                const int32_t d = drafts[j - 1u];
+                if (armed) {
+                    st = self->next(st, d);
+                    if (st < 0) return 0;
+                } else {
+                    armed = d == kTokThinkEnd;
+                }
+            }
+            active[j] = 1u;
+            uint32_t* mask = masks + j * words;
+            if (armed) {
+                if (!self->fill(st, mask, words) && j == 0u) return -1; // as the front end: the first row must have a token
+            } else {
+                std::memset(mask, 0xFF, words * sizeof(uint32_t));
+                mask[kTokEos >> 5] &= ~(1u << (kTokEos & 31)); // while thinking: anything but the end
+            }
+        }
+        return 0;
+    }
+    static int32_t c_advance(void* ctx, const int32_t* toks, size_t n) {
+        auto* self = static_cast<RandomGrammarCtx*>(ctx);
+        for (size_t i = 0; i < n; ++i) {
+            if (!self->armed) { self->armed = toks[i] == kTokThinkEnd; continue; }
+            const int32_t st = self->next(self->state, toks[i]);
+            if (st == -1) return ds41::grammar::kAdvanceDeadEnd;
+            if (st == -2) return ds41::grammar::kAdvanceComplete;
+            self->state = st;
+        }
+        return ds41::grammar::kAdvanceContinue;
+    }
+    static void c_destroy(void* ctx) { delete static_cast<RandomGrammarCtx*>(ctx); }
+    static ds41_grammar_hooks_t hooks(const RandomGrammarCtx& c) {
+        return {new RandomGrammarCtx(c), &c_build, &c_advance, &c_destroy};
+    }
+};
 
-    ds41::grammar::StagedGrammarMasks dst;
-    assert(dst.unpack_wire_payload(6, words, wire.data(), wire.size()));
-    assert(dst.row_active == src.row_active);
-    assert(dst.masks == src.masks);
-    // Truncated payload must fail closed
-    assert(!dst.unpack_wire_payload(6, words, wire.data(), wire.size() - 1u));
+// Free winners checked behind the pass, and refused ones drawn again under their mask, give what a mask in the pass gives: the
+// same tokens, the same scores, the same end and the same state of the grammar. Several requests in one step, greedy and at
+// T > 0, logits with many equal values, one to four ranks, drafts that are right, wrong or refused, an end of the budget inside
+// a step, faulted rows, and requests without a grammar next to them.
+void test_redraw_equals_masks_in_the_pass() {
+    using Drawn = ds41::grammar::MaskedArgmaxResult;
+    struct Row : Drawn {
+        bool faulted() const { return Drawn::faulted; }
+    };
+    const uint32_t words = ds41::grammar::vocab_words(kTestVocab);
+    std::mt19937_64 rng(20261226u);
+    ds41::grammar::MaskedRedraw<Row> redraw;
+    int steps = 0, rows_total = 0, redrawn = 0, several = 0, full = 0, faults = 0, completes = 0, no_mask = 0;
+    for (int round = 0; round < 6000; ++round) {
+        struct Request {
+            ds41::grammar::GrammarController now, reference;
+            RandomGrammarCtx ctx;
+            std::vector<int32_t> prefix, drafts;
+            ds41::SampleParams sp{};
+            int32_t budget = 0;
+            int offset = 0;
+        };
+        const int world = 1 + static_cast<int>(rng() % 4u), count = 1 + static_cast<int>(rng() % 12u);
+        const uint64_t text = rng();
+        const float liking = static_cast<float>(rng() % 3u) * 1.5f; // how much the model prefers what the grammar allows
+        std::vector<Request> reqs(static_cast<size_t>(count));
+        std::vector<std::vector<float>> logits; // of every row of the pass
+        for (auto& q : reqs) {
+            q.ctx = {rng(), static_cast<uint32_t>(20u + rng() % 600u), static_cast<int32_t>(rng() % 40u), rng() % 5u != 0u};
+            if (rng() % 6u != 0u) {
+                auto a = RandomGrammarCtx::hooks(q.ctx), b = RandomGrammarCtx::hooks(q.ctx);
+                assert(q.now.install(&a) && q.reference.install(&b));
+            }
+            q.sp     = ds41::SampleParams{rng(), rng() % 2u ? 1.0f : 0.0f, 1.0f, 0};
+            q.budget = 1 + static_cast<int32_t>(rng() % 8u);
+            for (int i = 0, n = 1 + static_cast<int>(rng() % 5u); i < n; ++i) q.prefix.push_back(static_cast<int32_t>(rng() % kTestVocab));
+        }
+        const bool poison = rng() % 10u == 0u;
+        const auto model = [&](const Request& q, const std::vector<int32_t>& seq, std::vector<float>& out) {
+            uint64_t h = text;
+            for (int32_t t : seq) h = (h ^ static_cast<uint64_t>(t + 7)) * 0x9E3779B97F4A7C15ULL;
+            out.resize(static_cast<size_t>(kTestVocab));
+            for (int32_t t = 0; t < kTestVocab; ++t) {
+                uint64_t x = (h + static_cast<uint64_t>(t)) * 0xBF58476D1CE4E5B9ULL;
+                x ^= x >> 31;
+                out[static_cast<size_t>(t)] = static_cast<float>(x % 12u) * 0.25f + (q.ctx.next(q.ctx.state, t) != -1 ? liking : 0.0f);
+            }
+            if (poison && h % 5u == 0u) out[h % kTestVocab] = std::numeric_limits<float>::quiet_NaN();
+        };
+        // Drafts: mostly what the reference will draw, so that long paths with several redraws occur.
+        for (auto& q : reqs) {
+            const int k = static_cast<int>(rng() % 7u);
+            RandomGrammarCtx st = q.ctx;
+            std::vector<int32_t> seq = q.prefix;
+            for (int j = 0; j < k; ++j) {
+                std::vector<float> l;
+                model(q, seq, l);
+                std::vector<uint32_t> mask(words, 0u);
+                uint8_t active = 0u;
+                const bool masked = q.now.active() && RandomGrammarCtx::c_build(&st, nullptr, 0u, words, mask.data(), &active) == 0 && active;
+                int32_t d = ds41::grammar::sample_masked_token_exact(l.data(), kTestVocab, seq.size() - 1u, q.sp,
+                                                                    masked ? mask.data() : nullptr, words).token_id;
+                if (rng() % 8u == 0u) d = static_cast<int32_t>(rng() % kTestVocab);
+                q.drafts.push_back(d);
+                seq.push_back(d);
+                if (RandomGrammarCtx::c_advance(&st, &d, 1u) != ds41::grammar::kAdvanceContinue) st = q.ctx;
+            }
+        }
+        // The pass: every row without a mask.
+        std::vector<Row> rows;
+        for (auto& q : reqs) {
+            q.offset = static_cast<int>(rows.size());
+            std::vector<int32_t> seq = q.prefix;
+            for (size_t j = 0; j <= q.drafts.size(); ++j) {
+                if (j > 0u) seq.push_back(q.drafts[j - 1u]);
+                logits.emplace_back();
+                model(q, seq, logits.back());
+                rows.push_back({ds41::grammar::sample_masked_token_exact(logits.back().data(), kTestVocab, seq.size() - 1u, q.sp,
+                                                                        nullptr, words, world)});
+            }
+        }
+        std::vector<ds41::grammar::SampledPath<Row>> paths;
+        std::vector<int> path_of(reqs.size(), -1);
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            auto& q = reqs[i];
+            if (!q.now.active()) continue;
+            ds41::grammar::SampledPath<Row> p{};
+            p.request  = i;
+            p.grammar  = &q.now;
+            p.rows     = rows.data() + q.offset;
+            p.drafts   = q.drafts.data();
+            p.num_rows = std::min(static_cast<int32_t>(q.drafts.size()) + 1, q.budget);
+            p.first    = {q.sp.seed, q.offset, static_cast<int32_t>(i), static_cast<int32_t>(q.prefix.size()) - 1, q.sp.temperature};
+            path_of[i] = static_cast<int>(paths.size());
+            paths.push_back(p);
+        }
+        int n = 0, draws = 0;
+        assert(redraw.run(paths, words, [&](const ds41::grammar::MaskedRow* r, int m, const uint32_t* masks, Row* out) {
+            assert(m >= 1 && m <= ds41::grammar::kMaxMaskedRows);
+            full += m == ds41::grammar::kMaxMaskedRows;
+            ++draws;
+            for (int i = 0; i < m; ++i) {
+                assert(r[i].batch_row >= reqs[static_cast<size_t>(r[i].slot)].offset);
+                out[i] = {ds41::grammar::sample_masked_token_exact(
+                    logits[static_cast<size_t>(r[i].batch_row)].data(), kTestVocab, static_cast<uint64_t>(r[i].position),
+                    ds41::SampleParams{r[i].seed, r[i].temperature, 1.0f, 0}, masks + static_cast<size_t>(i) * words, words, world)};
+            }
+            return true;
+        }, &n));
+        redrawn += n;
+        several += draws > 1;
+        // Commit as the engine does, and compare with the masks in the pass.
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            auto& q = reqs[i];
+            const auto want = ds41::grammar::run_spec_verify_step_reference(
+                q.reference, q.prefix, q.drafts, kTestVocab, q.sp, q.budget, kTokEos, world,
+                [&](const std::vector<int32_t>& seq, std::vector<float>& out) { model(q, seq, out); });
+            std::vector<int32_t> got;
+            std::vector<double> scores;
+            uint8_t reason = 0u;
+            if (path_of[i] >= 0 && paths[static_cast<size_t>(path_of[i])].failed) {
+                reason = ds41::numeric_guard::kFinishReasonFault;
+                ++no_mask;
+            }
+            for (int j = 0; reason == 0u; ++j) {
+                const Row& row = rows[static_cast<size_t>(q.offset + j)];
+                const int32_t rc = row.faulted() ? ds41::grammar::kAdvanceDeadEnd : q.now.advance_committed(&row.token_id, 1u);
+                if (rc == ds41::grammar::kAdvanceDeadEnd) { reason = ds41::numeric_guard::kFinishReasonFault; ++faults; break; }
+                got.push_back(row.token_id);
+                scores.push_back(row.score);
+                ++rows_total;
+                if (row.token_id == kTokEos || rc == ds41::grammar::kAdvanceComplete) { reason = 1u; ++completes; }
+                else if (static_cast<int32_t>(got.size()) >= q.budget) reason = 2u;
+                else if (j >= static_cast<int>(q.drafts.size()) || row.token_id != q.drafts[static_cast<size_t>(j)]) break;
+            }
+            assert(got == want.emitted && reason == want.finish_reason);
+            assert(scores.empty() || std::memcmp(scores.data(), want.scores.data(), scores.size() * sizeof(double)) == 0);
+            // The next masks are the same, so the state of the grammar is.
+            if (q.now.active() && reason == 0u) {
+                std::vector<uint32_t> a(words), b(words);
+                uint8_t aa = 0u, bb = 0u;
+                assert(q.now.build_verify_masks(nullptr, 0u, words, a.data(), &aa) ==
+                       q.reference.build_verify_masks(nullptr, 0u, words, b.data(), &bb));
+                assert(a == b && aa == bb);
+            }
+        }
+        ++steps;
+    }
+    assert(redrawn > 1000 && several > 1000 && full > 10 && faults > 100 && completes > 100 && no_mask > 100);
+    // A draw that fails ends the pass.
+    ds41::grammar::GrammarController g;
+    auto h = ToyGrammarCtx::make_hooks(-1, nullptr);
+    assert(g.install(&h));
+    Row bad{};
+    bad.token_id = kTokBad;
+    std::vector<ds41::grammar::SampledPath<Row>> one(1u);
+    one[0].grammar = &g;
+    one[0].rows = &bad;
+    one[0].num_rows = 1;
+    assert(!redraw.run(one, words, [](const ds41::grammar::MaskedRow*, int, const uint32_t*, Row*) { return false; }));
+    std::printf("  redraw: %d steps, %d tokens, %d rows drawn again, %d steps with more than one draw, %d faults, %d completions\n",
+                steps, rows_total, redrawn, several, faults, completes);
 }
 
 void test_ced_forced_token_predicate_integration() {
@@ -433,6 +658,137 @@ void test_exact_equivalence_m1_vs_m6_tp4_with_rejection_and_think() {
     }
 }
 
+// Like a budget for the thinking: the tokens before `first` are free, the one behind them must be `kEnd`, the rest is free again.
+struct EndAfter {
+    static constexpr int32_t kEnd = ds41::kThinkEndTokenId;
+    int32_t first;
+    std::vector<int32_t> seen;
+    int  masks = 0;
+    int* gone;
+
+    static ds41_grammar_hooks_t hooks(EndAfter* self) {
+        return {self,
+            [](void* ctx, const int32_t*, size_t drafts, uint32_t words, uint32_t* masks, uint8_t* active) -> int32_t {
+                auto& s = *static_cast<EndAfter*>(ctx);
+                ++s.masks;
+                assert(static_cast<int32_t>(s.seen.size()) == s.first); // never earlier
+                std::fill_n(active, drafts + 1, uint8_t{0});
+                std::fill_n(masks, words, 0u);
+                masks[kEnd / 32] = 1u << (kEnd % 32);
+                active[0] = 1;
+                return 0;
+            },
+            [](void* ctx, const int32_t* tokens, size_t n) -> int32_t {
+                auto& s = *static_cast<EndAfter*>(ctx);
+                s.seen.insert(s.seen.end(), tokens, tokens + n);
+                return ds41::grammar::kAdvanceContinue;
+            },
+            [](void* ctx) { ++*static_cast<EndAfter*>(ctx)->gone; }};
+    }
+};
+
+void test_step_cut_before_a_mask() {
+    using ds41::grammar::AcceptedStep;
+    const auto cut = [](AcceptedStep s, int32_t room) { s.cut(room); return s; };
+    const auto is = [](const AcceptedStep& s, int tokens, int drafts, int32_t fork, int32_t end_hit) {
+        return s.tokens == tokens && s.drafts == drafts && s.sibling == (fork >= 0) && s.fork == fork && s.cut_hit == 0 && s.end_hit == end_hit;
+    };
+    // Five drafts and the token of the target.
+    const AcceptedStep plain{6, 5, false, -1, 0, 0};
+    for (int32_t room : {6, 7, std::numeric_limits<int32_t>::max()}) assert(is(cut(plain, room), 6, 5, -1, 0));
+    for (int32_t room = 1; room <= 5; ++room) assert(is(cut(plain, room), room, room - 1, -1, 0));
+    // Two drafts, then fork 1 with its root and two more tokens.
+    const AcceptedStep fork{5, 2, true, 1, 0, 0};
+    assert(is(cut(fork, 5), 5, 2, 1, 0) && is(cut(fork, 4), 4, 2, 1, 0));
+    assert(is(cut(fork, 3), 3, 2, -1, 0) && is(cut(fork, 1), 1, 0, -1, 0));
+    assert(is(cut({4, 3, false, -1, 0, 1}, 4), 4, 3, -1, 1) && is(cut({4, 3, false, -1, 1, 1}, 2), 2, 1, -1, 0));
+
+    int gone = 0;
+    EndAfter ctx{5, {}, 0, &gone};
+    const auto h = EndAfter::hooks(&ctx);
+    ds41::grammar::GrammarController g;
+    assert(!g.checks(0) && g.room(0) == std::numeric_limits<int32_t>::max());
+    assert(g.install(&h, 5u));
+    assert(!g.checks(0) && !g.checks(4) && g.checks(5) && g.room(0) == 5 && g.room(4) == 1);
+    constexpr int32_t kAll = std::numeric_limits<int32_t>::max();
+    assert(g.room(5) == kAll); // the masks take over
+    assert(!g.at(4) && g.at(5) == &g);
+    const int32_t kEnd = EndAfter::kEnd;
+    const int32_t early[6] = {1, 2, kEnd, 4, 5, 6}, late[6] = {1, 2, 3, kEnd, 5, 6};
+    assert(g.room(2, early, 6) == 3); // these hooks have no last token
+    ds41::grammar::GrammarController moved(std::move(g));
+    assert(moved.room(3) == 2 && !g.checks(9));
+    moved.reset();
+    assert(gone == 1 && !moved.checks(9));
+    // With a last token among the ones that still need no mask there is nothing to cut.
+    assert(moved.install(&h, 5u, kEnd));
+    assert(moved.room(2) == 3 && moved.room(2, early, 6) == kAll && moved.room(2, early, 2) == 3 && moved.room(2, late, 6) == 3);
+    ds41::grammar::GrammarController again;
+    again = std::move(moved);
+    assert(again.commit(1) == ds41::grammar::kAdvanceContinue && again.active() && gone == 1);
+    assert(again.commit(kEnd) == ds41::grammar::kAdvanceContinue && !again.active() && gone == 2);
+}
+
+// On an engine that drafts: the free tokens are the ones of a request without hooks, no mask is asked for before they are used
+// up, and the hooks are gone behind the forced token. A request in the same batch does not change.
+// The drafts are right up to there, or (`own_draw`) drawn apart from the target, so that it refuses some. Not here, only on a
+// Spark: the verifiers that take the seeded token from the draft (DS41_SPEC_VERIFY_MODE=token, block), and what a refused draft
+// leaves in the KV cache.
+void test_free_first_tokens(ds41_engine_t* eng) {
+    size_t steps[2] = {0, 0}; // with drafts of the target, with drafts of their own
+    const auto run = [&](float temperature, int32_t first, uint32_t drafts, uint32_t own_draw, int32_t last, int* masks) {
+        assert(ds41_mock_drafts(eng, drafts, own_draw) == DS41_OK);
+        int gone = 0;
+        EndAfter ctx{first, {}, 0, &gone};
+        const int32_t prompt[2] = {0, 10};
+        for (uint64_t id : {70ULL, 71ULL}) {
+            ds41_req_params_t p{};
+            p.request_id  = id;
+            p.seed        = 7;
+            p.temperature = temperature;
+            p.top_p       = 1.0f;
+            p.max_tokens  = 24;
+            assert(ds41_engine_submit(eng, &p, prompt, 2) == DS41_OK);
+        }
+        if (first >= 0) {
+            const auto h = EndAfter::hooks(&ctx);
+            assert(ds41_engine_set_request_grammar_v2(eng, 70, &h, static_cast<uint32_t>(first), last) == DS41_OK);
+        }
+        std::vector<int32_t> got[2];
+        for (int step = 0; step < 64; ++step) {
+            ds41_step_token_t out[64]{};
+            size_t n = 0;
+            assert(ds41_engine_step(eng, out, 64, &n) == DS41_OK);
+            for (size_t i = 0; i < n; ++i) got[out[i].request_id - 70].push_back(out[i].token_id);
+            steps[own_draw] += n > 0;
+            const bool ended = std::find(got[0].begin(), got[0].end(), last) != got[0].end();
+            assert(gone == (first >= 0 && (ended || got[0].size() == 24u) ? 1 : 0));
+        }
+        assert(ds41_mock_drafts(eng, 0, 0) == DS41_OK);
+        if (masks) *masks = ctx.masks;
+        return std::pair{got[0], got[1]};
+    };
+    for (float temperature : {0.0f, 1.0f, 2.0f}) {
+        const auto [free, neighbour] = run(temperature, -1, 0, 0, -1, nullptr);
+        assert(free.size() == 24u);
+        for (uint32_t own_draw : {0u, 1u}) for (uint32_t drafts : {0u, 1u, 3u, 7u}) {
+            assert(run(temperature, -1, drafts, own_draw, -1, nullptr) == std::pair(free, neighbour));
+            for (int32_t first = 0; first < 12; ++first) {
+                int masks = 0;
+                const auto [cut, same] = run(temperature, first, drafts, own_draw, EndAfter::kEnd, &masks);
+                assert(same == neighbour && masks == 1 && cut[static_cast<size_t>(first)] == EndAfter::kEnd);
+                assert(std::equal(free.begin(), free.begin() + first, cut.begin()));
+                assert(std::equal(free.begin() + first + 1, free.end(), cut.begin() + first + 1, cut.end())); // drawn by position
+                // The request comes to the last token by itself: nothing changes, and no mask is asked for.
+                const auto at = std::find(free.begin(), free.end(), free[static_cast<size_t>(first)]) - free.begin();
+                assert(run(temperature, static_cast<int32_t>(at) + 1 + first % 3, drafts, own_draw, free[static_cast<size_t>(first)], &masks) == std::pair(free, neighbour));
+                assert(masks == 0);
+            }
+        }
+    }
+    assert(steps[1] > steps[0]);
+}
+
 void test_mock_engine_c_api_grammar_lifecycle() {
     ds41_init_cfg_t cfg{};
     cfg.abi_version   = DS41_ABI_VERSION;
@@ -491,6 +847,44 @@ void test_mock_engine_c_api_grammar_lifecycle() {
            (emitted[3] == kTokDigit1 || emitted[3] == kTokDigit2) && emitted[4] == kTokRBrace);
     assert(d_ctr.load() == 2); // destroy called automatically when finished!
 
+    // Grammar and filter together: of the two digits it allows, with equal logits, a filter that keeps one keeps the smaller ID.
+    {
+        std::atomic<int> done{0};
+        const auto digit = [&](uint64_t seed, float top_p, int32_t top_k, float min_p, float temperature = 1.0f) {
+            ds41_req_params_t q = p;
+            q.request_id  = 100ULL + seed;
+            q.seed        = seed;
+            q.temperature = temperature;
+            q.top_p       = top_p;
+            q.top_k       = top_k;
+            ds41_submit_opts_t opts{};
+            opts.min_p = min_p;
+            assert(ds41_engine_submit_ex(eng, &q, prompt, 2, &opts, nullptr) == DS41_OK);
+            auto h = ToyGrammarCtx::make_hooks(-1, &done);
+            assert(ds41_engine_set_request_grammar(eng, q.request_id, &h) == DS41_OK);
+            std::vector<int32_t> got;
+            for (int step = 0; step < 16 && got.size() < 5u; ++step) {
+                ds41_step_token_t out[8]{};
+                size_t n = 0;
+                assert(ds41_engine_step(eng, out, 8, &n) == DS41_OK);
+                for (size_t i = 0; i < n; ++i) got.push_back(out[i].token_id);
+            }
+            assert(got.size() == 5u && got[4] == kTokRBrace);
+            return got[3];
+        };
+        int other = 0;
+        for (uint64_t seed = 1u; seed <= 40u; ++seed) {
+            assert(digit(seed, 1.0f, 1, 0.0f) == kTokDigit1 && digit(seed, 0.5f, 0, 0.0f) == kTokDigit1);
+            const int32_t free = digit(seed, 1.0f, 0, 0.0f);
+            other += free == kTokDigit2;
+            // Both digits have logit -2. Only the noise breaks the tie, even with min_p = 1.
+            assert(digit(seed, 1.0f, 0, 0.0f, 0x1p-110f) == free);
+            assert(digit(seed, 1.0f, 0, 1.0f, 0x1p-110f) == free);
+            assert(digit(seed, 0.51f, 0, 0.0f) == free && digit(seed, 1.0f, 2, 1.0f) == free); // both stay
+        }
+        assert(other > 5 && other < 35);
+    }
+
     // P1-03 & P2-12: Reject self-reinstall and non-null user_ctx with null destroy!
     {
         std::atomic<int> guard_ctr{0};
@@ -523,7 +917,7 @@ void test_mock_engine_c_api_grammar_lifecycle() {
             return -2;
         };
         static auto pos_rc_adv = [](void*, const int32_t*, size_t) -> int32_t {
-            return 7;
+            return 2;
         };
         static auto throw_dest = [](void* ctx) {
             delete static_cast<int*>(ctx);
@@ -558,14 +952,42 @@ void test_mock_engine_c_api_grammar_lifecycle() {
         assert(gc.advance_committed(&tok, 1u) == ds41::grammar::kAdvanceDeadEnd);
     }
 
-    // P2-01: Direct restrictive-mask mock ABI probe (ONLY token 128799 allowed) MUST emit 128799!
+    // The mock writes reasoning of its own while a grammar allows </think>. A filter comes before that: among these three tokens
+    // '}' has more than half of the mass, so top_p = 0.5 keeps it alone. top_k = 1 is no filter but temperature 0.
+    const struct { float t, top_p; int32_t top_k, want; } cases[] = {{1.0f, 1.0f, 0, 'a'}, {1.0f, 0.5f, 0, '}'}, {0.0f, 1.0f, 0, 'a'}, {1.0f, 1.0f, 1, 'a'}};
+    for (const auto& c : cases) {
+        struct ThreeTokensCtx {
+            static int32_t c_build(void*, const int32_t*, size_t nd, uint32_t words, uint32_t* m, uint8_t* act) {
+                std::memset(m, 0, (nd + 1u) * words * sizeof(uint32_t));
+                std::memset(act, 0, nd + 1u);
+                for (const uint32_t t : {uint32_t{ds41::kThinkEndTokenId}, uint32_t{'a' + 10}, uint32_t{'}' + 10}}) m[t >> 5u] |= 1u << (t & 31u);
+                act[0] = 1u;
+                return 0;
+            }
+            static int32_t c_adv(void*, const int32_t*, size_t) { return 1; } // complete
+        };
+        ds41_grammar_hooks_t h{nullptr, &ThreeTokensCtx::c_build, &ThreeTokensCtx::c_adv, nullptr};
+        ds41_req_params_t q = p;
+        q.request_id  = 200ULL + static_cast<uint64_t>(&c - cases);
+        q.temperature = c.t;
+        q.top_p       = c.top_p;
+        q.top_k       = c.top_k;
+        assert(ds41_engine_submit(eng, &q, prompt, 2) == DS41_OK);
+        assert(ds41_engine_set_request_grammar(eng, q.request_id, &h) == DS41_OK);
+        ds41_step_token_t out[8]{};
+        size_t n = 0;
+        while (n == 0) assert(ds41_engine_step(eng, out, 8, &n) == DS41_OK);
+        assert(n == 1u && out[0].is_finished && out[0].token_id == c.want + 10);
+    }
+
+    // P2-01: Direct restrictive-mask mock ABI probe (ONLY </think> allowed) MUST emit it!
     {
         struct OnlyThinkEndCtx {
             int seen_tok = -1;
             static int32_t c_build(void*, const int32_t*, size_t nd, uint32_t words, uint32_t* m, uint8_t* act) {
                 std::memset(m, 0, (nd + 1u) * words * sizeof(uint32_t));
                 std::memset(act, 0, nd + 1u);
-                const uint32_t tid = 128799u;
+                const uint32_t tid = ds41::kThinkEndTokenId;
                 m[tid >> 5u] = 1u << (tid & 31u);
                 act[0] = 1u;
                 return 0;
@@ -573,7 +995,7 @@ void test_mock_engine_c_api_grammar_lifecycle() {
             static int32_t c_adv(void* ctx, const int32_t* toks, size_t n) {
                 auto* self = static_cast<OnlyThinkEndCtx*>(ctx);
                 if (n > 0) self->seen_tok = toks[0];
-                return (n == 1 && toks[0] == 128799) ? 1 : -1;
+                return (n == 1 && toks[0] == ds41::kThinkEndTokenId) ? 1 : -1;
             }
             static void c_dest(void* ctx) { delete static_cast<OnlyThinkEndCtx*>(ctx); }
         };
@@ -590,7 +1012,7 @@ void test_mock_engine_c_api_grammar_lifecycle() {
             assert(ds41_engine_step(eng, out, 4, &n) == DS41_OK);
             for (size_t i = 0; i < n; ++i) {
                 if (out[i].request_id == 44ULL) {
-                    assert(out[i].token_id == 128799);
+                    assert(out[i].token_id == ds41::kThinkEndTokenId);
                     assert(out[i].is_finished == 1u && out[i].finish_reason == 1u);
                     done_only = true;
                 }
@@ -627,17 +1049,20 @@ void test_mock_engine_c_api_grammar_lifecycle() {
         assert(ds41_engine_abort_all(eng) == DS41_OK);
     }
 
+    test_free_first_tokens(eng);
     ds41_engine_destroy(eng);
 }
 
 } // namespace
 
 int main() {
-    test_controller_raii_and_wire_packing();
+    test_controller_raii();
+    test_step_cut_before_a_mask();
+    test_redraw_equals_masks_in_the_pass();
     test_ced_forced_token_predicate_integration();
     test_tp4_sharded_masked_argmax_0ulp_parity_and_fault_guard();
     test_exact_equivalence_m1_vs_m6_tp4_with_rejection_and_think();
     test_mock_engine_c_api_grammar_lifecycle();
-    std::printf("PASS: test_json_grammar_spec_host (all 5 suites)\n");
+    std::printf("PASS: test_json_grammar_spec_host (all 7 suites)\n");
     return 0;
 }

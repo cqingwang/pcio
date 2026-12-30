@@ -66,6 +66,43 @@ inline bool env_kv_batch_snapshot() noexcept {
     return parse_env_bool_default_on(std::getenv("DS41_KV_BATCH_SNAPSHOT"));
 }
 
+inline bool env_kv_solo_prep() noexcept {
+    const char* v = std::getenv("DS41_KV_SOLO_PREP");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+// DS41_KV_SOLO_PREP: in a step of one chat on four ranks, the snapshot of its slot, and the copies of a fork beside it, take
+// one launch each. The memory is the same afterwards, so the ranks do not have to agree.
+constexpr bool solo_prep(bool enabled, int world_size, bool batch_snapshot, size_t snapshots, bool one_chat) noexcept {
+    return enabled && world_size == 4 && batch_snapshot && snapshots == 1u && one_chat;
+}
+
+// Do all rows of a step belong to `slot` or to its forks? A worker sees only the rows.
+inline bool rows_of_one_chat(const int32_t* slots, size_t rows, int32_t slot, const int32_t* forks, int num_forks) noexcept {
+    return std::all_of(slots, slots + rows, [&](int32_t s) {
+        return s == slot || std::find(forks, forks + num_forks, s) != forks + num_forks;
+    });
+}
+
+// Three carry arrays and at most one partial page per source, including both optional shadows.
+struct ForkCopies {
+    struct Span {
+        uint32_t* dst;
+        const uint32_t* src;
+        int words;
+    };
+    static constexpr int capacity = 3 + 4 * kNumKvSources;
+    Span spans[capacity]; // only the first `count` are set
+    int count = 0;
+
+    bool add(void* dst, const void* src, size_t bytes) noexcept {
+        if (count == capacity || !bytes || bytes % 4 || bytes / 4 > INT32_MAX) return false;
+        spans[count++] = {static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(src), int(bytes / 4)};
+        return true;
+    }
+};
+static_assert(std::is_trivially_copyable_v<ForkCopies> && sizeof(ForkCopies) <= 512);
+
 inline bool env_multislot_sync_stats() noexcept {
     return parse_env_bool_default_off(std::getenv("DS41_MULTISLOT_SYNC_STATS"));
 }
@@ -321,7 +358,7 @@ inline uint64_t fold_runtime_collective_agreement(
 // A3: Batched Speculative KV Snapshot Metadata Packing (0-ULP Exact)
 // ============================================================================
 
-inline constexpr int kMaxBatchSnapSlots = 64; // Matches kMaxSlots (64); 772 B by-value kernel arg
+inline constexpr int kMaxBatchSnapSlots = kMaxActiveRequests; // Matches kMaxActiveRequests (64); 772 B by-value kernel arg
 
 struct SpecSnapshotSlotDesc {
     int32_t slot_id = -1;
@@ -369,7 +406,7 @@ inline bool pack_spec_snapshot_plan_fixed(
     for (int i = 0; i < count; ++i) {
         const int s = slot_ids[i];
         const int k = max_draft_ks[i];
-        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxSpecK) {
+        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxCopyK) {
             return false;
         }
     }
@@ -410,7 +447,7 @@ inline bool build_spec_snapshot_plan(
     for (int i = 0; i < count; ++i) {
         const int s = slot_ids[i];
         const int k = max_draft_ks[i];
-        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxSpecK) {
+        if (s < 0 || s >= max_slots || k < 0 || k > kv_layout::kMaxCopyK) {
             return false;
         }
     }

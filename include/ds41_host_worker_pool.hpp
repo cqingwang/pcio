@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <system_error>
@@ -33,7 +34,7 @@ public:
     explicit HostWorkerPool(int total_threads = 8)
         : total_threads_(std::max(1, total_threads)) {
 #ifdef __linux__
-        // Pass 13B: Capture process CPU affinity BEFORE step-thread pinning (`DS41_PIN_CPU=5`)!
+        // Capture process CPU affinity BEFORE step-thread pinning (`DS41_PIN_CPU=5`)!
         // `ar_pool_` starts lazily inside `ds41_engine_step` AFTER core-5 pinning; without
         // restoring full multi-core affinity, all 7 workers inherit `{core 5}` and serialize!
         CPU_ZERO(&worker_affinity_);
@@ -110,7 +111,18 @@ public:
         std::lock_guard<std::mutex> call_lk(call_mu_);
         ensure_started();
 
-        std::function<void(size_t, size_t)> wrapped(std::ref(fn));
+        // Every slice must return before we unwind the caller's stack. This
+        // includes slice zero. Only the first error goes back to the caller.
+        std::exception_ptr failure;
+        auto run = [&](size_t first, size_t end) noexcept {
+            try {
+                fn(first, end);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!failure) failure = std::current_exception();
+            }
+        };
+        std::function<void(size_t, size_t)> wrapped(std::ref(run));
         {
             std::lock_guard<std::mutex> lk(mu_);
             cur_fn_ = &wrapped;
@@ -123,7 +135,7 @@ public:
 
         // Calling thread executes slice 0
         const size_t e0 = total / static_cast<size_t>(n_active);
-        if (e0 > 0u) fn(0u, e0);
+        if (e0 > 0u) run(0u, e0);
 
         while (remaining_.load(std::memory_order_acquire) > 0) {
             for (int sp = 0; sp < 256; ++sp) {
@@ -140,6 +152,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             cur_fn_ = nullptr;
         }
+        if (failure) std::rethrow_exception(failure);
     }
 
     void stop() {

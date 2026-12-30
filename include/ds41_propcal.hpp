@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_propcal.hpp — Pass 19C Lossless Proposal Calibration
+// include/ds41_propcal.hpp — Lossless Proposal Calibration
 //   Natural 5x4 Depth-by-Entropy `(c_B, c_M)[j][H]` + Analytical Overlap/KL
 //   Online Update (0 Extra RoCE Hops) + Causal Multi-Depth `q_mix` (j=0..K-1)
 //
@@ -156,6 +156,18 @@ struct PropCalP19cConfig {
             return false;
         }
         return def_v;
+    }
+
+    // The block checks on several ranks run without the online part, unless DS41_PROPCAL_ONLINE=1 asks for it, which the start
+    // then refuses (refused_verify_settings). Mode and world size are the same on all ranks, so this is, too.
+    // True: it was on by default and is off now.
+    bool settle_online(ds41::bverify::SpecVerifyPolicy policy, int world_size) noexcept {
+        const char* v = std::getenv("DS41_PROPCAL_ONLINE");
+        const bool automatic = v && (v[0] == 'a' || v[0] == 'A'); // auto: the same as not set
+        if (!online_enabled || world_size < 2 || (!automatic && parse_bool_env("DS41_PROPCAL_ONLINE", false))) return false;
+        if (policy != ds41::bverify::SpecVerifyPolicy::Block && policy != ds41::bverify::SpecVerifyPolicy::C1Block) return false;
+        online_enabled = false;
+        return true;
     }
 
     static PropCalP19cConfig from_env() noexcept {
@@ -825,7 +837,7 @@ DS41_PC19_HD double compute_causal_qmix_alpha(
 }
 
 // Per-request causal Beta(a, b) confidence estimator for SAM / Suffix hits (`BINV = 1` safe!).
-// Separate from `ds41::ot_fork::BetaSamCalibrator` so Pass 19D header stays untouched.
+// Separate from `ds41::ot_fork::BetaSamCalibrator` so header stays untouched.
 struct PerRequestSamCalibrator {
     static constexpr int kNumOrderBuckets = 4; // 0: ord 3, 1: ord 4, 2: ord 5..6, 3: ord >= 7
     double alpha_post[2][kNumOrderBuckets]{};  // [cross_session][order_bucket]

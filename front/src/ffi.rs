@@ -1,8 +1,10 @@
 //! Zero-dependency POSIX `dlopen` FFI bridge to `libds41_fast.{so,dylib}` (`ds41_fast.h` ABI v2).
 
+use crate::tokenizer1214::BpeTokenizer1214;
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::sync::{Arc, OnceLock};
 
-pub const DS41_ABI_VERSION: u32 = 3;
+pub const DS41_ABI_VERSION: u32 = 6;
 
 /// `library`: its ABI version, if it got far enough to report one.
 pub fn abi_mismatch(library: Option<u32>) -> String {
@@ -19,14 +21,12 @@ pub const DS41_CAP_GRAMMAR_MASK: u64 = 1u64 << 9;
 pub const DS41_CAP_VISION_ASYNC: u64 = 1u64 << 10;
 /// Engine supports per-request GLP enable/disable via `ds41_submit_opts_t::flags`.
 pub const DS41_CAP_PER_REQ_GLP: u64 = 1u64 << 11;
-/// The library knows `DS41_REQ_FLAG_GRAMMAR`. An older one refuses a submit with that bit.
-pub const DS41_CAP_REQ_FLAG_GRAMMAR: u64 = 1u64 << 12;
+/// The engine serves top_p, top_k and `Ds41SubmitOpts::min_p` at temperature > 0.
+pub const DS41_CAP_TOKEN_FILTER: u64 = 1u64 << 13;
 pub const DS41_REQ_FLAG_GLP_DISABLE: u8 = 1u8 << 0;
 pub const DS41_REQ_FLAG_GLP_ENABLE: u8 = 1u8 << 1;
-/// `set_request_grammar` comes right after this submit. See `Ds41SubmitOpts::with_grammar`.
-pub const DS41_REQ_FLAG_GRAMMAR: u8 = 1u8 << 2;
 #[allow(dead_code)]
-pub const DS41_REQ_FLAG_KNOWN_MASK: u8 = DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE | DS41_REQ_FLAG_GRAMMAR;
+pub const DS41_REQ_FLAG_KNOWN_MASK: u8 = DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE;
 pub const DS41_GLP_ALPHA_MAX: f32 = 8.0;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_NONE: u8 = 0;
@@ -95,7 +95,7 @@ pub struct Ds41EngineInfo {
     pub glp_hook_point: u8,
     pub vision_active: u8,
     pub vision_weights_zero_copy: u8,
-    pub info_reserved: u8,
+    pub vision_row_limit_units: u8,
     pub engine_name: [c_char; 64],
 }
 
@@ -140,7 +140,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Ds41EngineInfo, glp_hook_point) == 52);
     assert!(std::mem::offset_of!(Ds41EngineInfo, vision_active) == 53);
     assert!(std::mem::offset_of!(Ds41EngineInfo, vision_weights_zero_copy) == 54);
-    assert!(std::mem::offset_of!(Ds41EngineInfo, info_reserved) == 55);
+    assert!(std::mem::offset_of!(Ds41EngineInfo, vision_row_limit_units) == 55);
     assert!(std::mem::offset_of!(Ds41EngineInfo, engine_name) == 56);
 };
 
@@ -164,12 +164,14 @@ pub struct PromptLogprobsOutput {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Default, Debug, PartialEq)]
 pub struct Ds41SubmitOpts {
     pub cache_salt_hash: u64,
     pub ignore_eos: u8,
     pub flags: u8,
-    pub reserved: [u8; 6],
+    /// MiB of pixels that a request brings at most. 0 = 256
+    pub vision_host_mib: u16,
+    pub min_p: f32,
 }
 
 impl Ds41SubmitOpts {
@@ -177,15 +179,8 @@ impl Ds41SubmitOpts {
         self.cache_salt_hash == 0
             && self.ignore_eos == 0
             && self.flags == 0
-            && self.reserved == [0u8; 6]
-    }
-
-    /// The options for a request that gets a grammar, for a library with these capabilities.
-    pub fn with_grammar(mut self, capabilities: u64) -> Self {
-        if (capabilities & DS41_CAP_REQ_FLAG_GRAMMAR) != 0 {
-            self.flags |= DS41_REQ_FLAG_GRAMMAR;
-        }
-        self
+            && self.vision_host_mib == 0
+            && self.min_p == 0.0
     }
 }
 
@@ -195,7 +190,8 @@ const _: () = {
     assert!(std::mem::offset_of!(Ds41SubmitOpts, cache_salt_hash) == 0);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, ignore_eos) == 8);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, flags) == 9);
-    assert!(std::mem::offset_of!(Ds41SubmitOpts, reserved) == 10);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, vision_host_mib) == 10);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, min_p) == 12);
 };
 
 #[repr(C)]
@@ -395,10 +391,57 @@ type FnBuildVerifyMasks = unsafe extern "C" fn(
 ) -> i32;
 type FnAdvanceCommitted = unsafe extern "C" fn(*mut c_void, *const i32, usize) -> i32;
 type FnDestroyGrammar = unsafe extern "C" fn(*mut c_void);
-type FnSetRequestGrammar =
-    unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks) -> i32;
+type FnSetRequestGrammar = unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks) -> i32;
+type FnSetRequestGrammarV2 = unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks, u32, i32) -> i32;
 
-/// `ds41_grammar_hooks_t` (optional symbol `ds41_engine_set_request_grammar`).
+/// For hooks that do not check every token: the first `first_checked` ones are free, and so are all behind `last`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeTokens {
+    pub first_checked: u32,
+    pub last: i32,
+}
+
+/// `ds41_tokenizer_t` (optional symbol `ds41_engine_set_tokenizer`).
+#[repr(C)]
+struct Ds41Tokenizer {
+    ctx: *const c_void,
+    token_text: unsafe extern "C" fn(*const c_void, i32, *mut *const u8) -> usize,
+    encode: unsafe extern "C" fn(*const c_void, *const u8, usize, *mut i32, usize) -> i32,
+}
+const _: () = assert!(std::mem::size_of::<Ds41Tokenizer>() == 24);
+type FnSetTokenizer = unsafe extern "C" fn(*mut c_void, *const Ds41Tokenizer) -> i32;
+
+/// What the callbacks of `Ds41Tokenizer` read.
+struct TokenizerCtx {
+    tokenizer: Arc<BpeTokenizer1214>,
+    texts: OnceLock<Vec<Box<[u8]>>>, // filled when an engine asks for the first one
+}
+
+unsafe extern "C" fn tokenizer_token_text(ctx: *const c_void, token: i32, out: *mut *const u8) -> usize {
+    let ctx = &*ctx.cast::<TokenizerCtx>();
+    let text = usize::try_from(token).ok().and_then(|i| ctx.texts.get_or_init(|| ctx.tokenizer.token_texts()).get(i)).map_or(&[][..], |t| &t[..]);
+    *out = text.as_ptr();
+    text.len()
+}
+
+/// The text may end inside a character, which is then left out.
+unsafe extern "C" fn tokenizer_encode(ctx: *const c_void, text: *const u8, len: usize, out: *mut i32, cap: usize) -> i32 {
+    let ctx = &*ctx.cast::<TokenizerCtx>();
+    let bytes = std::slice::from_raw_parts(text, len);
+    let text = match std::str::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8_unchecked(&bytes[..e.valid_up_to()]),
+        Err(_) => return -1,
+    };
+    let ids = ctx.tokenizer.encode_literal_bpe_serial(text);
+    if ids.len() > cap {
+        return -1;
+    }
+    std::ptr::copy_nonoverlapping(ids.as_ptr(), out, ids.len());
+    ids.len() as i32
+}
+
+/// `ds41_grammar_hooks_t` (optional symbols `ds41_engine_set_request_grammar` and `ds41_engine_set_request_grammar_v2`).
 /// Raw C descriptor; do not copy/clone because `user_ctx` has single-owner lifetime semantics.
 #[repr(C)]
 pub struct Ds41GrammarHooks {
@@ -494,7 +537,6 @@ pub struct EngineLoadConfig {
     pub max_slots: u32,
     pub min_free_ram_mib: u32,
     pub reuse_exact: bool,
-    pub enable_skeleton_sam: bool,
     pub enable_conf_alloc: bool,
     pub enable_prefill_repl: bool,
     pub pack_path: Option<String>,
@@ -516,7 +558,6 @@ impl Default for EngineLoadConfig {
             max_slots: 64,
             min_free_ram_mib: 8192,
             reuse_exact: true,
-            enable_skeleton_sam: true,
             enable_conf_alloc: true,
             enable_prefill_repl: true,
             pack_path: None,
@@ -540,14 +581,14 @@ pub struct MockVision {
     pub sleep_us: u32,
     pub fail_unit: u32,
     pub lost_unit: u32,
-    pub reserved: u32,
+    pub lost_begin: u32,
     pub avail_mib: u64,
 }
 
 #[cfg(test)]
 impl Default for MockVision {
     fn default() -> Self {
-        Self { enable: 1, unit_us: 8000, sleep_us: 0, fail_unit: u32::MAX, lost_unit: u32::MAX, reserved: 0, avail_mib: 1 << 20 }
+        Self { enable: 1, unit_us: 8000, sleep_us: 0, fail_unit: u32::MAX, lost_unit: u32::MAX, lost_begin: 0, avail_mib: 1 << 20 }
     }
 }
 
@@ -582,6 +623,10 @@ pub struct LoadedEngine {
     fn_idle_tick: Option<FnIdleTick>,
     fn_set_stream_slack: Option<FnSetStreamSlack>,
     fn_set_request_grammar: Option<FnSetRequestGrammar>,
+    fn_set_request_grammar_v2: Option<FnSetRequestGrammarV2>,
+    fn_set_tokenizer: Option<FnSetTokenizer>,
+    // The engine keeps a pointer to it.
+    tokenizer: OnceLock<Box<TokenizerCtx>>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -714,6 +759,10 @@ impl LoadedEngine {
                 sym("ds41_engine_set_stream_slack").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetStreamSlack>(p));
             let fn_set_request_grammar: Option<FnSetRequestGrammar> =
                 sym("ds41_engine_set_request_grammar").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammar>(p));
+            let fn_set_request_grammar_v2: Option<FnSetRequestGrammarV2> =
+                sym("ds41_engine_set_request_grammar_v2").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammarV2>(p));
+            let fn_set_tokenizer: Option<FnSetTokenizer> =
+                sym("ds41_engine_set_tokenizer").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetTokenizer>(p));
 
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
@@ -724,7 +773,7 @@ impl LoadedEngine {
                 max_slots: load_cfg.max_slots,
                 min_free_ram_mib: load_cfg.min_free_ram_mib,
                 reuse_exact: u8::from(load_cfg.reuse_exact),
-                enable_skeleton_sam: u8::from(load_cfg.enable_skeleton_sam),
+                enable_skeleton_sam: 0,
                 enable_conf_alloc: u8::from(load_cfg.enable_conf_alloc),
                 enable_prefill_repl: u8::from(load_cfg.enable_prefill_repl),
                 pack_path: c_pack.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
@@ -804,6 +853,9 @@ impl LoadedEngine {
                 fn_idle_tick,
                 fn_set_stream_slack,
                 fn_set_request_grammar,
+                fn_set_request_grammar_v2,
+                fn_set_tokenizer,
+                tokenizer: OnceLock::new(),
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -983,6 +1035,13 @@ impl LoadedEngine {
         }
     }
 
+    /// Like a library from before `ds41_engine_submit_images`.
+    #[cfg(test)]
+    pub fn without_image_refs(mut self) -> Self {
+        (self.fn_submit_images, self.fn_submit_images_ex) = (None, None);
+        self
+    }
+
     pub fn supports_image_refs(&self) -> bool {
         self.fn_submit_images.is_some()
     }
@@ -993,6 +1052,10 @@ impl LoadedEngine {
 
     pub fn supports_per_req_glp(&self) -> bool {
         self.fn_submit_ex.is_some() && (self.info().capabilities & DS41_CAP_PER_REQ_GLP) != 0
+    }
+
+    pub fn supports_token_filters(&self) -> bool {
+        self.fn_submit_ex.is_some() && (self.info().capabilities & DS41_CAP_TOKEN_FILTER) != 0
     }
 
     /// `ds41_engine_submit_images`; writes each `result`. Only with `supports_image_refs()`.
@@ -1099,6 +1162,64 @@ impl LoadedEngine {
         }
     }
 
+    /// Hook of the mock library: the next `steps` steps work, all later ones do nothing until the next call
+    /// (`u32::MAX` = no limit). So a job or an answer stays as it is until the test lets it go on.
+    #[cfg(test)]
+    pub fn mock_steps(&self, steps: u32) {
+        type FnMock = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_steps".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            assert_eq!(std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, steps), DS41_OK);
+        }
+    }
+
+    /// Hook of the mock library: every request drafts `drafts` tokens in each step, the ones that the target will draw or
+    /// (`own_draw`) others now and then.
+    #[cfg(test)]
+    pub fn mock_drafts(&self, drafts: u32, own_draw: bool) {
+        type FnMock = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_drafts".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            assert_eq!(std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, drafts, u32::from(own_draw)), DS41_OK);
+        }
+    }
+
+    /// Hook of the mock library: it breaks when the request `req_id` comes.
+    #[cfg(test)]
+    pub fn mock_lost_submit(&self, req_id: u64) {
+        type FnMock = unsafe extern "C" fn(*mut c_void, u64) -> i32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_lost_submit".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            assert_eq!(std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, req_id), DS41_OK);
+        }
+    }
+
+    /// Hook of the mock library: how many scorings have stood still so far (`mock_steps(0)`).
+    #[cfg(test)]
+    pub fn mock_scorings(&self) -> u32 {
+        type FnMock = unsafe extern "C" fn(*mut c_void) -> u32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_scorings".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng)
+        }
+    }
+
+    /// Hook of the mock library: switches its idle load on. After how many ms the load of this pause began, `None` = not yet.
+    #[cfg(test)]
+    pub fn mock_idle_load(&self, on: bool) -> Option<u32> {
+        type FnMock = unsafe extern "C" fn(*mut c_void, u32) -> u32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_idle_load".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            let ms = std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, u32::from(on));
+            (ms != u32::MAX).then_some(ms)
+        }
+    }
+
     pub fn cancel(&self, req_id: u64) -> i32 {
         unsafe { (self.fn_cancel)(self.eng, req_id) }
     }
@@ -1200,28 +1321,43 @@ impl LoadedEngine {
         }
     }
 
+    /// Hands the tokenizer to the engine, which decides whether it drafts from text (DS41_EDIT_COPY).
+    /// False if the library is older than this call.
+    pub fn set_tokenizer(&self, tokenizer: Arc<BpeTokenizer1214>) -> bool {
+        let Some(set) = self.fn_set_tokenizer else { return false };
+        let ctx = self.tokenizer.get_or_init(|| Box::new(TokenizerCtx { tokenizer, texts: OnceLock::new() }));
+        let hooks = Ds41Tokenizer {
+            ctx: std::ptr::from_ref::<TokenizerCtx>(ctx).cast(),
+            token_text: tokenizer_token_text,
+            encode: tokenizer_encode,
+        };
+        unsafe { set(self.eng, &hooks) == DS41_OK }
+    }
+
     pub fn supports_grammar_mask(&self) -> bool {
         self.fn_set_request_grammar.is_some()
             && (self.info().capabilities & DS41_CAP_GRAMMAR_MASK) != 0
     }
 
-    /// Attach or clear per-request constrained grammar callbacks.
+    /// False if the library is older than `FreeTokens`. JSON schemas work without them.
+    pub fn supports_free_tokens(&self) -> bool {
+        self.fn_set_request_grammar_v2.is_some() && self.supports_grammar_mask()
+    }
+
+    /// Attach per-request constrained grammar callbacks.
     /// Ownership of `hooks` transfers to the engine only when this returns `DS41_OK`; on any
     /// error `hooks` is dropped automatically and releases its context exactly once.
-    pub fn set_request_grammar(&self, req_id: u64, hooks: Option<OwnedGrammarHooks>) -> i32 {
-        let Some(f) = self.fn_set_request_grammar else {
-            return DS41_ERR_INVALID_ARG;
+    pub fn set_request_grammar(&self, req_id: u64, hooks: OwnedGrammarHooks, free: Option<FreeTokens>) -> i32 {
+        let raw = &hooks.0 as *const Ds41GrammarHooks;
+        let rc = match (free, self.fn_set_request_grammar, self.fn_set_request_grammar_v2) {
+            (None, Some(f), _) => unsafe { f(self.eng, req_id, raw) },
+            (Some(free), _, Some(f)) => unsafe { f(self.eng, req_id, raw, free.first_checked, free.last) },
+            _ => DS41_ERR_INVALID_ARG,
         };
-        match hooks {
-            Some(owned) => {
-                let rc = unsafe { f(self.eng, req_id, &owned.0 as *const Ds41GrammarHooks) };
-                if rc == DS41_OK {
-                    std::mem::forget(owned);
-                }
-                rc
-            }
-            None => unsafe { f(self.eng, req_id, std::ptr::null()) },
+        if rc == DS41_OK {
+            std::mem::forget(hooks);
         }
+        rc
     }
 
     pub fn metrics(&self) -> Ds41Metrics {
@@ -1239,5 +1375,61 @@ impl Drop for LoadedEngine {
             (self.fn_destroy)(self.eng);
             dlclose(self.lib);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_leaves_out_half_a_character() {
+        let tokenizer = Arc::new(BpeTokenizer1214::builtin_fallback());
+        let ctx = TokenizerCtx { tokenizer, texts: OnceLock::new() };
+        let ptr = std::ptr::from_ref(&ctx).cast::<c_void>();
+        let encode = |text: &[u8], cap: usize| {
+            let mut out = vec![0i32; 64];
+            let n = unsafe { tokenizer_encode(ptr, text.as_ptr(), text.len(), out.as_mut_ptr(), cap) };
+            (n, out)
+        };
+        let whole = encode(b"ab", 64);
+        assert!(whole.0 > 0);
+        assert_eq!(encode(b"ab\xC5", 64), whole);
+        assert_eq!(encode(b"a\xFFb", 64).0, -1);
+        assert_eq!(encode(b"ab", 0).0, -1);
+        let mut text = std::ptr::null();
+        assert_eq!(unsafe { tokenizer_token_text(ptr, -1, &mut text) }, 0);
+        assert_eq!(unsafe { tokenizer_token_text(ptr, i32::MAX, &mut text) }, 0);
+    }
+
+    /// A front from before this call never makes it, and a library from before it does not have it. Both start.
+    #[test]
+    fn the_tokenizer_call_is_optional_on_both_sides() {
+        let answer = |front_calls: bool, library_knows: bool| {
+            let mut eng = LoadedEngine::load(crate::default_lib_path(), 16).expect("load mock lib");
+            assert!(eng.fn_set_tokenizer.is_some());
+            if !library_knows {
+                eng.fn_set_tokenizer = None;
+            }
+            if front_calls {
+                assert_eq!(eng.set_tokenizer(Arc::new(BpeTokenizer1214::builtin_fallback())), library_knows);
+            }
+            let params = Ds41ReqParams {
+                request_id: 7, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                max_tokens: 6, reasoning_effort: 0, thinking_mode: 0,
+            };
+            assert_eq!(eng.submit(&params, &[0, 10, 20, 30]), DS41_OK);
+            let mut buf = [Ds41StepToken::default(); 16];
+            let mut tokens = Vec::new();
+            for _ in 0..12 {
+                let n = eng.step(&mut buf).expect("step");
+                tokens.extend(buf[..n].iter().map(|t| t.token_id));
+            }
+            assert_eq!(tokens.len(), 6);
+            tokens
+        };
+        let both_new = answer(true, true);
+        assert_eq!(answer(false, true), both_new);
+        assert_eq!(answer(true, false), both_new);
     }
 }

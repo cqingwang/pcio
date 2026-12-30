@@ -55,7 +55,8 @@ inline constexpr StepPrice kOneRankGroup{1.05, 0.02, 6.0, 0.25, 0.05, 0.6, 0.0, 
 //   1 = the prices of kOneRankGroup for the governor and the knapsack (one rank only)
 //   2 = the row budget uses the prices of the knapsack instead of the table of four ranks
 //   4 = when the plan drafts at all, every request drafts to its full depth and the row budget picks the rows
-//   8 = above kWideRequests requests, no more rows than kNarrowRows or the requests themselves (one rank only)
+//   8 = above kWideRequests requests, more rows than kNarrowRows or the requests themselves cost as much as past the split
+//       path (one rank only)
 inline constexpr unsigned kGroupPrices  = 1u;
 inline constexpr unsigned kBudgetPrices = 2u;
 inline constexpr unsigned kDraftDeep    = 4u;
@@ -64,6 +65,19 @@ inline constexpr unsigned kNarrowMany   = 8u;
 inline constexpr uint32_t kWideRequests = 6u;
 inline constexpr uint32_t kNarrowRows   = 8u;
 
+// DS41_OFFLOAD_TAIL_PRICE=1, four requests on one rank: compare marginal ms per row with the value of a token.
+// The first two depths add about 175 * p_cold misses, later rows 230 * p_cold. Keep confident
+// prefixes even on a cold start, and the first copy row so the request keeps getting feedback.
+template <class Survival>
+inline int tail_depth(int k, double p_cold, bool copy, Survival survival) noexcept {
+    const double token_ms = 19.0 + 140.0 * p_cold;
+    for (int d = copy ? 2 : 1; d <= k; ++d) {
+        const double row_ms = 2.35 + 1.277 * p_cold * (d <= 2 ? 175.0 : 230.0);
+        if (survival(d) < std::min(0.75, row_ms / token_ms)) return d - 1;
+    }
+    return k;
+}
+
 // Rows of the split decode path that the planners may fill in a step of `requests`. `split_rows`: what the path holds, 0 =
 // no split path. Only the planners see the smaller number, so a step may still use the whole path.
 inline uint32_t planned_row_limit(int world_size, unsigned row_plan, uint32_t requests, uint32_t split_rows) noexcept {
@@ -71,8 +85,14 @@ inline uint32_t planned_row_limit(int world_size, unsigned row_plan, uint32_t re
     return std::min(split_rows, std::max(kNarrowRows, requests));
 }
 
+// Rows that a planned step stays inside if the plan does (keep_inside_split_limit). Above kNarrowRows requests the requests
+// alone fill the planners' number, so it would leave no row to try the drafter again (DynamicKGovernor::reserve_probe_row).
+inline uint32_t step_row_limit(uint32_t requests, uint32_t planned_limit, uint32_t split_rows) noexcept {
+    return requests > kNarrowRows ? split_rows : planned_limit;
+}
+
 inline unsigned row_plan_from_env(int world_size) noexcept {
-    const unsigned def = 0u;
+    const unsigned def = world_size == 1 ? kNarrowMany : 0u;
     const char* v = std::getenv("DS41_OFFLOAD_ROW_PLAN");
     if (!ds41::tp::uses_nvme_offload(world_size)) return 0u;
     if (!v || !*v) return def;

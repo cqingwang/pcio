@@ -265,6 +265,101 @@ struct PromptLookup {
         out.distance  = (end - 1u) - best_cand;
         return out;
     }
+
+    // Read-only span metadata for long-copy lookup (K > 8, up to kMaxVerifyRows - 1).
+    struct SpanMatch {
+        uint32_t match_end  = kInvalidPos; // absolute index of last matched token
+        uint32_t avail      = 0u;          // committed continuation tokens strictly before `end`
+        uint8_t  match_len  = 0u;          // backward agreement length in [kGram..kMaxBackward]
+        uint32_t distance   = 0u;          // (end - 1) - match_end
+        bool     found() const noexcept { return match_end != kInvalidPos && avail > 0u; }
+    };
+
+    // Read-only exact suffix match against committed history, returning full available continuation.
+    SpanMatch find_span() const noexcept {
+        SpanMatch out{};
+        if (end <= kGram) return out;
+
+        const uint32_t tail_end = end - 1u;
+        const uint32_t window_lo = (end > W) ? (end - W) : 0u;
+        const uint32_t min_cand = window_lo + (kGram - 1u);
+
+        const int32_t t0 = tokens[tail_end & kMask];
+        const int32_t t1 = tokens[(tail_end - 1u) & kMask];
+        const int32_t t2 = tokens[(tail_end - 2u) & kMask];
+        const int32_t t3 = tokens[(tail_end - 3u) & kMask];
+
+        uint32_t cand = head[hash4(t3, t2, t1, t0)];
+        uint32_t best_cand = kInvalidPos;
+        int best_len = 0;
+        int walked = 0;
+
+        while (cand != kInvalidPos && walked < kMaxChainWalk) {
+            if (cand >= end || cand < min_cand) break;
+            const uint32_t next_cand = previous[cand & kMask];
+
+            if (cand >= tail_end) {
+                if (next_cand >= cand) break;
+                cand = next_cand;
+                continue;
+            }
+            ++walked;
+
+            if (tokens[cand & kMask] == t0 &&
+                tokens[(cand - 1u) & kMask] == t1 &&
+                tokens[(cand - 2u) & kMask] == t2 &&
+                tokens[(cand - 3u) & kMask] == t3) {
+                const uint32_t avail_back = cand - window_lo + 1u;
+                const int max_back = (avail_back < static_cast<uint32_t>(kMaxBackward))
+                    ? static_cast<int>(avail_back)
+                    : kMaxBackward;
+                int matched = static_cast<int>(kGram);
+                while (matched < max_back) {
+                    const uint32_t u = static_cast<uint32_t>(matched);
+                    if (tokens[(cand - u) & kMask] != tokens[(tail_end - u) & kMask]) break;
+                    ++matched;
+                }
+                if (matched > best_len) {
+                    best_len = matched;
+                    best_cand = cand;
+                    if (best_len >= kMaxBackward) break;
+                }
+            }
+
+            if (next_cand >= cand) break;
+            cand = next_cand;
+        }
+
+        if (best_cand == kInvalidPos) return out;
+        out.match_end = best_cand;
+        out.avail     = end - (best_cand + 1u);
+        out.match_len = static_cast<uint8_t>(best_len);
+        out.distance  = tail_end - best_cand;
+        return out;
+    }
+
+    // Copy up to `cap` exact committed continuation tokens (supports K > 8 across ring wrap).
+    // Returns number of tokens written to `out_tokens`.
+    int propose_long(int32_t* out_tokens, int cap, int& out_match_len, uint32_t* out_distance = nullptr) const noexcept {
+        out_match_len = 0;
+        if (out_distance) *out_distance = 0u;
+        if (!out_tokens || cap <= 0) return 0;
+        const SpanMatch sp = find_span();
+        if (!sp.found()) return 0;
+        const uint32_t cont_start = sp.match_end + 1u;
+        // Clamp to ring window so a stale span cannot wrap past live committed tokens.
+        const uint32_t max_safe = std::min<uint32_t>(sp.avail, W);
+        const uint32_t take = std::min<uint32_t>(static_cast<uint32_t>(cap), max_safe);
+        const uint32_t first_off = cont_start & kMask;
+        const uint32_t first_len = std::min<uint32_t>(take, W - first_off);
+        std::memcpy(out_tokens, tokens + first_off, first_len * sizeof(int32_t));
+        if (take > first_len) {
+            std::memcpy(out_tokens + first_len, tokens, (take - first_len) * sizeof(int32_t));
+        }
+        out_match_len = static_cast<int>(sp.match_len);
+        if (out_distance) *out_distance = sp.distance;
+        return static_cast<int>(take);
+    }
 };
 
 } // namespace ds41::pld

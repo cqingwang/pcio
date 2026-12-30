@@ -324,12 +324,16 @@ void test_apst_keepalive(const std::string& shard_path) {
         CHECK(ka.start(shard_path, 5, true), "keepalive start(5ms) succeeded");
         CHECK(ka.is_running(), "keepalive running");
         CHECK(ka.interval_ms() == 5, "interval is 5ms");
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        // On a busy machine the ticks can come late.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (ka.ticks_completed() < 3u && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         const uint64_t ticks = ka.ticks_completed();
         const uint64_t errs  = ka.read_errors();
         ka.stop();
         CHECK(!ka.is_running(), "keepalive stopped");
-        CHECK(ticks >= 3u, "at least 3 ticks completed in 40ms");
+        CHECK(ticks >= 3u, "at least 3 ticks completed within 2 s");
         CHECK(errs == 0u, "zero read errors");
         // Double stop is safe no-op
         ka.stop();
@@ -967,7 +971,7 @@ void test_engram_coalesce_parity_and_patterns(const std::string& shard_path) {
 }
 
 void test_pass13b_reducescatter_fused_zero_copy() {
-    // Verify Pass 13B Phase 1 + Fused Zero-Copy Phase 2 disjoint-owner BF16 ReduceScatter
+    // Verify Phase 1 + Fused Zero-Copy Phase 2 disjoint-owner BF16 ReduceScatter
     // across 4 ranks, multiple sizes (including non-chunk-multiple tails), and chunk limits.
     const size_t test_sizes[]  = {4u, 100u, 4096u, 12348u, 65536u};
     const size_t test_chunks[] = {1u, 17u, 1024u, 4u * 1024u * 1024u};
@@ -1503,7 +1507,7 @@ void test_pass14b_engram_sparse_a2a_exact() {
         }
         const uint64_t dense_wire_per_rank = 3ULL * static_cast<uint64_t>(q_elems) * sizeof(uint16_t);
 
-        // Pass 14B collective: 3-phase 1-factorization pairwise symmetric chunked 268 B exchange
+        // collective: 3-phase 1-factorization pairwise symmetric chunked 268 B exchange
         std::array<uint64_t, 4> sparse_wire_bytes{{0ULL, 0ULL, 0ULL, 0ULL}};
         std::array<size_t, 4> rx_total_cnt{{0u, 0u, 0u, 0u}};
         const size_t max_chunk_entries = tc.max_chunk_bytes / kSparseA2aEntryBytes;

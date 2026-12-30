@@ -41,19 +41,19 @@ bool Ds41Tp4Runtime::run_engram_layer(
             rows, kHiddenSize, kRmsNormEps, row_map, image_mask);
     };
 
-    // Pass 6A: CUDA-Graph-safe pre-staged Engram path (rows fetched & H2D copied BEFORE graph launch!)
+    // CUDA-Graph-safe pre-staged Engram path (rows fetched & H2D copied BEFORE graph launch!)
     if ((prestaged_engram_mask_ & 0x80u) != 0u) {
         const uint8_t bit = (layer_id == ds41::kEngramLayers[0])
             ? 1u
             : ((layer_id == ds41::kEngramLayers[1]) ? 2u : 0u);
         if ((prestaged_engram_mask_ & bit) == 0u) return true;
         __nv_bfloat16* d_rows_src = (layer_id == ds41::kEngramLayers[1]) ? d_engram_rows_l14_ : d_engram_rows_;
-        // Bit 0x40: layer 14 was projected ahead on the side stream (joined before this segment).
-        const bool ahead = layer_id == ds41::kEngramLayers[1] && (prestaged_engram_mask_ & 0x40u) != 0u;
+        // Bit 0x40: layer 14 was projected ahead on the side stream (joined before this segment). 0x20: layer 1.
+        const bool ahead = (prestaged_engram_mask_ & (bit == 1u ? 0x20u : 0x40u)) != 0u;
         if (!ahead && !run_engram_wkv_proj(d_rows_src, lw.engram.wkv, M, /*sp_active=*/false, err_out)) {
             return false;
         }
-        launch_gate(d_h4, ahead ? d_engram_kv_l14_ : d_engram_kv_, M, nullptr, nullptr);
+        launch_gate(d_h4, !ahead ? d_engram_kv_ : bit == 1u ? d_engram_kv_l1_ : d_engram_kv_l14_, M, nullptr, nullptr);
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 
@@ -64,7 +64,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
     for (int m0 = 0, mc = 0; m0 < M; m0 += mc) {
         mc = engram_block_rows(m0, M, block_cap, rank_aligned, sp_ranks());
         // Always call fetch_rows in full-batch lockstep so TP4 prefetch + RoCE gather stay synchronized!
-        // Pass 6A P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
+        // P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
         const int caller_sp_off  = sp_active ? (sp_batch_row_off + sp_row_off) : -1;
         const int caller_sp_rows = sp_active ? sp_rows : -1;
         const EngramFetchStatus est = engram_.fetch_rows_sp
@@ -83,12 +83,12 @@ bool Ds41Tp4Runtime::run_engram_layer(
             }
             return false;
         }
-        // Pass 6B P1-1: When a >8-row chunk intersects this rank's SP slice in <=8 rows,
+        // P1-1: When a >8-row chunk intersects this rank's SP slice in <=8 rows,
         // project the full `mc` chunk on MMA to preserve exact 0-ULP K32 accumulation order!
         const SpEngramChunkPlan plan = plan_sp_engram_chunk(m0, mc, sp_active, sp_row_off, sp_rows);
         if (plan.skip) continue; // Outside this rank's SP quarter -> skip GPU GEMM + gate!
 
-        // Pass 24D: Exact 4-Gram `engram.wkv` Row Deduplication (0-ULP bit-exact, BINV=1).
+        // Exact 4-Gram `engram.wkv` Row Deduplication (0-ULP bit-exact, BINV=1).
         ds41::engram_dedup_p24d::EngramDedupPlan dedup;
         if (plan.dedup_sources_owned() && d_engram_dedup_src_ != nullptr && d_engram_dedup_map_ != nullptr) {
             const bool preserve_binv_cublas =
@@ -284,10 +284,40 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     // collection active via replay-safe device `d_slot_ids_`, `d_positions_`, and host-mapped
     // `&h_fault_sink_->current_fault_seq` so both eager prestaged and graph-replayed decode steps
     // report exact per-slot, per-position KV faults with zero overhead on healthy rows!
-    uint32_t* const kv_fault     = h_fault_sink_ ? h_fault_sink_->slot_fault : nullptr;
-    uint32_t* const kv_fault_pos = h_fault_sink_ ? h_fault_sink_->slot_fault_pos : nullptr;
+    uint32_t* const kv_fault     = fault_slot_arr();
+    uint32_t* const kv_fault_pos = fault_slot_pos_arr();
+    const bool wide_fault        = (h_fault_sink_ext_ != nullptr);
     const uint32_t* const kv_fault_seq_ptr =
         (kv_cap_prechecked_ && h_fault_sink_) ? &h_fault_sink_->current_fault_seq : nullptr;
+    auto launch_rmsnorm_fault = [&](int grid_m, cudaStream_t st, __nv_bfloat16* x_buf,
+                                    const void* w_ptr, uint32_t w_dt, int m_rows,
+                                    const int32_t* f_rows, int f_slot,
+                                    const int32_t* pair_pos, const int32_t* f_pos,
+                                    const uint32_t* seq_ptr) {
+        if (wide_fault) {
+            rt_rmsnorm_bf16_inplace_kernel<kMaxSlots><<<grid_m, 256, 0, st>>>(
+                x_buf, w_ptr, w_dt, m_rows, kHeadDim, kRmsNormEps,
+                kv_fault, f_rows, f_slot, pair_pos, fault_seq_, kv_fault_pos, f_pos, seq_ptr);
+        } else {
+            rt_rmsnorm_bf16_inplace_kernel<kMaxActiveRequests><<<grid_m, 256, 0, st>>>(
+                x_buf, w_ptr, w_dt, m_rows, kHeadDim, kRmsNormEps,
+                kv_fault, f_rows, f_slot, pair_pos, fault_seq_, kv_fault_pos, f_pos, seq_ptr);
+        }
+    };
+    auto launch_check_even_carry = [&](int grid_m, cudaStream_t st, const float* ckv_buf,
+                                       const float* csc_buf, const int32_t* s_ids,
+                                       const int32_t* pos_ids, int m_rows, int wg_r,
+                                       int fixed_sl = -1, int fixed_p = -1) {
+        if (wide_fault) {
+            rt_csa2_check_even_carry_kernel<kMaxSlots><<<grid_m, 256, 0, st>>>(
+                ckv_buf, csc_buf, s_ids, pos_ids, m_rows, wg_r,
+                kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_, fixed_sl, fixed_p);
+        } else {
+            rt_csa2_check_even_carry_kernel<kMaxActiveRequests><<<grid_m, 256, 0, st>>>(
+                ckv_buf, csc_buf, s_ids, pos_ids, m_rows, wg_r,
+                kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_, fixed_sl, fixed_p);
+        }
+    };
     bool one_slot = !kv_cap_prechecked_;
     for (int m = 1; m < M && one_slot; ++m) one_slot = (h_slot_ids[m] == h_slot_ids[0]);
     const int fault_slot = one_slot ? h_slot_ids[0] : -1;
@@ -307,7 +337,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
 
     if (ratio == 1) {
         // L=20: latent = rms_norm(linear(x, comp_wkv), comp_norm)
-        // Pass 16H: Local-1:1 356 B/row comp_kv + idx_k (2.88x smaller wire than 1024 B BF16 AG,
+        // Local-1:1 356 B/row comp_kv + idx_k (2.88x smaller wire than 1024 B BF16 AG,
         // 4x less idx_wk/RoPE/FP4 compute, and deletes rt_lctx_pack_idx_k_slot_pages_kernel, 0-ULP exact!)
         const bool use_local_r1_356b =
             env_prefill_opt_enabled() &&
@@ -329,9 +359,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                                 "kv_source r1 local comp_wkv", err_out)) {
                     return false;
                 }
-                rt_rmsnorm_bf16_inplace_kernel<<<M_sp, 256, 0, stream_>>>(
-                    lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps,
-                    kv_fault, fault_rows, fault_slot, nullptr, fault_seq_, kv_fault_pos, d_positions_ + sp_ro);
+                launch_rmsnorm_fault(
+                    M_sp, stream_, lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp,
+                    fault_rows, fault_slot, nullptr, d_positions_ + sp_ro, nullptr);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (M_sp + 7) / 8, 128, 0, stream_>>>(
                     lat_sp,
@@ -375,7 +405,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             }
             return check_cuda(cudaGetLastError(), "run_kv_source_write(local_r1_356b)", err_out);
         }
-        // Pass 11B fallback: In SP mode, compute [M/4, 512] BF16 + comp_norm locally and AllGather d_comp_latent_!
+        // fallback: In SP mode, compute [M/4, 512] BF16 + comp_norm locally and AllGather d_comp_latent_!
         if (shard_kv) {
             __nv_bfloat16* lat_sp = d_comp_latent_ + sp_ro * kHeadDim;
             if (M_sp > 0) {
@@ -385,9 +415,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                                 "kv_source r1 shard comp_wkv", err_out)) {
                     return false;
                 }
-                rt_rmsnorm_bf16_inplace_kernel<<<M_sp, 256, 0, stream_>>>(
-                    lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps,
-                    kv_fault, fault_rows, fault_slot, nullptr, fault_seq_, kv_fault_pos, d_positions_ + sp_ro);
+                launch_rmsnorm_fault(
+                    M_sp, stream_, lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp,
+                    fault_rows, fault_slot, nullptr, d_positions_ + sp_ro, nullptr);
             }
             const cudaStream_t ag_s = (comm_s != nullptr) ? comm_s : stream_;
             if (ag_s != stream_) {
@@ -415,9 +445,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                             "kv_source r1 comp_wkv", err_out)) {
                 return false;
             }
-            rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, s>>>(
-                d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
-                kv_fault, fault_rows, fault_slot, nullptr, fault_seq_, kv_fault_pos, d_positions_, kv_fault_seq_ptr);
+            launch_rmsnorm_fault(
+                M, s, d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M,
+                fault_rows, fault_slot, nullptr, d_positions_, kv_fault_seq_ptr);
         }
     } else {
         // L in {2, 8, 14}: 2:1 softmax-pooled compression with exact odd-token carry!
@@ -432,7 +462,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 h_slot_ids, h_positions,
                 kv_pool_.has_any_spec_snapshot(), kv_pool_.has_active_fork());
         if (use_local_pair_356b) {
-            // Pass 15M Pillar 4: Local-Pair 2:1 comp_kv (11.5x smaller wire: 356 B / 2 tok = 178 B/row!)
+            // Pillar 4: Local-Pair 2:1 comp_kv (11.5x smaller wire: 356 B / 2 tok = 178 B/row!)
             // Because M_sp_stride & p0 are even, every pair (2k, 2k+1) lives on the same rank!
             // Run ckv+cscore -> pool_2to1 -> comp_norm -> idx_wk -> RoPE -> FP4 quant locally on M/4
             // rows, AllGather ONLY 356 B/pair, then scatter directly into all paged pools (0-ULP!).
@@ -446,6 +476,11 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             __nv_bfloat16* lat_pairs_sp = d_comp_latent_ + static_cast<size_t>(R) * pairs_stride * kHeadDim;
             uint8_t* pack_all = reinterpret_cast<uint8_t*>(d_comp_ckv_); // M_pad*2048 B >> M_pad*178 B
             uint8_t* pack_q   = pack_all + static_cast<size_t>(R) * pairs_stride * ds41::prefill_cqsp64::kCompKvPairWireBytes;
+            const int pt_slot = h_slot_ids[0];
+            const bool cap_pt = pre_think_ckpt_enabled_ && pre_think_arm_matches(pt_slot, h_positions[M - 1]);
+            const auto pt_owner = cap_pt
+                ? ds41::pre_think_ckpt::sp_carry_owner(M - 2, M_sp_stride, weights_->world_size())
+                : ds41::pre_think_ckpt::SpCarryOwner{};
             if (pairs_local > 0) {
                 if (!check_cuda(launch_linear_dense<false, 0>(
                                     x_sp, lw.comp_wkv.data, lw.comp_wkv.dtype, ckv_sp,
@@ -457,12 +492,36 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                                 "kv_source local_pair comp_wgate", err_out)) {
                     return false;
                 }
+                if (cap_pt && pt_owner.valid() && R == pt_owner.rank && d_pre_think_ag_buf_) {
+                    float* pt_q = d_pre_think_ag_buf_ + static_cast<size_t>(R) * ds41::pre_think_ckpt::kAllGatherFloatsPerRank;
+                    const size_t wg_copy = static_cast<size_t>(std::min(wg_rows, kHeadDim));
+                    if (!check_cuda(cudaMemcpyAsync(
+                                        pt_q, ckv_sp + static_cast<size_t>(pt_owner.local_row) * kHeadDim,
+                                        static_cast<size_t>(kHeadDim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                    "pre_think local_pair stage ckv", err_out)) {
+                        return false;
+                    }
+                    if (wg_copy < static_cast<size_t>(kHeadDim) &&
+                        !check_cuda(cudaMemsetAsync(
+                                        pt_q + kHeadDim, 0, static_cast<size_t>(kHeadDim) * sizeof(float), stream_),
+                                    "pre_think local_pair zero cscore", err_out)) {
+                        return false;
+                    }
+                    if (wg_copy > 0u &&
+                        !check_cuda(cudaMemcpyAsync(
+                                        pt_q + kHeadDim,
+                                        csc_sp + static_cast<size_t>(pt_owner.local_row) * static_cast<size_t>(wg_rows),
+                                        wg_copy * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                    "pre_think local_pair stage cscore", err_out)) {
+                        return false;
+                    }
+                }
                 ds41::prefill_cqsp64::rt_prefill_csa2_local_pool_2to1_kernel<<<
                     dim3((kHeadDim + 255) / 256, pairs_local), 256, 0, stream_>>>(
                     ckv_sp, csc_sp, lat_pairs_sp, pairs_local, wg_rows);
-                rt_rmsnorm_bf16_inplace_kernel<<<pairs_local, 256, 0, stream_>>>(
-                    lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_local, kHeadDim, kRmsNormEps,
-                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_, kv_fault_pos, nullptr);
+                launch_rmsnorm_fault(
+                    pairs_local, stream_, lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_local,
+                    nullptr, fault_slot, nullptr, nullptr, nullptr);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (pairs_local + 7) / 8, 128, 0, stream_>>>(
                     lat_pairs_sp,
@@ -483,11 +542,34 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     ag_s, err_out)) {
                 return false;
             }
+            if (cap_pt && pt_owner.valid() && d_pre_think_ag_buf_) {
+                float* pt_q = d_pre_think_ag_buf_ + static_cast<size_t>(R) * ds41::pre_think_ckpt::kAllGatherFloatsPerRank;
+                if (!run_sp_allgather_bytes(
+                        pt_q, d_pre_think_ag_buf_, ds41::pre_think_ckpt::kAllGatherBytesPerRank, ag_s, err_out)) {
+                    return false;
+                }
+            }
             if (ag_s != stream_) {
                 if (!check_cuda(cudaEventRecord(pp_ev_kv_done_, ag_s), "kv_ag356 done", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(stream_, pp_ev_kv_done_, 0), "kv_ag356 stream wait", err_out)) {
                     return false;
                 }
+            }
+            if (cap_pt && pt_owner.valid() && d_pre_think_ag_buf_ && d_pre_think_carry_ckv_ && d_pre_think_carry_cscore_) {
+                const float* pt_src =
+                    d_pre_think_ag_buf_ + static_cast<size_t>(pt_owner.rank) * ds41::pre_think_ckpt::kAllGatherFloatsPerRank;
+                const size_t dst_off = (static_cast<size_t>(pt_slot) * 3u + static_cast<size_t>(src_idx)) * kHeadDim;
+                if (!check_cuda(cudaMemcpyAsync(
+                                    d_pre_think_carry_ckv_ + dst_off, pt_src,
+                                    static_cast<size_t>(kHeadDim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                "pre_think local_pair save ckv", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(
+                                    d_pre_think_carry_cscore_ + dst_off, pt_src + kHeadDim,
+                                    static_cast<size_t>(kHeadDim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                "pre_think local_pair save cscore", err_out)) {
+                    return false;
+                }
+                pre_think_carry_mask_[static_cast<size_t>(pt_slot)] |= static_cast<uint8_t>(1u << src_idx);
             }
             if (pairs_total > 0) {
                 ds41::prefill_cqsp64::rt_prefill_csa2_scatter_356b_to_pools_kernel<<<
@@ -506,7 +588,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             }
             return check_cuda(cudaGetLastError(), "run_kv_source_write(local_pair_356b)", err_out);
         }
-        // Pass 18E: Generalized Local-Pair 2:1 356B comp_kv for ANY M >= 16 (odd M and/or odd M_sp_stride)!
+        // Generalized Local-Pair 2:1 356B comp_kv for ANY M >= 16 (odd M and/or odd M_sp_stride)!
         // Fixes the +3 collectives & +50 MB FP32 RoCE regression on M=16250, M=16161, and PF_4K (M=4111)
         // with 100% 0-ULP bit-exactness (env kill-switch: DS41_LOCAL_PAIR_KV_ANY_M=0).
         const bool any_m_elig =
@@ -537,6 +619,11 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 d_comp_latent_ + static_cast<size_t>(4) * any_plan.pairs_stride * kHeadDim);
             uint8_t* pack_all = reinterpret_cast<uint8_t*>(d_comp_ckv_);
             uint8_t* pack_q   = pack_all + static_cast<size_t>(R) * any_plan.q_bytes;
+            const int pt_slot = h_slot_ids[0];
+            const bool cap_pt = pre_think_ckpt_enabled_ && pre_think_arm_matches(pt_slot, h_positions[M - 1]);
+            const auto pt_owner = cap_pt
+                ? ds41::pre_think_ckpt::sp_carry_owner(M - 2, M_sp_stride, weights_->world_size())
+                : ds41::pre_think_ckpt::SpCarryOwner{};
 
             if (M_sp > 0) {
                 if (!check_cuda(launch_linear_dense<false, 0>(
@@ -548,6 +635,30 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                                     M_sp, wg_rows, kHiddenSize, 1.0f, nullptr, stream_),
                                 "kv_source any_m comp_wgate", err_out)) {
                     return false;
+                }
+                if (cap_pt && pt_owner.valid() && R == pt_owner.rank && d_pre_think_ag_buf_) {
+                    float* pt_q = d_pre_think_ag_buf_ + static_cast<size_t>(R) * ds41::pre_think_ckpt::kAllGatherFloatsPerRank;
+                    const size_t wg_copy = static_cast<size_t>(std::min(wg_rows, kHeadDim));
+                    if (!check_cuda(cudaMemcpyAsync(
+                                        pt_q, ckv_sp + static_cast<size_t>(pt_owner.local_row) * kHeadDim,
+                                        static_cast<size_t>(kHeadDim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                    "pre_think any_m stage ckv", err_out)) {
+                        return false;
+                    }
+                    if (wg_copy < static_cast<size_t>(kHeadDim) &&
+                        !check_cuda(cudaMemsetAsync(
+                                        pt_q + kHeadDim, 0, static_cast<size_t>(kHeadDim) * sizeof(float), stream_),
+                                    "pre_think any_m zero cscore", err_out)) {
+                        return false;
+                    }
+                    if (wg_copy > 0u &&
+                        !check_cuda(cudaMemcpyAsync(
+                                        pt_q + kHeadDim,
+                                        csc_sp + static_cast<size_t>(pt_owner.local_row) * static_cast<size_t>(wg_rows),
+                                        wg_copy * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                    "pre_think any_m stage cscore", err_out)) {
+                        return false;
+                    }
                 }
                 if (pairs_loc > 0) {
                     ds41::prefill_cqsp64::rt_prefill_csa2_local_pool_2to1_off_kernel<<<
@@ -573,9 +684,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 ++tr_slot;
             }
             if (pairs_loc > 0) {
-                rt_rmsnorm_bf16_inplace_kernel<<<pairs_loc, 256, 0, stream_>>>(
-                    lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_loc, kHeadDim, kRmsNormEps,
-                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_, kv_fault_pos, nullptr);
+                launch_rmsnorm_fault(
+                    pairs_loc, stream_, lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_loc,
+                    nullptr, fault_slot, nullptr, nullptr, nullptr);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (pairs_loc + 7) / 8, 128, 0, stream_>>>(
                     lat_pairs_sp,
@@ -601,11 +712,34 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             if (!run_sp_allgather_bytes(pack_q, pack_all, any_plan.q_bytes, ag_s, err_out)) {
                 return false;
             }
+            if (cap_pt && pt_owner.valid() && d_pre_think_ag_buf_) {
+                float* pt_q = d_pre_think_ag_buf_ + static_cast<size_t>(R) * ds41::pre_think_ckpt::kAllGatherFloatsPerRank;
+                if (!run_sp_allgather_bytes(
+                        pt_q, d_pre_think_ag_buf_, ds41::pre_think_ckpt::kAllGatherBytesPerRank, ag_s, err_out)) {
+                    return false;
+                }
+            }
             if (ag_s != stream_) {
                 if (!check_cuda(cudaEventRecord(pp_ev_kv_done_, ag_s), "kv_any_m done", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(stream_, pp_ev_kv_done_, 0), "kv_any_m stream wait", err_out)) {
                     return false;
                 }
+            }
+            if (cap_pt && pt_owner.valid() && d_pre_think_ag_buf_ && d_pre_think_carry_ckv_ && d_pre_think_carry_cscore_) {
+                const float* pt_src =
+                    d_pre_think_ag_buf_ + static_cast<size_t>(pt_owner.rank) * ds41::pre_think_ckpt::kAllGatherFloatsPerRank;
+                const size_t dst_off = (static_cast<size_t>(pt_slot) * 3u + static_cast<size_t>(src_idx)) * kHeadDim;
+                if (!check_cuda(cudaMemcpyAsync(
+                                    d_pre_think_carry_ckv_ + dst_off, pt_src,
+                                    static_cast<size_t>(kHeadDim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                "pre_think any_m save ckv", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(
+                                    d_pre_think_carry_cscore_ + dst_off, pt_src + kHeadDim,
+                                    static_cast<size_t>(kHeadDim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                "pre_think any_m save cscore", err_out)) {
+                    return false;
+                }
+                pre_think_carry_mask_[static_cast<size_t>(pt_slot)] |= static_cast<uint8_t>(1u << src_idx);
             }
             const int complete_pairs = any_plan.pairs_local[0] + any_plan.pairs_local[1] +
                                        any_plan.pairs_local[2] + any_plan.pairs_local[3];
@@ -629,9 +763,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 ds41::prefill_cqsp64::rt_prefill_csa2_pool_straddle2_kernel<<<
                     dim3((kHeadDim + 255) / 256, 2), 256, 0, stream_>>>(
                     pack_all, any_plan.q_bytes, any_plan.trailer_off, lat_str2, wg_rows);
-                rt_rmsnorm_bf16_inplace_kernel<<<2, 256, 0, stream_>>>(
-                    lat_str2, lw.comp_norm.data, lw.comp_norm.dtype, 2, kHeadDim, kRmsNormEps,
-                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_, kv_fault_pos, nullptr);
+                launch_rmsnorm_fault(
+                    2, stream_, lat_str2, lw.comp_norm.data, lw.comp_norm.dtype, 2,
+                    nullptr, fault_slot, nullptr, nullptr, nullptr);
                 const int sp_idx[2] = {any_plan.straddle_pair0, any_plan.straddle_pair1};
                 for (int si = 0; si < 2; ++si) {
                     uint8_t* p356 = str2_356 + static_cast<size_t>(si) * ds41::prefill_cqsp64::kCompKvPairWireBytes;
@@ -654,11 +788,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     (any_plan.s_odd ? any_plan.raw_row_bytes : 0u);
                 const float* carry_raw = reinterpret_cast<const float*>(pack_all + carry_off);
                 if (kv_fault != nullptr) {
-                    rt_csa2_check_even_carry_kernel<<<1, 256, 0, stream_>>>(
-                        carry_raw, (wg_rows > 0) ? (carry_raw + kHeadDim) : nullptr,
-                        nullptr, nullptr, 1, wg_rows,
-                        kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_,
-                        h_slot_ids[0], h_positions[M - 1]);
+                    launch_check_even_carry(
+                        1, stream_, carry_raw, (wg_rows > 0) ? (carry_raw + kHeadDim) : nullptr,
+                        nullptr, nullptr, 1, wg_rows, h_slot_ids[0], h_positions[M - 1]);
                 }
                 ds41::prefill_cqsp64::rt_prefill_csa2_save_trailer_carry_kernel<<<
                     (kHeadDim + 255) / 256, 256, 0, stream_>>>(
@@ -675,7 +807,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             }
             return check_cuda(cudaGetLastError(), "run_kv_source_write(local_pair_356b_any_m)", err_out);
         }
-        // Pass 11B fallback: In SP mode, compute [M/4, 512] FP32 ckv + [M/4, wg_rows] FP32 cscore locally
+        // fallback: In SP mode, compute [M/4, 512] FP32 ckv + [M/4, wg_rows] FP32 cscore locally
         // and AllGather ONLY compact ckv + cscore (eliminates 20 MiB d_x_norm_ AG -> 0-ULP exact!).
         if (shard_kv) {
             float* ckv_sp = d_comp_ckv_ + sp_ro * kHeadDim;
@@ -746,30 +878,82 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     static_cast<const ForkMetaDev*>(d_fork_meta_), d_slot_ids_, d_positions_, d_pair_even, M);
             }
         }
+        if (pre_think_ckpt_enabled_ && d_pre_think_carry_ckv_ && d_pre_think_carry_cscore_) {
+            const size_t wg_copy = static_cast<size_t>(std::min(wg_rows, kHeadDim));
+            for (int m = 0; m < M; ++m) {
+                const int sl = h_slot_ids[m];
+                if (!pre_think_arm_matches(sl, h_positions[m])) continue;
+                const size_t dst_off = (static_cast<size_t>(sl) * 3u + static_cast<size_t>(src_idx)) * kHeadDim;
+                if (m > 0 && h_slot_ids[m - 1] == sl && h_positions[m - 1] == h_positions[m] - 1) {
+                    if (!check_cuda(cudaMemcpyAsync(
+                                        d_pre_think_carry_ckv_ + dst_off,
+                                        d_comp_ckv_ + static_cast<size_t>(m - 1) * kHeadDim,
+                                        static_cast<size_t>(kHeadDim) * sizeof(float), cudaMemcpyDeviceToDevice, s),
+                                    "pre_think direct ckv", err_out)) {
+                        return false;
+                    }
+                    if (wg_copy < static_cast<size_t>(kHeadDim) &&
+                        !check_cuda(cudaMemsetAsync(
+                                        d_pre_think_carry_cscore_ + dst_off, 0,
+                                        static_cast<size_t>(kHeadDim) * sizeof(float), s),
+                                    "pre_think direct zero cscore", err_out)) {
+                        return false;
+                    }
+                    if (wg_copy > 0u &&
+                        !check_cuda(cudaMemcpyAsync(
+                                        d_pre_think_carry_cscore_ + dst_off,
+                                        d_comp_cscore_ + static_cast<size_t>(m - 1) * static_cast<size_t>(wg_rows),
+                                        wg_copy * sizeof(float), cudaMemcpyDeviceToDevice, s),
+                                    "pre_think direct cscore", err_out)) {
+                        return false;
+                    }
+                } else {
+                    // Row P - 2 was written in an earlier chunk and sits in kv_pool_.d_carry_*[sl, src_idx]
+                    // before rt_csa2_pool_2to1_kernel consumes it.
+                    if (!check_cuda(cudaMemcpyAsync(
+                                        d_pre_think_carry_ckv_ + dst_off,
+                                        kv_pool_.d_carry_ckv() + dst_off,
+                                        static_cast<size_t>(kHeadDim) * sizeof(float), cudaMemcpyDeviceToDevice, s),
+                                    "pre_think prev-carry ckv", err_out) ||
+                        !check_cuda(cudaMemcpyAsync(
+                                        d_pre_think_carry_cscore_ + dst_off,
+                                        kv_pool_.d_carry_cscore() + dst_off,
+                                        static_cast<size_t>(kHeadDim) * sizeof(float), cudaMemcpyDeviceToDevice, s),
+                                    "pre_think prev-carry cscore", err_out)) {
+                        return false;
+                    }
+                }
+                pre_think_carry_mask_[static_cast<size_t>(sl)] |= static_cast<uint8_t>(1u << src_idx);
+            }
+        }
         rt_csa2_pool_2to1_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
             d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_pair_even,
             kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
             d_comp_latent_, M, src_idx, wg_rows);
         if (kv_fault != nullptr) {
-            rt_csa2_check_even_carry_kernel<<<M, 256, 0, s>>>(
-                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
-                M, wg_rows, kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_);
+            launch_check_even_carry(
+                M, s, d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, M, wg_rows);
         }
         rt_csa2_save_even_carry_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
             d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_save_even,
             kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
             M, src_idx, wg_rows);
-        if (kv_pool_.has_any_spec_snapshot()) {
+        if (kv_pool_.staged_spec_active()) {
+            rt_csa2_record_staged_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
+                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
+                kv_pool_.d_staged_even_ckv(), kv_pool_.d_staged_even_cscore(),
+                kv_pool_.d_staged_even_pos(), kv_pool_.d_staged_even_slot(),
+                M, src_idx, wg_rows, ds41::staged_swa::kMaxStagedRows);
+        } else if (kv_pool_.has_any_spec_snapshot()) {
             rt_csa2_record_spec_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
                 d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
                 kv_pool_.d_slot_snap_base(),
                 kv_pool_.d_spec_even_ckv(), kv_pool_.d_spec_even_cscore(), kv_pool_.d_spec_even_pos(),
                 M, src_idx, wg_rows);
         }
-        rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, s>>>(
-            d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
-            kv_fault, one_slot ? nullptr : d_slot_ids_, fault_slot, d_positions_, fault_seq_,
-            kv_fault_pos, d_positions_, kv_fault_seq_ptr); // row m is batch row m here
+        launch_rmsnorm_fault(
+            M, s, d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M,
+            one_slot ? nullptr : d_slot_ids_, fault_slot, d_positions_, d_positions_, kv_fault_seq_ptr); // row m is batch row m here
     }
 
     // Write packed MLA and index keys, plus optional BF16 shadows.
@@ -787,9 +971,11 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     // steps too, get the bytes of the third writer.
     const auto form = kv_layout::kv_write_form(weights_->world_size(), M, force_prefill_class_active_,
                                                kv_pool_.has_active_fork());
+    // Force the sequential decode byte writer on speculative passes so M >= 129 never repacks committed prefix pages.
     bool comp_contig = form.eight_rows && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
-                       (ratio == 1 || ratio == 2);
+                       (ratio == 1 || ratio == 2) &&
+                       !kv_pool_.has_any_spec_snapshot();
     if (comp_contig) {
         const int s0 = h_slot_ids[0], p0 = h_positions[0];
         for (int i = 1; i < M; ++i) {

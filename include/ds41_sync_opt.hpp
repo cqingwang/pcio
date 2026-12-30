@@ -106,6 +106,7 @@ struct AsyncCkptLayout {
     size_t tap_elems = 0u;
     size_t dspark_elems = 0u;
     int    dspark_num_layers = 0;
+    bool   has_pre_think = false;
 
     size_t off_ring = 0u;
     size_t off_carry_ckv = 0u;
@@ -114,6 +115,8 @@ struct AsyncCkptLayout {
     size_t off_last_hidden = 0u;
     size_t off_taps = 0u;
     size_t off_dspark_win = 0u;
+    size_t off_pre_think_ckv = 0u;
+    size_t off_pre_think_cscore = 0u;
     size_t total_bytes = 0u;
 };
 
@@ -127,7 +130,8 @@ inline AsyncCkptLayout compute_async_ckpt_layout(
     int head_dim,
     int hidden_size,
     int num_taps,
-    int dspark_num_layers
+    int dspark_num_layers,
+    bool include_pre_think = false
 ) noexcept {
     AsyncCkptLayout lay{};
     if (num_layers <= 0 || swa_window <= 0 || head_dim <= 0 || hidden_size <= 0 ||
@@ -161,6 +165,13 @@ inline AsyncCkptLayout compute_async_ckpt_layout(
         !push(tap_elems * sizeof(uint16_t), lay.off_taps) ||
         !push(dspark_elems * sizeof(uint16_t), lay.off_dspark_win)) {
         return AsyncCkptLayout{};
+    }
+    if (include_pre_think) {
+        if (!push(carry_elems * sizeof(float), lay.off_pre_think_ckv) ||
+            !push(carry_elems * sizeof(float), lay.off_pre_think_cscore)) {
+            return AsyncCkptLayout{};
+        }
+        lay.has_pre_think = true;
     }
 
     lay.ring_elems = ring_elems;
@@ -245,10 +256,9 @@ inline constexpr int batch_prefix_sample_chunk_size(
     return (remaining < cap) ? remaining : cap;
 }
 
-// One hit has nothing to share a command or a sync with and stays on the one-slot path. A grammar
-// mask covers one slot, so any masked hit keeps the whole step there.
-inline constexpr bool use_batch_prefix_sample(bool enabled, int exact_hits, bool any_grammar) noexcept {
-    return enabled && exact_hits >= 2 && !any_grammar;
+// One hit has nothing to share a command or a sync with and stays on the one-slot path.
+inline constexpr bool use_batch_prefix_sample(bool enabled, int exact_hits) noexcept {
+    return enabled && exact_hits >= 2;
 }
 
 // Per-row wire payload bytes in CMD_SAMPLE_FROM_HIDDEN_BATCH:

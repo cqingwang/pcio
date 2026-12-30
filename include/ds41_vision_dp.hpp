@@ -95,7 +95,7 @@ inline WireVisionEncodeHeader make_header(uint32_t n_vit_h, uint32_t n_vit_w, ui
 }
 
 inline constexpr bool valid_batch_size(size_t count) noexcept {
-    return count >= kMinImages && count <= vision::kVisionMaxImagesPerReq;
+    return count >= kMinImages && count <= vision::kVisionMaxNewImages;
 }
 
 // Checked by rank 0 before it sends and by every worker before it allocates. The limits are those of one request.

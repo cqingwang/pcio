@@ -2,7 +2,7 @@
 //
 // A replayed prompt (exact prefix hit) runs no layer, yet its time to first token grew with the
 // prompt. Rank 0 did work per prompt token before the sampled token could leave: the draft index of
-// the last 65,536 tokens (in submit) and the training of the per-request TAGE predictor on the whole
+// the last 65,536 tokens (in submit, only on three ranks) and the training of the per-request TAGE predictor on the whole
 // prompt (in the step). Both only steer later drafts. With DS41_FIRST_TOKEN_FIRST=1 (default):
 //   - the draft index is built when the first token is committed, not at admission;
 //   - the first token goes to the ds41_engine_step_early sink before both of them;
@@ -37,7 +37,7 @@ struct PendingPromptIndex {
     bool armed = false;
 
     // The index is a hint: if memory runs out it starts empty and drafts get rarer, while the
-    // request goes on. (In submit the same failure refused the request before anything had run.)
+    // request goes on.
     template <typename Index>
     void flush(Index& index, const std::vector<int32_t>& prompt) noexcept {
         if (!armed) return;

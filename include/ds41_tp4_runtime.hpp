@@ -43,10 +43,13 @@
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_one_w2.hpp"
+#include "ds41_prefill_w2_group.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_shared_prefill.hpp"
+#include "ds41_small_switches.hpp"
+#include "ds41_staged_swa.hpp"
 #include "ds41_ced_tail_rows.hpp"
 
 #include <algorithm>
@@ -58,6 +61,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ds41::runtime::tp2_stage_a {
@@ -69,6 +73,11 @@ inline constexpr uint32_t kDefaultModeBPrefillBankSlots = 8u;   // 2 x 8 x 9 MiB
 // 13 rows fit, with 48 all rows that the smallest layer allows (234 experts: 39), which 8 and 16 chats need. The 720 MiB
 // more come out of the memory for experts, so this holds only with DS41_TP2_AVG_CAP=auto, and see large_banks_fit().
 inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;
+// One node: 12 rows instead of 8, for copies of up to 11 tokens (DS41_EDIT_COPY). Each row more takes six places of 18 MiB.
+inline constexpr uint32_t kOneNodePrefillBankSlots      = 20u;
+inline constexpr uint32_t large_prefill_bank_slots(int world_size) noexcept {
+    return world_size == 1 ? kOneNodePrefillBankSlots : kTwoNodePrefillBankSlots;
+}
 inline constexpr uint32_t kDefaultModeAStagingSlots     = 64u;  // 64 x 9 MiB = 576 MiB (covers M<=10 worst-case 60 misses: all C=1 + c1_opt_tree!)
 inline constexpr uint32_t kMinModeAStagingSlots         = 8u;   // Minimum Mode A staging ring (>= top-6 single-token miss)
 inline constexpr uint32_t kMaxModeAStagingSlots         = 96u;  // Maximum Mode A staging ring (864 MiB < 1 GiB)
@@ -88,8 +97,11 @@ inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 8704ULL;
 inline constexpr uint64_t kTwoNodeAutoHeadroomMiB       = 9728ULL;
 // DS41_TP2_HOLD_MIB: free 2 MiB pages kept away from the experts at the start, for the buffers of the first requests.
 inline constexpr uint32_t kDefaultHoldMiB               = 1024u;
-inline constexpr uint64_t auto_headroom_mib(int world_size) noexcept {
-    return world_size == 2 ? kTwoNodeAutoHeadroomMiB : kDefaultAutoHeadroomMiB;
+// One node with sorted expert slots (DS41_PAGE_KINDS=1) leaves this much more. In 11 starts 59 +- 336 MiB less were free with
+// them than without while the server ran.
+inline constexpr uint64_t kSortedSlotsHeadroomMiB       = 128ULL;
+inline constexpr uint64_t auto_headroom_mib(int world_size, bool sorted_slots = false) noexcept {
+    return world_size == 2 ? kTwoNodeAutoHeadroomMiB : kDefaultAutoHeadroomMiB + (world_size == 1 && sorted_slots ? kSortedSlotsHeadroomMiB : 0ULL);
 }
 
 // Resolves `rank{r}.experts.bin` path from env override (`DS41_TP2_EXPERTS_BIN`) or
@@ -288,12 +300,12 @@ inline uint64_t plan_carveout_resident_bytes(
     return backed;
 }
 
-// Can this rank start with kTwoNodePrefillBankSlots? Both ranks have to say yes (tp2_ws::large_banks_agreed). A fixed
-// DS41_TP2_AVG_CAP was chosen for the smaller banks, and 720 MiB more could stop its start. With less than 48 GiB free
+// Can this rank start with large_prefill_bank_slots()? All ranks have to say yes (tp2_ws::large_banks_agreed). A fixed
+// DS41_TP2_AVG_CAP was chosen for the smaller banks, and up to 720 MiB more could stop its start. With less than 48 GiB free
 // (a Spark has about 100 here) a layer keeps so few experts that they set the row limit, not the banks.
 inline constexpr uint64_t kLargeBanksMinAvailMiB = 48ULL * 1024ULL;
 inline constexpr bool large_banks_fit(int world_size, bool mode_a, bool auto_cap, uint64_t avail_mib) noexcept {
-    return world_size == 2 && mode_a && auto_cap && avail_mib >= kLargeBanksMinAvailMiB;
+    return (world_size == 1 || world_size == 2) && mode_a && auto_cap && avail_mib >= kLargeBanksMinAvailMiB;
 }
 
 // A prefill bank is one registered slab, so it holds at most the slab split of its stride: 112 slots at 9 MiB, 56 at
@@ -370,6 +382,14 @@ inline bool compute_stage_a_layer_caps(
         avg * ds41::tp2::kNumLayers, out_caps, out_min_cap, out_max_cap, min_layer_cap, profile);
 }
 
+inline uint64_t mib_up(uint64_t bytes) noexcept { return (bytes + (1ULL << 20) - 1ULL) >> 20; }
+
+// The measured reserve includes the usual engine floor. Add only the increase, both for auto and for the advice.
+inline constexpr uint64_t kAutoHeadroomFloorMiB = 3584ULL;
+inline constexpr uint64_t headroom_for_floor(uint64_t measured_mib, uint64_t floor_mib) noexcept {
+    return measured_mib + (floor_mib > kAutoHeadroomFloorMiB ? floor_mib - kAutoHeadroomFloorMiB : 0ULL);
+}
+
 // What one rank plans its resident slots with. Exchanged between the ranks as raw bytes, so without padding.
 struct AutoSlotBudget {
     uint64_t avail_mib                = 0ULL;
@@ -381,6 +401,14 @@ struct AutoSlotBudget {
     uint32_t min_layer_cap            = 0u;
     uint32_t fallback_avg_cap         = 0u;
 
+    void reserve_startup(uint64_t later_bytes, uint64_t hidden_mib) noexcept {
+        // Use the engine floor before adding whole pages and Engram buffers. The measurement already includes them.
+        target_headroom_mib = headroom_for_floor(target_headroom_mib, min_free_ram_mib);
+        min_free_ram_mib += mib_up(later_bytes);
+        // The final check sees MemAvailable alone.
+        if (target_headroom_mib > min_free_ram_mib) avail_mib += std::min(hidden_mib, target_headroom_mib - min_free_ram_mib);
+    }
+
     uint32_t max_total(uint64_t carveout_bytes) const noexcept {
         return compute_auto_total_slots(avail_mib, min_free_ram_mib, aux_bytes, carveout_bytes, slot_bytes,
                                         target_headroom_mib, fallback_avg_cap);
@@ -388,12 +416,15 @@ struct AutoSlotBudget {
 
     // The layers outside the display carve-out stay within the RAM budget. Which layers fit into the carve-out
     // depends on their caps, so each total is planned on its own: a smaller one can need more RAM.
-    bool fits(uint32_t total, ds41::tp2_budget::CapProfile profile) const noexcept {
+    bool fits(uint32_t total, ds41::tp2_budget::CapProfile profile, uint32_t slots_outside = 0u) const noexcept {
         std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
         uint32_t mn = 0u;
         uint32_t mx = 0u;
-        return compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile) &&
-               total <= max_total(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes));
+        if (!compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile)) return false;
+        if (ds41::tp2::rotate_slots_fit(slots_outside, mn)) { // else the server runs without them
+            for (uint32_t& c : caps) c -= slots_outside;
+        }
+        return total <= max_total(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes));
     }
 };
 static_assert(sizeof(AutoSlotBudget) == 6u * sizeof(uint64_t) + 2u * sizeof(uint32_t));
@@ -408,14 +439,15 @@ inline uint32_t solve_auto_total_slots(
     uint32_t min_layer_cap,
     uint32_t fallback_avg_cap,
     ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy,
-    uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB
+    uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB,
+    uint32_t slots_outside = 0u
 ) noexcept {
     const AutoSlotBudget b{avail_mib, min_free_ram_mib, aux_bytes, carveout_remaining_bytes, slot_bytes,
                            target_headroom_mib, min_layer_cap, fallback_avg_cap};
     const uint32_t ram_only = b.max_total(0ULL);
     if (avail_mib == 0ULL) return ram_only;
     for (uint32_t total = b.max_total(carveout_remaining_bytes); total > ram_only; --total) {
-        if (b.fits(total, profile)) return total;
+        if (b.fits(total, profile, slots_outside)) return total;
     }
     return ram_only;
 }
@@ -426,25 +458,29 @@ inline uint32_t solve_auto_total_slots(
 inline uint32_t solve_common_auto_total_slots(
     const AutoSlotBudget* ranks,
     int world_size,
-    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy
+    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy,
+    uint32_t slots_outside = 0u
 ) noexcept {
+    // Rotation is local to one rank. Keep the two-rank budget message unchanged.
+    if (world_size != 1) slots_outside = 0u;
     uint32_t total    = std::numeric_limits<uint32_t>::max();
     uint32_t ram_only = total;
     for (int r = 0; r < world_size; ++r) {
         const AutoSlotBudget& b = ranks[r];
         total = std::min(total, solve_auto_total_slots(
             b.avail_mib, b.min_free_ram_mib, b.aux_bytes, b.carveout_remaining_bytes, b.slot_bytes,
-            b.min_layer_cap, b.fallback_avg_cap, profile, b.target_headroom_mib));
+            b.min_layer_cap, b.fallback_avg_cap, profile, b.target_headroom_mib, slots_outside));
         ram_only = std::min(ram_only, b.max_total(0ULL));
     }
     while (total > ram_only && !std::all_of(ranks, ranks + world_size, [&](const AutoSlotBudget& b) noexcept {
-               return b.fits(total, profile);
+               return b.fits(total, profile, slots_outside);
            })) {
         --total;
     }
     return total;
 }
 
+// `later_bytes`: what the start is known to take after the experts. `advice_headroom_mib`: reserve at the usual floor.
 inline bool check_tp2_mem_budget(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -454,7 +490,9 @@ inline bool check_tp2_mem_budget(
     uint32_t requested_avg_cap,
     uint32_t* out_recommended_avg_cap = nullptr,
     std::string* err_out = nullptr,
-    uint64_t carveout_backed_bytes = 0ULL
+    uint64_t carveout_backed_bytes = 0ULL,
+    uint64_t later_bytes = 0ULL,
+    uint64_t advice_headroom_mib = 0ULL
 ) {
     if (out_recommended_avg_cap) *out_recommended_avg_cap = requested_avg_cap;
     if (avail_mib == 0ULL) return true; // /proc/meminfo unavailable (e.g. non-Linux host tests)
@@ -463,18 +501,18 @@ inline bool check_tp2_mem_budget(
     const uint64_t linux_resident_bytes = (resident_bytes > carveout_backed_bytes)
         ? (resident_bytes - carveout_backed_bytes)
         : 0ULL;
-    const uint64_t need_bytes = linux_resident_bytes + aux_bytes;
+    const uint64_t need_bytes = linux_resident_bytes + aux_bytes + later_bytes;
     const uint64_t need_mib = (need_bytes + (1ULL << 20) - 1ULL) >> 20;
     if (avail_mib >= floor_mib + need_mib) {
         return true;
     }
     const uint64_t aux_mib = (aux_bytes + (1ULL << 20) - 1ULL) >> 20;
-    const uint64_t budget_res_mib = (avail_mib > floor_mib + aux_mib)
-        ? (avail_mib - floor_mib - aux_mib)
-        : 0ULL;
+    const uint64_t later_mib  = (later_bytes + (1ULL << 20) - 1ULL) >> 20;
+    const uint64_t keep_mib   = std::max(floor_mib + later_mib, headroom_for_floor(advice_headroom_mib, floor_mib)) + aux_mib;
     const uint64_t per_avg_cap_bytes =
         static_cast<uint64_t>(ds41::tp2::kNumLayers) * std::max<uint64_t>(slot_bytes, 1ULL);
-    const uint64_t total_budget_res_bytes = (budget_res_mib << 20) + carveout_backed_bytes;
+    // Display memory holds experts, but not what the start needs beside them.
+    const uint64_t total_budget_res_bytes = avail_mib > keep_mib ? ((avail_mib - keep_mib) << 20) + carveout_backed_bytes : 0ULL;
     uint32_t rec = static_cast<uint32_t>(total_budget_res_bytes / per_avg_cap_bytes);
     if (rec > ds41::tp2::kNumExperts) rec = ds41::tp2::kNumExperts;
     if (out_recommended_avg_cap) *out_recommended_avg_cap = rec;
@@ -484,8 +522,10 @@ inline bool check_tp2_mem_budget(
             total_budget_res_bytes / (static_cast<uint64_t>(ds41::tp2::kNumLayers) * raw_slot_bytes_of(slot_bytes)), ds41::tp2::kNumExperts);
         *err_out = "NVMe offload RAM budget exceeded: MemAvailable=" + std::to_string(avail_mib) +
                    " MiB < planned=" + std::to_string(need_mib) + " MiB + floor=" + std::to_string(floor_mib) +
-                   " MiB (requested " + std::to_string(requested_avg_cap) + " residents per layer" +
-                   "; set DS41_TP2_AVG_CAP=" + std::to_string(rec_setting) + " on ALL ranks)";
+                   " MiB (requested " + std::to_string(requested_avg_cap) + " residents per layer; " +
+                   (rec_setting == 0ULL ? "this rank has too little free RAM for the offload)"
+                                        : "this rank has room for DS41_TP2_AVG_CAP=" + std::to_string(rec_setting) +
+                                          ", set the smallest number that any rank names on ALL ranks)");
     }
     return false;
 }
@@ -582,17 +622,30 @@ inline bool validate_expb_for_tp2_runtime(
 }
 
 struct Tp2EwmaTracker {
-    float    ewma         = 0.0f;
+    // `missing` takes the steps with a decode pass, and one per layer at most. It does not look at the lookups: the drive
+    // thread may count the hits of the last layers later, but never a miss, because the GPU waits for that one. So both
+    // nodes take the same samples. `named` are those of them that the guess from past requests had named.
+    static constexpr uint64_t kMostMissing = ds41::tp2::kNumLayers;
+
+    float    ewma         = 0.0f; // share of the lookups that miss
+    float    missing      = 0.0f; // experts per step that miss
+    float    named        = 0.0f;
+    bool     missing_known = false; // has seen a step with a decode pass
     bool     initialized  = false;
     uint64_t prev_lookups = 0ULL;
     uint64_t prev_misses  = 0ULL;
+    uint64_t prev_named   = 0ULL;
     uint64_t last_step_id = 0ULL;
 
     void reset() noexcept {
         ewma         = 0.0f;
+        missing      = 0.0f;
+        named        = 0.0f;
+        missing_known = false;
         initialized  = false;
         prev_lookups = 0ULL;
         prev_misses  = 0ULL;
+        prev_named   = 0ULL;
         last_step_id = 0ULL;
     }
 
@@ -600,6 +653,8 @@ struct Tp2EwmaTracker {
         uint64_t step_id,
         uint64_t total_lookups,
         uint64_t total_misses,
+        bool decoded = false,
+        uint64_t total_named = 0ULL,
         float alpha = 0.2f
     ) noexcept {
         const uint64_t dl = (total_lookups >= prev_lookups) ? (total_lookups - prev_lookups) : 0ULL;
@@ -610,8 +665,17 @@ struct Tp2EwmaTracker {
             ewma = initialized ? ((1.0f - alpha) * ewma + alpha * step_rate) : step_rate;
             initialized = true;
         }
+        if (decoded) {
+            const uint64_t dn    = (total_named >= prev_named) ? (total_named - prev_named) : 0ULL;
+            const float    now   = static_cast<float>(std::min(dm, kMostMissing));
+            const float    known = dm > 0ULL ? now * (static_cast<float>(std::min(dn, dm)) / static_cast<float>(dm)) : 0.0f; // the limit keeps the share
+            missing       = missing_known ? (1.0f - alpha) * missing + alpha * now : now;
+            named         = missing_known ? (1.0f - alpha) * named + alpha * known : known;
+            missing_known = true;
+        }
         prev_lookups = total_lookups;
         prev_misses  = total_misses;
+        prev_named   = total_named;
         last_step_id = step_id;
     }
 
@@ -663,19 +727,20 @@ inline bool build_mode_a_registered_buffers(
 }
 
 // Next-layer read-ahead has one source of guesses at a time: the router of the next layer on the GPU
-// (`DS41_OFFLOAD_ROUTER_PRED`, on by default on one node), else the requests the proxy has served
-// (`DS41_TP2_LOOKAHEAD_MAX`, Mode A, on by default on two nodes). The reads and their memory are the same for both.
+// (`DS41_OFFLOAD_ROUTER_PRED=1`, the default on one node), else the requests the proxy has served
+// (`DS41_TP2_LOOKAHEAD_MAX`, Mode A). The reads and their memory are the same for both. With `by_misses`, the default on
+// two nodes, both are there and every decode pass has one of them (ds41::router_pred::GuessSwitch).
 struct ReadAheadPlan {
-    uint32_t max_guesses  = 0u; // Experts per layer, 0 = off
-    bool     from_history = false;
+    uint32_t max_guesses = 0u; // Experts per layer, 0 = off
+    uint32_t history_max = 0u; // ... of a guess from past requests, 0 = the router guesses
     constexpr uint32_t slots() const noexcept { return ds41::tp2::probation_slots_for(max_guesses); }
 };
 
 inline ReadAheadPlan plan_read_ahead(const ds41::router_pred::Config& router, const char* env_lookahead_max,
                                      bool is_mode_a, int world_size) noexcept {
-    if (router.enabled) return {router.max_candidates, false};
+    if (router.enabled && !router.by_misses) return {router.max_candidates, 0u};
     const uint32_t n = ds41::tp2::resolve_lookahead_max(env_lookahead_max, is_mode_a, world_size);
-    return {n, n > 0u};
+    return {router.by_misses && n > 0u ? std::max(n, router.max_candidates) : n, n}; // DS41_TP2_LOOKAHEAD_MAX=0 turns off both
 }
 
 // Read-ahead memory: registers the slab with the decode ring and hands its slots to the proxy.
@@ -720,6 +785,7 @@ inline constexpr uint32_t split_decode_row_limit(
 }
 static_assert(split_decode_row_limit(234u, 64u, true, 64u + 2u * kDefaultModeBPrefillBankSlots) == 13u);
 static_assert(split_decode_row_limit(234u, 64u, true, 64u + 2u * kTwoNodePrefillBankSlots) == 39u);
+static_assert(split_decode_row_limit(120u, 64u, true, 32u + 2u * kOneNodePrefillBankSlots) == 12u); // one node: ring of 32
 
 // Shared canonical preload helper for Mode A (staging -> H2D copy) and Mode B (direct VMM):
 // reads initial resident experts (`disk_slot < cap[L]`) in deterministic lockstep order via
@@ -759,6 +825,7 @@ inline bool preload_residency_from_expb(
     ccfg.prefill_chunk_m         = prefill_chunk_m;
     ccfg.world_size              = expb_idx.hdr.world_size;
     ccfg.expert_slot_bytes       = backing.resident_slot_stride(); // part of the cross-rank startup digest
+    ccfg.writable_slots          = backing.writable_slots();
     set_staging_agreement(ccfg, backing);
     ccfg.boot_meta_digest        = compute_expb_boot_meta_digest(expb_idx);
 
@@ -777,7 +844,7 @@ inline bool preload_residency_from_expb(
             const uint32_t batch = std::min<uint32_t>(max_batch, cap - s);
             for (uint32_t i = 0u; i < batch; ++i) {
                 const uint32_t slot = s + i;
-                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
+                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][ds41::tp2::boot_rank_of_slot(slot, cap, ccfg.writable_slots)];
                 uint8_t* read_dst   = read_dst_fn(l, slot, i);
                 uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
                 if (!read_dst || !res_dst || eid >= ds41::tp2::kNumExperts) {
@@ -796,7 +863,7 @@ inline bool preload_residency_from_expb(
             }
             for (uint32_t i = 0u; i < batch; ++i) {
                 const uint32_t slot = s + i;
-                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
+                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][ds41::tp2::boot_rank_of_slot(slot, cap, ccfg.writable_slots)];
                 uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
                 if (!ds41::tp2::write_resident_slot(
                         res_dst, static_cast<const uint8_t*>(ops[i].dst), slot_bytes, commit_slot_fn)) {
@@ -841,14 +908,21 @@ inline bool preload_mode_a_residency_from_expb(
         return false;
     }
     const uint32_t max_batch = std::min<uint32_t>(backing.demand_staging_slots, 16u);
+    // DS41_TP1_ROTATE_SLOTS: a slot that the drive can write is read in place. If a ring does not know that memory, it is a slot as
+    // the others, and `copy_to_resident` has to reach it, too.
+    const uint32_t in_place = backing.cells != nullptr && backing.cells->may_swap() ? backing.writable_slots() : 0u;
     return preload_residency_from_expb(
         expb_idx, layer_caps, prefill_chunk_m,
         ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma, max_batch,
         uring, backing, split_table, cache_dir, out_residency_digest_u64,
-        [&](uint32_t, uint32_t, uint32_t i) noexcept { return backing.demand_staging_ptr(i); },
-        [&](uint32_t, uint32_t, uint32_t) noexcept { return backing.demand_staging_buf_idx; },
+        [&](uint32_t l, uint32_t slot, uint32_t i) noexcept {
+            return slot < in_place ? backing.resident_slot_ptr(l, slot) : backing.demand_staging_ptr(i);
+        },
+        [&](uint32_t l, uint32_t slot, uint32_t i) noexcept {
+            return slot < in_place ? backing.cells->home(l, slot).buf : backing.demand_staging_buf(i);
+        },
         [&](uint8_t* res_dst, const uint8_t* stg_src, size_t bytes) {
-            return copy_to_resident(res_dst, stg_src, bytes);
+            return res_dst == stg_src || copy_to_resident(res_dst, stg_src, bytes);
         },
         err_out, eviction);
 }
@@ -943,6 +1017,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_kv_vmm.hpp"
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_pre_think_ckpt.hpp"
 #include "ds41_dspark_diet.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_work.hpp"
@@ -961,6 +1036,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_draft_vocab.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -987,6 +1063,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
+#include "ds41_dense_one_copy.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1034,7 +1111,9 @@ using kv_layout::kKvPageTokens;
 using kv_layout::kMaxSpecK;
 using kv_layout::kMaxSpecSnapRing;
 using kv_layout::kMaxSpecEvenSlots;
-inline constexpr int   kMaxPrefillBatch        = 16384; // Pass 15E: 16K Layer-Major MoE Superbatch ready!
+inline constexpr int   kMaxPrefillChunk        = 16384; // 16K Layer-Major MoE Superbatch ready! Most of DS41_PREFILL_CHUNK
+inline constexpr int   kMaxPrefillBatch        = ds41::kLongChunkRows; // most rows of a pass (DS41_PREFILL_LONG_ROWS)
+static_assert(kMaxPrefillBatch >= kMaxPrefillChunk);
 inline constexpr int   kMaxDecodeBatch         = 64;
 inline constexpr float kRopeThetaWin           = 10000.0f;
 inline constexpr float kRopeThetaCompress      = 160000.0f;
@@ -1089,7 +1168,7 @@ inline constexpr int ced_keep_tail_for_layer(int layer_id) noexcept {
     return 512;                     // L36..L39 (exact need  509)
 }
 
-// Pass 8D: Strictly 0-ULP Exact Per-Layer CED Prefill Tail-Trim (`DS41_CED_EXACT_TRIM=1` default):
+// Strictly 0-ULP Exact Per-Layer CED Prefill Tail-Trim (`DS41_CED_EXACT_TRIM=1` default):
 // After L20 writes compressed KV + index K for ALL M rows:
 //   - W_in(L)  = 128 + 127 * (39 - L): input rows needed for L's SWA-128 window KV
 //                (and official 128-token DSpark taps at L in {37, 38, 39}).
@@ -1122,7 +1201,7 @@ struct DenseTensorView {
 };
 
 struct Fp8WeightView {
-    const uint8_t* weight = nullptr; // [rows, cols] F8_E4M3
+    ds41::dense_one::WeightPtr weight = nullptr; // [rows, cols] F8_E4M3
     const uint8_t* scale  = nullptr; // [rows/32, cols/32] raw UE8M0 (decoded once if pack used SCALE_HYB)
     int            rows   = 0;
     int            cols   = 0;
@@ -1135,8 +1214,14 @@ struct Fp8WeightView {
     int            scale_rows = 0;
     int            scale_cols = 0;
     uint64_t       scale_nbytes = 0u;
+    // Some columns of a wider matrix. The kernels stay those of the whole matrix, which gives the same bits.
+    bool           cut_cols = false;
+    // DS41_DENSE_ONE_COPY: `weight` is null unless DenseRaw has unpacked the layer. The matrix is there all the time.
+    bool           packed_only = false;
 
-    bool valid() const noexcept { return weight != nullptr && scale != nullptr && rows > 0 && cols > 0; }
+    bool valid() const noexcept {
+        return (packed_only || ds41::dense_one::is_set(weight)) && scale != nullptr && rows > 0 && cols > 0;
+    }
 };
 
 struct Mxfp4ExpertTable {
@@ -1158,7 +1243,7 @@ struct Mxfp4ExpertTable {
     bool             is_hybrid_s2  = false;
     bool             m3_raw_layout_valid = false; // Bind-time verified raw MXFP4/UE8M0 layout across all experts
 
-    // Pass 18C: Pre-encoded Blackwell sm_121a TMA 2D CUtensorMap descriptors (zero weight copy!).
+    // Pre-encoded Blackwell sm_121a TMA 2D CUtensorMap descriptors (zero weight copy!).
     // Stored as opaque pointers/bytes so host-only .cpp translation units need no <cuda.h>.
     const void*      d_w1_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
     const void*      d_w3_tmaps    = nullptr; // CUtensorMap[num_experts], box=(64B, 96)
@@ -1230,7 +1315,7 @@ struct LayerWeights {
     DenseTensorView  ffn_gate_weight; // [384, 5120]
     DenseTensorView  ffn_gate_bias;   // [384]
     DenseTensorView  ffn_gate_bias_vl; // [384] optional VL routing bias (1214 native VL)
-    ds41::p20bd::CertInt8RouterView cert_router; // Pass 20D-1: per-row INT8 + certified L2 residual bound
+    ds41::p20bd::CertInt8RouterView cert_router; // per-row INT8 + certified L2 residual bound
     Fp8WeightView    shared_w1;       // [I_shared, 5120]
     Fp8WeightView    shared_w3;       // [I_shared, 5120]
     Fp8WeightView    shared_w2;       // [5120, I_shared]
@@ -1315,7 +1400,7 @@ struct CertInt8HeadView {
     int           vocab_local  = 0;
     int           vocab_offset = 0;
     int           hidden_size  = 0;
-    bool          split_nibble = false;   // Pass 17C Stage 2: in-place 2-plane [hi4 | lo4]
+    bool          split_nibble = false;   // Stage 2: in-place 2-plane [hi4 | lo4]
 
     bool valid() const noexcept {
         return w_int8 != nullptr && row_scale != nullptr && row_bound != nullptr &&
@@ -1341,6 +1426,10 @@ struct LmHeadG16View {
     const float*   bound2   = nullptr; // [vocab_local] the same for both planes
     int            vocab_local  = 0;       // 32,320 on four ranks; 43,104, 43,104, 43,072 on three
     int            vocab_offset = 0;
+    // DS41_DRAFT_VOCAB: row p of all four is row row_ids[p] of the shard, the rows of the smaller draft vocabulary come
+    // first. nullptr: rows in their own order.
+    const int32_t* row_ids    = nullptr;   // [vocab_local]
+    int            draft_rows = 0;
 
     bool valid() const noexcept {
         return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
@@ -1443,7 +1532,8 @@ public:
         bool require_all_40 = true,
         std::string* err_out = nullptr,
         const std::string& experts_bin_path = "",
-        ds41::dspark_expert_cache::DsparkExpertStore* draft_experts = nullptr
+        ds41::dspark_expert_cache::DsparkExpertStore* draft_experts = nullptr,
+        ds41::dense_one::HostStore* dense_store = nullptr
     );
 
     void set_tp2_experts_bin_path(const std::string& path) { tp2_experts_bin_path_ = path; }
@@ -1480,7 +1570,7 @@ public:
     // DS41_LMHEAD_G16=1: build both 4-bit planes on the GPU from the bound BF16 `head.weight`. Takes
     // the place of the INT8 table.
     bool build_lmhead_g16_from_bf16(std::string* err_out = nullptr);
-    // Pass 15S: Load pre-exported Rank-256 INT8 SVD Drafter Head (`ds41_dspark_svd256.bin`, DS41SVD2, 11 MB/rank L2-resident!)
+    // Load pre-exported Rank-256 INT8 SVD Drafter Head (`ds41_dspark_svd256.bin`, DS41SVD2, 11 MB/rank L2-resident!)
     bool load_dspark_svd_head(const std::string& path, std::string* err_out = nullptr);
 
     void release();
@@ -1500,6 +1590,8 @@ public:
     // DS41_TP1_DSPARK_EXPERT_CACHE: serves the routed experts of the draft model that the loader left out of the slab. It is
     // open before bind_from_pack() and outlives the weights.
     ds41::dspark_expert_cache::DsparkExpertStore* draft_expert_store() const noexcept { return draft_experts_; }
+    // DS41_DENSE_ONE_COPY: the weights of the large dense matrices that the loader left out of the slab. Outlives the weights.
+    ds41::dense_one::HostStore* dense_store() const noexcept { return dense_store_; }
     bool embed_bound() const noexcept { return embed_w_.valid() || embed_cache_ != nullptr; }
     const DenseTensorView& final_norm() const noexcept { return final_norm_w_; }
     const DenseTensorView& head_weight() const noexcept { return head_w_; }
@@ -1582,6 +1674,7 @@ private:
     DenseTensorView embed_w_{};
     ds41::embed_offload::EmbedNvmeCache* embed_cache_ = nullptr;
     ds41::dspark_expert_cache::DsparkExpertStore* draft_experts_ = nullptr;
+    ds41::dense_one::HostStore* dense_store_ = nullptr;
     DenseTensorView final_norm_w_{};
     DenseTensorView head_w_{};
     CertInt8HeadView cert_int8_head_{};
@@ -1630,6 +1723,19 @@ public:
     bool reset_slot(int slot_id, cudaStream_t stream = nullptr);
     bool snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream_t stream);
     bool snapshot_slots_for_spec_batch(const int32_t* slot_ids, const int32_t* max_draft_ks, int count, cudaStream_t stream);
+    // Per-pass staged SWA-128 & 2:1 carry transaction for long-copy verify (K > 15, up to 191).
+    bool ensure_staged_spec_buffers();
+    bool begin_staged_spec_pass(
+        const int32_t* batch_slot_ids,
+        const int32_t* batch_positions,
+        int M,
+        const int32_t* snap_slot_ids,
+        const int32_t* snap_ks,
+        int B_snap,
+        cudaStream_t stream
+    );
+    bool staged_spec_active() const noexcept { return staged_spec_active_; }
+    size_t staged_allocated_bytes() const noexcept { return staged_allocated_bytes_; }
     uint64_t batched_snapshot_calls() const noexcept { return batched_snapshot_calls_; }
     uint64_t batched_snapshot_slots() const noexcept { return batched_snapshot_slots_; }
     uint64_t legacy_snapshot_calls() const noexcept { return legacy_snapshot_calls_; }
@@ -1640,13 +1746,17 @@ public:
     void rollback_compressed_capacity(int slot_id, int src_idx, int old_pages, int old_comp_len, cudaStream_t stream);
     bool ensure_compressed_capacity_all_sources(
         int slot_id, const int min_comp_len[kNumKvSources], cudaStream_t stream, bool update_comp_len = false);
-    // Pass 15G / Pass 16N: Exact 0-ULP Copy-On-Write Multi-Branch (`F in 1..4`) Fork Slot Lifecycle (`B == 1`, `M <= 8`)
+    // Exact 0-ULP Copy-On-Write Multi-Branch (`F in 1..4`) Fork Slot Lifecycle (`B == 1`, `M <= 8`)
     static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches;
     bool prepare_fork_slot(int src_slot, int fork_slot, int base_pos, int j_star, cudaStream_t stream);
     bool finish_fork_slot(int src_slot, int fork_slot, bool took_sibling, int base_pos, int j_star, cudaStream_t stream);
-    bool prepare_fork_slots(int src_slot, int num_forks, const int* fork_slots, int base_pos, const int* j_stars, cudaStream_t stream, const int* fork_lens = nullptr);
+    bool prepare_fork_slots(int src_slot, int num_forks, const int* fork_slots, int base_pos, const int* j_stars, cudaStream_t stream, const int* fork_lens = nullptr, bool solo_prep = false);
     bool finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len = 1, bool device_committed = false);
     bool has_active_fork() const noexcept { return num_active_forks_ > 0; }
+    // Rows from `pos` on are drafts that may be taken back.
+    bool spec_armed(int slot, int pos) const noexcept {
+        return slot_snap_valid_[static_cast<size_t>(slot)] != 0u && slot_snap_base_pos_[static_cast<size_t>(slot)] == pos;
+    }
     int  num_active_forks() const noexcept { return num_active_forks_; }
     int  fork_src_slot(int idx = 0) const noexcept {
         return (idx >= 0 && idx < num_active_forks_) ? forks_[static_cast<size_t>(idx)].src_slot : -1;
@@ -1765,6 +1875,7 @@ public:
     void set_vmm_gpu_sync_lost() noexcept;
     const ds41::kv_vmm::Config& vmm_config() const noexcept { return vmm_cfg_; }
     const ds41::kv_vmm::ElasticKvVmm& vmm_state() const noexcept { return vmm_state_; }
+    const ds41::kv_vmm::MapDiag& vmm_last_map_diag() const noexcept { return vmm_last_map_diag_; }
     void set_vmm_auto_grow(bool on) noexcept { vmm_auto_grow_ = on; }
     void set_vmm_min_free_ram_mib(uint64_t mib) noexcept { vmm_min_free_ram_mib_ = mib; }
     ds41::kv_vmm::MapResult vmm_map_slabs(
@@ -1795,10 +1906,15 @@ public:
     float*         d_carry_cscore() const noexcept { return d_carry_cscore_; } // [max_slots, 3, 512]
     int32_t*       d_carry_pos() const noexcept { return d_carry_pos_; }     // [max_slots, 3] (-1 = empty)
     int32_t*       d_slot_snap_base() const noexcept { return d_slot_snap_base_; } // [max_slots] (-1 = inactive)
-    int32_t*       d_slot_swa_src() const noexcept { return d_slot_swa_src_; }     // Pass 17G: [max_slots] SWA ring read-source slot mapping
+    int32_t*       d_slot_swa_src() const noexcept { return d_slot_swa_src_; }     // [max_slots] SWA ring read-source slot mapping
     float*         d_spec_even_ckv() const noexcept { return d_spec_even_ckv_; }   // [max_slots, 3, kMaxSpecEvenSlots, 512]
     float*         d_spec_even_cscore() const noexcept { return d_spec_even_cscore_; } // [max_slots, 3, kMaxSpecEvenSlots, 512]
     int32_t*       d_spec_even_pos() const noexcept { return d_spec_even_pos_; }   // [max_slots, 3, kMaxSpecEvenSlots]
+    __nv_bfloat16* d_staged_win() const noexcept { return d_staged_win_; }         // [num_layers, kMaxStagedRows, 512]
+    float*         d_staged_even_ckv() const noexcept { return d_staged_even_ckv_; }       // [3, kMaxStagedRows, 512]
+    float*         d_staged_even_cscore() const noexcept { return d_staged_even_cscore_; } // [3, kMaxStagedRows, 512]
+    int32_t*       d_staged_even_pos() const noexcept { return d_staged_even_pos_; }       // [3, kMaxStagedRows]
+    int32_t*       d_staged_even_slot() const noexcept { return d_staged_even_slot_; }     // [3, kMaxStagedRows]
 
 private:
     int max_slots_          = 0;
@@ -1830,11 +1946,23 @@ private:
     float*         d_snap_carry_cscore_= nullptr; // [max_slots, 3, 512]
     int32_t*       d_snap_carry_pos_   = nullptr; // [max_slots, 3]
     int32_t*       d_slot_snap_base_   = nullptr; // [max_slots] (-1 = inactive)
-    int32_t*       d_slot_swa_src_     = nullptr; // Pass 17G: [max_slots] SWA ring read-source slot (slot -> src_slot for active forks)
-    int32_t*       h_slot_swa_src_     = nullptr; // Pass 17G: pinned host mirror [max_slots] for zero-sync async H2D
+    int32_t*       d_slot_swa_src_     = nullptr; // [max_slots] SWA ring read-source slot (slot -> src_slot for active forks)
+    int32_t*       h_slot_swa_src_     = nullptr; // pinned host mirror [max_slots] for zero-sync async H2D
     float*         d_spec_even_ckv_    = nullptr; // [max_slots, 3, kMaxSpecEvenSlots, 512]
     float*         d_spec_even_cscore_ = nullptr; // [max_slots, 3, kMaxSpecEvenSlots, 512]
     int32_t*       d_spec_even_pos_    = nullptr; // [max_slots, 3, kMaxSpecEvenSlots]
+
+    // Lazy per-pass staged SWA-128 & 2:1 carry transaction buffers (0 B when unused; ~9.75 MiB at M=192, 40L)
+    __nv_bfloat16* d_staged_win_         = nullptr; // [num_layers, kMaxStagedRows, 512]
+    float*         d_staged_even_ckv_    = nullptr; // [3, kMaxStagedRows, 512]
+    float*         d_staged_even_cscore_ = nullptr; // [3, kMaxStagedRows, 512]
+    int32_t*       d_staged_even_pos_    = nullptr; // [3, kMaxStagedRows]
+    int32_t*       d_staged_even_slot_   = nullptr; // [3, kMaxStagedRows]
+    size_t         staged_allocated_bytes_ = 0;
+    bool           staged_spec_active_   = false;
+    int            active_staged_slots_  = 0;
+    std::vector<uint8_t> slot_staged_active_;
+    std::vector<ds41::staged_swa::StagedSlotSpan> slot_staged_span_;
 
     std::vector<int> slot_seq_len_;
     std::vector<uint64_t> slot_reset_epoch_;
@@ -1865,7 +1993,7 @@ private:
     // before the slot appends into it (after a truncation into shared pages).
     bool cow_shared_tail_pages_(int slot_id, cudaStream_t stream);
 
-    // Pass 15G / Pass 16N: Active F <= 4 fork COW state (strictly released by finish_fork_slots / reset_slot / destroy)
+    // Active F <= 4 fork COW state (strictly released by finish_fork_slots / reset_slot / destroy)
     struct ForkSlotEntry {
         int src_slot = -1;
         int dst_slot = -1;
@@ -1888,6 +2016,7 @@ private:
     size_t fixed_bytes_ = 0;
     ds41::kv_vmm::Config vmm_cfg_{};
     ds41::kv_vmm::ElasticKvVmm vmm_state_{};
+    ds41::kv_vmm::MapDiag vmm_last_map_diag_{};
     std::unique_ptr<CudaVmmState> vmm_cuda_;
 
     int free_mapped_pages_() const noexcept {
@@ -1956,7 +2085,7 @@ struct Tp4CommHooks {
     // (DS41_DECODE_RSAG_MIN_BYTES_ATTN). When nullptr, `allreduce_f32_bf16ag` runs.
     std::function<bool(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq)> allreduce_f32_bf16ag_attn;
 
-    // Pass 15C: Fused GPU-Direct Ring AllReduce + Blackwell PDL mHC Post-Update + Next Pre-Mix
+    // Fused GPU-Direct Ring AllReduce + Blackwell PDL mHC Post-Update + Next Pre-Mix
     // + RMSNorm + Block-32 MXFP8 Quant for decode (`M <= 16`). Eliminates 80 `[M, 5120]`
     // `d_sub_out` DRAM round-trips + 80 kernel launches/step (0-ULP, CUDA-Graph safe!).
     // Sets `*out_executed = true` iff fused epilogue executed; if `*out_executed == false` and
@@ -1981,7 +2110,7 @@ struct Tp4CommHooks {
         bool* out_executed
     )> allreduce_f32_fused_mhc_epilogue;
 
-    // Pass 17F.1: DSpark 3L Body Fused Ring AllReduce + mHC-Behind-AR + Post-Update/Norm/Quant Epilogue.
+    // DSpark 3L Body Fused Ring AllReduce + mHC-Behind-AR + Post-Update/Norm/Quant Epilogue.
     // Supports ALL M_d = 1..128, Layer-0 DEDUP_IN (`B+1 -> B*blk`), and Layer-2 `d_o_local_` confidence tap.
     // Invokes `after_stage_cb(stream)` immediately after TX stage+signal (to launch mHC projection on s_aux_
     // behind RoCE wire latency) and `after_wait_cb(stream)` right after NIC wait (to wait ev_dspark_mhc_done_).
@@ -2007,7 +2136,7 @@ struct Tp4CommHooks {
         bool                 dedup_in        = false;
         bool                 write_fp8       = true;
         bool                 write_x_pre     = false;
-        bool                 direct_mr_already_signaled = false; // Pass 20A: wo_b/MoE W2 already wrote TX MR & signaled NIC
+        bool                 direct_mr_already_signaled = false; // wo_b/MoE W2 already wrote TX MR & signaled NIC
         bool                 direct_mr_use_rsag         = false;
         l2pf_windows::SpanPair l2pf{}; // DS41_DSPARK_WAIT_L2PF: weights to prefetch during this wait, or empty
         std::function<bool(cudaStream_t)> after_stage_cb;
@@ -2024,14 +2153,14 @@ struct Tp4CommHooks {
     // Returns global winner per row (max score; tie-break: smaller token_id).
     std::function<bool(DistributedArgmaxCandidate* candidates, int M, uint32_t seq)> allreduce_argmax;
 
-    // Pass 8C: AllGather tiny per-rank host buffers (`local_in[0..bytes_per_rank)` ->
+    // AllGather tiny per-rank host buffers (`local_in[0..bytes_per_rank)` ->
     // `out_all[0..world_size * bytes_per_rank)` in canonical rank order `0..world_size-1`).
     // Used by Distributed Exact Block Verification (~120-240 B/slot, ZERO full-vocab AllGather!).
     std::function<bool(const void* local_in, void* out_all, size_t bytes_per_rank, uint32_t seq)> allgather_host_small;
     // `work_queued`: see Ds41Tp4Runtime::vote_all_ranks.
     std::function<bool(bool local_ok, bool* all_ok, uint32_t seq, bool work_queued)> vote_bool;
 
-    // Optional Pass 6B Sequence-Parallel Prefill collective hooks (0-ULP bit-exact, W=4):
+    // Optional Sequence-Parallel Prefill collective hooks (0-ULP bit-exact, W=4):
     //   - reducescatter_f32_to_bf16: canonical ((r0+r1)+(r2+r3)) FP32 ReduceScatter -> RNE BF16
     //     delivering rank r's contiguous quarter [r*(total_elems/4), (r+1)*(total_elems/4)) into
     //     `d_out_bf16[0 .. total_elems/4)` (`0.75*S` wire, `d_in` is read-only).
@@ -2047,19 +2176,19 @@ struct Tp4CommHooks {
     // ring4_opt::swa_boundary_needed names are valid afterwards. Empty: use `allgather_bytes`.
     std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream)> swa_boundary_exchange;
 
-    // Pass 14D: Sequence-Parallel Prefill 1-Hop Direct-MR All-to-All (`ALLTOALL_FP8_1HOP`, W=4):
+    // Sequence-Parallel Prefill 1-Hop Direct-MR All-to-All (`ALLTOALL_FP8_1HOP`, W=4):
     //   `d_in_4q` holds 4 contiguous destination quarters `[dst=0..3]` of `quarter_bytes` each;
     //   `d_out_4q` receives 4 contiguous source quarters `[src=0..3]` of `quarter_bytes` each.
     std::function<bool(const void* d_in_4q, void* d_out_4q, size_t quarter_bytes, cudaStream_t stream, uint32_t seq)> alltoall_bytes;
 
-    // Pass 16E: Zero-Copy Fused Direct-MR 1-Hop Strided Indexer A2A hooks (0 intermediate HBM pack/unpack,
+    // Zero-Copy Fused Direct-MR 1-Hop Strided Indexer A2A hooks (0 intermediate HBM pack/unpack,
     // 0 host bounce, full 48 SMs when compute stream waits!).
     bool   ring_direct_a2a_active          = false;
     size_t ring_direct_a2a_max_chunk_bytes = 0;
     std::function<bool(const void* d_iq_in, const float* d_iw_in, void* d_iq_out, float* d_iw_out, int m_sp, cudaStream_t stream)> alltoall_idx_q;
     std::function<bool(const int32_t* d_topk_in, const int32_t* d_topk_n_in, int32_t* d_topk_out, int32_t* d_topk_n_out, int m_sp, cudaStream_t stream)> alltoall_idx_topk;
 
-    // Pass 14D: One-shot Kimi-Fast wait-warp L2 prefetch hint (`DS41_RING_WAIT_L2PF=1`, default ON).
+    // One-shot Kimi-Fast wait-warp L2 prefetch hint (`DS41_RING_WAIT_L2PF=1`, default ON).
     // Consumed and cleared by the very next `allreduce_f32` / `allreduce_f32_bf16ag` call on this rank
     // (pure read-only hardware `prefetch.global.L2` hints, 0-ULP, CUDA-Graph-capturable).
     std::function<void(const void* ptr0, size_t bytes0, const void* ptr1, size_t bytes1)> set_next_l2_prefetch;
@@ -2072,46 +2201,46 @@ struct Tp4CommHooks {
     std::function<void(uint32_t budget_ns)> set_next_l2_post;
     std::function<void(cudaStream_t stream)> join_l2_post;
 
-    // Pass 17B: One-shot single-stream GPU compute callback (`DS41_MHC_BEHIND_AR=1`, default ON)
+    // One-shot single-stream GPU compute callback (`DS41_MHC_BEHIND_AR=1`, default ON)
     // invoked AFTER GPU-Direct Ring `signal_ready` (or at the start of Wormhole finish when NIC TX
     // is already in flight) and BEFORE Ring `wait` + L2PF + reduce/fused mHC epilogue (0-ULP, Graph-safe!).
     std::function<void(std::function<bool(cudaStream_t)>)> set_next_ar_overlap_fn;
     bool ar_overlap_supported = false;
 
-    // Optional Pass 8B TP4 Sharded Replicated Reads 1-Hop BF16 AllGather (0-ULP exact, W=4):
+    // Optional TP4 Sharded Replicated Reads 1-Hop BF16 AllGather (0-ULP exact, W=4):
     //   Assembles rank r's `d_in_local[0 .. elems_per_rank)` BF16 into rank-major
     //   `d_out_all[0 .. 4 * elems_per_rank)` BF16 in natural rank order 0..3.
     //   100% async GPU-polled & CUDA-Graph-capturable when Direct-MR Ring is active!
     std::function<bool(const __nv_bfloat16* d_in_local, __nv_bfloat16* d_out_all, size_t elems_per_rank, cudaStream_t stream, uint32_t seq)> allgather_bf16;
 
-    // Pass 12B: Graph-capturable small decode byte AllGather (16B-4KiB/rank, W=4, 1-CTA GpuDirectRing).
+    // Graph-capturable small decode byte AllGather (16B-4KiB/rank, W=4, 1-CTA GpuDirectRing).
     // Assembles rank r's `d_tx[0 .. bytes_per_rank)` into rank-major `d_rx[0 .. 4 * bytes_per_rank)` on `stream`.
     // Wired whenever GpuDirectRing (`DS41_RING_DIRECT=1`) is active (independent of SP prefill!).
     std::function<bool(const void* d_tx, void* d_rx, size_t bytes_per_rank, cudaStream_t stream)> allgather_decode_bytes;
     bool allgather_decode_bytes_graph_capturable = false;
 
-    // Pass 12B: Cluster-agreed DSpark Ring Graph enable (`kClusterCapDsparkRing`).
+    // Cluster-agreed DSpark Ring Graph enable (`kClusterCapDsparkRing`).
     // Default true for standalone unit tests; ClusterMesh overwrites with TCP-agreed value!
     bool dspark_ring_graph_enabled = true;
 
     // Optional built-in DualRailRoceLink peers (attach via `make_roce_comm_hooks`).
     std::array<ds41::comm::DualRailRoceLink*, kWorldSize> peer_links{};
 
-    // Pass 6A: True when `allreduce_f32` / `allreduce_f32_bf16ag` are 100% async GPU-polled
+    // True when `allreduce_f32` / `allreduce_f32_bf16ag` are 100% async GPU-polled
     // (`GpuDirectRingProxy` active, zero `cudaStreamSynchronize`) and safe inside CUDA Graphs!
     bool   is_graph_capturable       = false;
     size_t graph_max_allreduce_elems = 0;
 
-    // Pass 6A/6B P0-1: Cluster-agreed Sequence-Parallel prefill & 4-band W2 overlap enables.
+    // P0-1: Cluster-agreed Sequence-Parallel prefill & 4-band W2 overlap enables.
     // Default true for standalone unit tests; ClusterMesh overwrites with TCP-agreed values!
     bool   sp_prefill_enabled        = true;
     bool   sp_w2_overlap_enabled     = true;
 
-    // Pass 8B: Cluster-agreed GPU-polled Direct-MR Ring decode AllGather enable.
+    // Cluster-agreed GPU-polled Direct-MR Ring decode AllGather enable.
     // Default true for standalone unit tests; ClusterMesh overwrites with TCP-agreed `kClusterCapRingDecodeAg`!
     bool   ring_decode_ag_enabled    = true;
 
-    // Pass 15Q: Native 4-Wave Cut-Through Wormhole RoCE decode AllReduce hooks (0-ULP, CUDA-Graph safe!).
+    // Native 4-Wave Cut-Through Wormhole RoCE decode AllReduce hooks (0-ULP, CUDA-Graph safe!).
     // ClusterMesh populates these when `kClusterCapWormholeRoce` agrees across all 4 ranks.
     bool   wormhole_roce_enabled        = false;
     bool   wormhole_high_m_rsag_enabled = false;
@@ -2189,7 +2318,7 @@ struct Tp4CommHooks {
         direct_mr_wait_allgather_bf16;
     std::function<bool(__nv_bfloat16* d_out_all, size_t elems_per_rank, cudaStream_t stream)> direct_mr_finish_allgather_bf16;
 
-    // Pass 16B: Producer-to-NIC Direct-MR W2 Slot-5 TX hooks (0-ULP, eliminates 503.3 MB/L stage copy!).
+    // Producer-to-NIC Direct-MR W2 Slot-5 TX hooks (0-ULP, eliminates 503.3 MB/L stage copy!).
     // Enabled ONLY when GpuDirectRing Direct-MR is active & CDFP-16 is OFF.
     bool     w2_direct_mr_enabled            = false;
     uint32_t w2_direct_mr_ring_slots         = 3u;
@@ -2209,7 +2338,7 @@ struct Tp4CommHooks {
         uint32_t desc_idx, size_t q_elems, size_t pad_zero_start, size_t pad_zero_count,
         float* d_local_q_f32, cudaStream_t stream, uint32_t pad_rank_mask
     )> w2_direct_mr_reserve_tx;
-    // Pass 24A: 1-band-ahead Direct-MR TX slot reservation (`seq_offset=2` on 3-slot ring).
+    // 1-band-ahead Direct-MR TX slot reservation (`seq_offset=2` on 3-slot ring).
     std::function<bool(
         uint32_t desc_idx, size_t q_elems, size_t pad_zero_start, size_t pad_zero_count,
         float* d_local_q_f32, cudaStream_t stream, uint32_t pad_rank_mask, uint64_t seq_offset
@@ -2228,8 +2357,15 @@ struct Tp4CommHooks {
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
         int split_ma_sp, cudaStream_t stream, uint32_t band_slot
     )> w2_direct_mr_wait_reduce_band;
+    // DS41_PREFILL_W2_GROUP: either of the two above, but the rows go where `rows` says. Four ranks give `d_out_bf16` = the first part.
+    // `band_slot` < 0 is the first one, which reads `seq_lag`.
+    std::function<bool(
+        const float* d_local_q_f32, uint16_t* d_out_bf16, const ds41::w2_group::RowTable& rows,
+        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+        cudaStream_t stream, uint64_t seq_lag, int band_slot
+    )> w2_direct_mr_wait_reduce_to_rows;
 
-    // Pass 16L: Fused Direct-MR Piggyback Certified 0-ULP CDFP-16 W2 Hooks (opt-in DS41_W2_DIRECT_MR_CDFP16=1).
+    // Fused Direct-MR Piggyback Certified 0-ULP CDFP-16 W2 Hooks (opt-in DS41_W2_DIRECT_MR_CDFP16=1).
     // Enabled ONLY when all 4 ranks agree on kClusterCapW2DirectMrCdfp16 & P16lDirectMrWorkspace is ready.
     bool   w2_direct_mr_cdfp16_enabled      = false;
     size_t w2_direct_mr_cdfp16_cap_q_elems  = 0;
@@ -2252,7 +2388,7 @@ struct Tp4CommHooks {
     bool vision_roce_bcast_enabled = false;
     bool vision_roce_is_ring4      = false;
 
-    // Pass 6A P0-4: Mandatory host-side comm/ring fault check invoked after EVERY forward
+    // P0-4: Mandatory host-side comm/ring fault check invoked after EVERY forward
     // synchronization (including CUDA Graph replay and no-head execution) before accepting
     // outputs or issuing host collectives. Returns true if healthy, false on fault!
     std::function<bool()> check_fault;
@@ -2263,6 +2399,8 @@ struct Tp4CommHooks {
     // Inspect the mapped fault word after a system-release publication without
     // draining later work already queued on the decode stream.
     std::function<bool()> check_queued_fault;
+    bool graph_fold_short = false;
+    bool tp2_wave_reset = false;
 };
 
 // Header-only helper to bind `DualRailRoceLink` peers into `Tp4CommHooks`
@@ -2357,7 +2495,7 @@ struct EngramSeriesChunk {
 
 struct EngramRuntimeProvider {
     // Optional callback to fetch Engram raw rows `[M, 24, 256]` BF16 on device for `layer_id` in {1, 14}.
-    // Pass 6A P1-2 fail-closed contract:
+    // P1-2 fail-closed contract:
     //   - EngramFetchStatus::READY  : rows written into `d_engram_rows_bf16`
     //   - EngramFetchStatus::ABSENT : external Engram intentionally absent for this layer (clean skip)
     //   - EngramFetchStatus::ERROR  : active-layer NVMe/RoCE/CUDA failure (MUST abort the step!)
@@ -2418,10 +2556,12 @@ struct EngramRuntimeProvider {
     std::function<bool(const EngramSeriesChunk* chunks, int n)> start_prefetch_series;
     // Bytes that the store leaves out of its buffers at startup, for chunks of this many rows. The expert slots get them.
     std::function<size_t(int max_prefill_chunk)> startup_spare_bytes;
+    // Bytes that it takes after the experts have their memory. auto_headroom_mib() was measured with them.
+    std::function<size_t(int max_prefill_chunk)> startup_bytes;
     std::function<void()> finish_prefetch;
     std::function<bool(c1_pipe::State&, engram_dpf::DsparkStreamMailbox*)> start_c1_prefetch;
 
-    // Pass 22A: Arm or disarm two-phase async background prefill Engram sparse-A2A RoCE
+    // Arm or disarm two-phase async background prefill Engram sparse-A2A RoCE
     // AFTER all pre-layer `peer_links_` host collectives (`cluster_all_ranks_ok`, lazy CQSP-64)
     // have completed and BEFORE embed + L0 execute on the GPU.
     std::function<void(bool allow_async_roce, bool l1_needed, bool l14_needed)> arm_async_prefill_roce;
@@ -2440,7 +2580,7 @@ struct EngramRuntimeProvider {
 struct ForwardConfig {
     int decode_max_m = kMaxVerifyRows;
     bool csa2_shared_bigm = csa2_shared_bigm_enabled();
-    int  max_slots       = kMaxSlots;
+    int  max_slots       = kMaxActiveRequests;
     int  kv_pool_tokens  = 131072; // Aggregate tokens across slots, 890 B/token per rank plus slot state
     int  max_batch_tokens = 4096;  // supports prefill M = 1..4096 and decode M = 1..64
     int  max_model_len   = kMaxCtx;
@@ -2484,9 +2624,12 @@ struct SlotStateCheckpoint {
     int32_t dspark_win_last_pos    = -1;
     int32_t dspark_win_valid_count = 0;
     std::vector<uint16_t> dspark_win_kv_bf16; // [dspark_num_layers * kSwaWindow * kHeadDim]
-    // Pass 17H.2: Zero-copy in-place resident finish (`ckpt 1`) metadata (0 D2H, 0 H2D, 0 sync!)
+    // Zero-copy in-place resident finish (`ckpt 1`) metadata (0 D2H, 0 H2D, 0 sync!)
     bool     resident_in_place = false;
     ResidentSlotCheckpointMeta resident_meta{};
+    // Compact continuation-only pre-<think> carry delta for `seq_len - 1` (DS41_PRE_THINK_CKPT=1).
+    // 0 B when `seq_len` is odd; 12 KiB (FP32 carry_ckv + carry_cscore for L2/L8/L14) when even.
+    ds41::pre_think_ckpt::PreThinkCarryDelta pre_think{};
 
     void invalidate() noexcept {
         seq_len = 0;
@@ -2499,6 +2642,12 @@ struct SlotStateCheckpoint {
         dspark_win_valid_count = 0;
         resident_in_place = false;
         resident_meta.invalidate();
+        pre_think.invalidate();
+    }
+
+    bool pre_think_valid_for(int32_t target_seq_len) const noexcept {
+        return valid() && !resident_in_place && target_seq_len > 0 &&
+               seq_len == target_seq_len + 1 && pre_think.valid_for(seq_len);
     }
 
     bool valid() const noexcept {
@@ -2520,23 +2669,25 @@ struct ForwardOutput {
     // If true and run_lm_head == true, computes final norm + LM head + argmax ONLY on row `M - 1`
     // (populates `sampled[M - 1]`). Cuts prefill LM head from ~35 ms -> ~0.79 ms on final chunk!
     bool lm_head_last_row_only = false;
-    // Pass 15L: If true and run_lm_head == true (multi-slot batched prefill), computes final norm +
+    // If true and run_lm_head == true (multi-slot batched prefill), computes final norm +
     // LM head + argmax ONLY on each contiguous slot slice's tail row (`m == M - 1 || slot[m+1] != slot[m]`),
     // scattering results back into `sampled[m]` (e.g., 16 rows instead of 1,292 on C16 -> -35 ms!).
     bool lm_head_slice_tails_only = false;
     // If true, skips LM head completely for this call (non-final prefill chunks -> 0.00 ms!).
     bool skip_lm_head = false;
-    // Pass 8C/9C: If true, bypasses Cert-INT8 pruning so exact FP32 target logits remain
+    // If true, bypasses Cert-INT8 pruning so exact FP32 target logits remain
     // resident in `d_logits_local_[0..M, V_local)` for distributed block/token verify
-    // (Pass 9C: still captures/replays CUDA Graph & pre-stages Engram L1/L14 when M <= logits_buf_rows_!).
+    // (still captures/replays CUDA Graph & pre-stages Engram L1/L14 when M <= logits_buf_rows_!).
     bool keep_full_logits = false;
-    // Pass 11B: When `keep_full_logits == true` (e.g. `verify=block` / `verify=token`),
+    // When `keep_full_logits == true` (e.g. `verify=block` / `verify=token`),
     // skips redundant FP64 target Gumbel-Max argmax kernel, D2H `d_arg_scores_/d_arg_ids_`,
     // and TP4 `comm_.allreduce_argmax` round-trip while leaving `d_logits_local_` ready on device!
     bool skip_target_sample = false;
-    // Pass 15P: If true, bypasses PB-Cert-BV Stage 1 and runs full BF16 LM head directly
+    // If true, bypasses PB-Cert-BV Stage 1 and runs full BF16 LM head directly
     // (used for SAM bypass, Fork-Verify, or TokenVerify steps where full BF16 logits are needed).
     bool disable_pb_cert = false;
+    // A decode step of the only request, the same on every rank (kFwdFlagLoneRequest). DS41_TP2_ENGRAM_IN_WAIT on two nodes.
+    bool lone_request = false;
     // DS41_TP2_COLD_SHIELD, in and out: survival of the rows of a one-stream verify pass (`cold_shield::arm`). After the
     // forward `live` tells how many of them this rank kept valid. Samples and KV of the other rows are garbage.
     ds41::cold_shield::Rows cold_shield{};
@@ -2573,6 +2724,8 @@ struct PrefillDiag {
     int cublaslt_gemms = 0;         // Projections that ran in cuBLASLt (0 for chunks of <= 2,048 rows, BINV=1)
     int sp_layers = 0;              // Single-batch layers that ran sequence-parallel, Cyclic-4 included
     int c4_layers = 0;              // Of these, layers in Cyclic-4 SP (CED trapezoid)
+    int block_decoder = 0, block_local_idx = 0;
+    int block_p24b = 0, block_p24d = 0;
 
     void reset() noexcept { *this = PrefillDiag{}; }
 };
@@ -2607,7 +2760,7 @@ struct RuntimeOpProfile {
 // ============================================================================
 class Ds41Tp4Runtime {
 public:
-    Ds41Tp4Runtime() = default;
+    Ds41Tp4Runtime(); // in the library, where the types of all members are complete
     ~Ds41Tp4Runtime();
 
     Ds41Tp4Runtime(const Ds41Tp4Runtime&) = delete;
@@ -2630,6 +2783,26 @@ public:
 
     bool is_initialized() const noexcept { return initialized_; }
     bool has_dspark() const noexcept { return initialized_ && weights_ && weights_->has_dspark(); }
+    // Can sample_rows_masked() repeat a draw? With both of these switches off the dense head adds in another order than the 4-bit
+    // head, and a repeated draw could have another winner.
+    bool masked_draws_ready() const noexcept {
+        return d_masked_ && d_masked_logits_ && h_masked_ && cfg_.run_lm_head && (batch_invariant_exact_ > 0 || tc_decode_gemv_);
+    }
+    // Can gather_row_logits() bring all logits of a row to rank 0? Every rank needs exactly its own part of the head, and the
+    // AllGather of the prefill over the GPU ring (allgather_bytes_behind is there only with it). DS41_RING_DIRECT=0,
+    // DS41_RING_PREFILL_AG=0 and DS41_SP_PREFILL=0 turn it off. The way over the host can end on one rank before the ranks have voted.
+    bool row_logits_ready() const noexcept {
+        if (!masked_draws_ready() || !weights_) return false;
+        const int W = weights_->world_size();
+        return ds41::tp::head_shard_is_complete(weights_->head_weight().rows, weights_->head_vocab_offset(), weights_->rank(), W) &&
+               (W == 1 || (comm_.allgather_bytes && comm_.allgather_bytes_behind));
+    }
+    // The best tokens of row `batch_row` of the last pass, if it was asked for them (ds41::token_list::kWanted). Rank 0 only.
+    ds41::token_list::View token_lists(int batch_row) const noexcept {
+        if (batch_row < 0 || batch_row >= std::min(dspark_last_batch_m_, ds41::token_list::kMaxRows) || !(lists_wanted_ >> batch_row & 1u)) return {};
+        const int n = __builtin_popcountll(lists_wanted_), at = __builtin_popcountll(lists_wanted_ & ((uint64_t{1} << batch_row) - 1u));
+        return {h_masked_->lists + at, n, weights_->world_size()};
+    }
     bool hfd_enabled() const noexcept { return hfd_bank_ != nullptr && hfd_cfg_.enabled; }
     bool pb_cert_ready() const noexcept { return pb_cert_ready_; }
     bool pf_scratch_enabled() const noexcept { return pf_scratch_enabled_; }
@@ -2642,6 +2815,14 @@ public:
     bool cert_int8_wide_fused() const noexcept { return cert_int8_wide_fused_; }
     bool dspark_m3_allow_m16() const noexcept { return dspark_m3_allow_m16_; }
     int  dspark_c16_blk() const noexcept { return dspark_c16_blk_; }
+    // DS41_DRAFT_VOCAB: the rows of the next target pass, and the whole text of a slot after it changed without one.
+    void follow_draft_vocab(int32_t slot, const std::vector<int32_t>& tokens) noexcept {
+        if (draft_vocab_.rows > 0 && slot >= 0) draft_vocab_follow_.follow(slot, tokens.data(), tokens.size(), kv_pool_.slot_reset_epoch(slot));
+    }
+    void note_draft_vocab(const int32_t* slot_ids, const int32_t* token_ids, const int32_t* positions, int count) noexcept {
+        if (draft_vocab_.rows > 0) draft_vocab_follow_.note(slot_ids, token_ids, positions, count, [&](int slot) { return kv_pool_.slot_reset_epoch(slot); });
+    }
+    int  last_draft_vocab_rows() const noexcept { return last_draft_vocab_rows_; } // rows of this rank the last draft chose from
     int  last_dspark_body_blk() const noexcept { return last_dspark_body_blk_; }
     bool reset_hfd_slot(int32_t slot_id);
     bool prime_hfd_slot(int32_t slot_id, const int32_t* h_prompt_tokens, int32_t num_tokens);
@@ -2664,7 +2845,7 @@ public:
     bool res16_adapter_active() const noexcept { return res16_adapter_.valid(); }
     uint64_t res16_adapter_digest_u64() const noexcept { return res16_adapter_.digest_u64; }
 
-    // Pass 19E / Pass 23A: Opt-in live trace collector helpers (strictly unused unless DS41_TRACE_DUMP_PATH is set!)
+    // Opt-in live trace collector helpers (strictly unused unless DS41_TRACE_DUMP_PATH is set!)
     struct TraceTop32Query {
         int32_t draft_row  = -1;
         int32_t target_row = -1;
@@ -2720,6 +2901,13 @@ public:
             tp2_doorbell_host_,
             tp2_gpu_fault_host_) || !draft_experts_ok(nullptr);
     }
+    // One line for the log after a fault, "" without experts on the SSD. After a lost GPU fence it has the fault words only.
+    void nvme_fault_report(char* out, size_t bytes) const noexcept {
+        if (bytes != 0u) out[0] = '\0';
+        if (!nvme_offload_active_) return;
+        const uint32_t gpu_word = tp2_gpu_fault_host_ ? __atomic_load_n(tp2_gpu_fault_host_, __ATOMIC_ACQUIRE) : 0u;
+        tp2_proxy_.fault_report(gpu_word, !teardown_quarantined(), out, bytes);
+    }
     // False after a missing expert of the draft model could not be read. Drafts made since then are worthless.
     bool draft_experts_ok(std::string* err_out) const noexcept {
         if (!draft_expert_wait_.active()) return true;
@@ -2745,11 +2933,26 @@ public:
     // Stops the NVMe proxy and drops the pointers into the cluster's ring memory. Every path that closes the cluster
     // calls it first. `preserve_gpu_bufs`: the GPU state is unknown, so wake all waiters and do not wait for streams.
     void release_tp2_ring_borrows(bool preserve_gpu_bufs) noexcept;
-    // DS41_TP2_IDLE_LOAD: call it while no request runs. `next_ms`: when to call it again, 0 if it is off. False is fatal.
-    bool tp2_idle_load(uint32_t* next_ms, std::string* err_out);
+    // DS41_TP2_IDLE_LOAD: call it while no request runs. `idle_ns`: when the last work ended, on the clock of
+    // tp2::steady_now_ns(), nothing if there was none. `next_ms`: when to call it again, 0 if it is off. False is fatal.
+    bool tp2_idle_load(std::optional<uint64_t> idle_ns, uint32_t* next_ms, std::string* err_out);
+    void set_link_guard(bool enabled) noexcept { link_guard_ = enabled; }
     uint32_t tp2_resolved_avg_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
+    // Before the prefill of every engine step: whether a single request is left, and which (DS41_TP2_NEW_CHAT).
+    void tp2_set_lone_request(bool alone, uint64_t id) noexcept {
+        tp2_alone_   = alone;
+        tp2_lone_id_ = id;
+        if (!alone) tp2_new_chat_.end();
+    }
+    // After the step: passes outside of one, such as the replay of a cached prompt, start no new conversation.
+    void tp2_clear_lone_request() noexcept { tp2_alone_ = false; }
+    // Whether the other rank has to hear with a decode step that its request is the only one.
+    bool tp2_lone_decode() const noexcept { return tp2_alone_ && tp2_engram_in_wait_ != 0 && tp_policy_.sharded_engram; }
+    void tp2_end_new_chat() noexcept { tp2_new_chat_.end(); }
+    // The other rank has to know that this prompt runs alone.
+    bool tp2_tell_lone_request() const noexcept { return tp2_alone_ && (tp2_early_w13_rows_ > 0 || tp2_few_guesses_rows_ > 0 || tp2_seed_beside_rows_ > 0); }
     void tp2_set_decode_active(bool active) noexcept {
         if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;
         tp2_decode_active_flag_ = active;
@@ -2762,7 +2965,7 @@ public:
     void nvme_offload_on_step_complete(uint64_t step_id) noexcept {
         if (!nvme_offload_active_) return;
         const auto st = tp2_proxy_.stats();
-        tp2_ewma_.update(step_id, st.total_lookups, st.total_cold_misses);
+        tp2_ewma_.update(step_id, st.total_lookups, st.total_cold_misses, std::exchange(tp2_step_decoded_, false), st.history_named);
         if (step_id >= tp2_step_id_) tp2_step_id_ = step_id + 1ULL;
     }
     ds41::tp2::NvmeArbiter* tp2_nvme_arbiter() noexcept {
@@ -2770,6 +2973,17 @@ public:
     }
 #ifdef DS41_TEST_HOOKS
     void set_swa_boundary_ag_enabled(bool en) noexcept { swa_boundary_ag_enabled_ = en; }
+    // Last 128 rows of the last prefill for the draft model: [128, taps, 5120].
+    const __nv_bfloat16* dspark_seed_rows() const noexcept { return d_dspark_seed_taps_; }
+    // Weights without a draft model have no buffer for these rows. With one the prefill writes them, and nothing reads them.
+    bool keep_dspark_seed_rows() noexcept {
+        if (d_dspark_seed_taps_ != nullptr) return true;
+        const size_t bytes = static_cast<size_t>(kSwaWindow) * static_cast<size_t>(dspark_num_taps_) * kHiddenSize * sizeof(__nv_bfloat16);
+        return cudaMalloc(reinterpret_cast<void**>(&d_dspark_seed_taps_), bytes) == cudaSuccess &&
+               cudaMemset(d_dspark_seed_taps_, 0, bytes) == cudaSuccess;
+    }
+    const uint8_t* l20_ckpt_data() const noexcept { return d_l20_ckpt_; }
+    ds41::l20_ckpt::Store& l20_ckpt_store() noexcept { return l20_store_; }
 #endif
     const ds41::paired_32k::Paired32kDiag& paired_32k_diag() const noexcept { return paired_32k_diag_; }
     void reset_paired_32k_diag() noexcept { paired_32k_diag_.reset(); }
@@ -2852,74 +3066,6 @@ public:
         } else {
             pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
         }
-    }
-
-    // Constrained JSON-schema decoding: allocate/upload/confirm one-shot per-row vocabulary
-    // bitmasks synchronously BEFORE vote_all_ranks so every TP4 rank agrees on both allocation
-    // and GPU upload completion prior to entering any subsequent forward/sample collective.
-    // Non-throwing (`noexcept`) and zero host copies so OOM can never bypass the lockstep vote.
-    void clear_pending_grammar_masks() noexcept {
-        pending_grammar_active_ = false;
-        staged_grammar_rows_    = 0;
-        staged_grammar_words_   = 0u;
-    }
-
-    bool stage_and_upload_grammar_masks(
-        const ds41::grammar::StagedGrammarMasks* staged
-    ) noexcept {
-        clear_pending_grammar_masks();
-        if (!staged || staged->num_rows <= 0 || staged->v_words == 0u || !staged->any_active()) {
-            return true;
-        }
-        if (!initialized_ || teardown_quarantined()) {
-            return false;
-        }
-        const size_t need_masks =
-            static_cast<size_t>(staged->num_rows) * static_cast<size_t>(staged->v_words);
-        if (staged->masks.size() < need_masks ||
-            staged->row_active.size() < static_cast<size_t>(staged->num_rows)) {
-            return false;
-        }
-        if (!ensure_grammar_mask_scratch(staged->num_rows, staged->v_words)) {
-            return false;
-        }
-        const size_t mask_bytes = need_masks * sizeof(uint32_t);
-        const size_t flag_bytes = static_cast<size_t>(staged->num_rows) * sizeof(uint8_t);
-        std::memcpy(h_grammar_masks_stage_.get(), staged->masks.data(), mask_bytes);
-        std::memcpy(h_grammar_row_active_stage_.get(), staged->row_active.data(), flag_bytes);
-        bool any_submitted = false;
-        bool ok = true;
-        if (cudaMemcpyAsync(d_grammar_masks_, h_grammar_masks_stage_.get(),
-                            mask_bytes, cudaMemcpyHostToDevice, stream_) == cudaSuccess) {
-            any_submitted = true;
-        } else {
-            ok = false;
-        }
-        if (ok) {
-            if (cudaMemcpyAsync(d_grammar_row_active_, h_grammar_row_active_stage_.get(),
-                                flag_bytes, cudaMemcpyHostToDevice, stream_) == cudaSuccess) {
-                any_submitted = true;
-            } else {
-                ok = false;
-            }
-        }
-        if (any_submitted && cudaStreamSynchronize(stream_) != cudaSuccess) {
-            ok = false;
-            mark_teardown_quarantined();
-            // Retain participating host DMA staging buffers in process quarantine when GPU fence is lost.
-            (void)h_grammar_masks_stage_.release();
-            (void)h_grammar_row_active_stage_.release();
-            h_grammar_masks_stage_cap_ = 0u;
-            h_grammar_flags_stage_cap_ = 0u;
-        }
-        if (!ok) {
-            clear_pending_grammar_masks();
-            return false;
-        }
-        staged_grammar_rows_    = staged->num_rows;
-        staged_grammar_words_   = staged->v_words;
-        pending_grammar_active_ = true;
-        return true;
     }
 
     // Full 40-layer forward pass for both prefill (M = 1..4096) and decode (M = 1..64).
@@ -3053,7 +3199,7 @@ public:
         bool defer_to_draft_prologue = false
     );
 
-    // Pass 17H.5: Defer batched-prefill DSpark SWA window commit off the TTFT critical path
+    // Defer batched-prefill DSpark SWA window commit off the TTFT critical path
     // into decode step 1 (`flush_pending_dspark_seed`) while `d_batch_taps_` remains untouched!
     bool defer_dspark_window_from_batch(
         const int32_t* slot_ids,
@@ -3133,7 +3279,7 @@ public:
                             double coupling, int32_t* tokens, float* conf, bool& reused,
                             std::string* err_out);
 
-    // Pass 16J Target 1: Incremental draft-depth Engram L1 GPU->CPU mailbox
+    // Target 1: Incremental draft-depth Engram L1 GPU->CPU mailbox
     const ds41::engram_dpf::DsparkStreamMailbox* dspark_stream_mailbox() const noexcept {
         return h_dspark_stream_mb_;
     }
@@ -3247,7 +3393,7 @@ public:
     void debug_invalidate_dspark_graphs() noexcept { invalidate_dspark_full_graphs(); }
     const ds41::early_work::Stats& early_work_stats() const noexcept { return early_stats_; }
 
-    // Pass 28A: Zero-extra-layer Multi-Token Y-Tree Fork Continuation (`L_cont in 1..2`, `B == 1`).
+    // Zero-extra-layer Multi-Token Y-Tree Fork Continuation (`L_cont in 1..2`, `B == 1`).
     // Reuses the ALREADY-COMPUTED `d_logits_local_` (`base_logits[fork_depth + 1 .. fork_depth + num_cont]`)
     // from the immediately preceding `draft_dspark_block` call (ZERO extra `mtp.0..2` layers, ZERO extra
     // LM-head GEMM, ZERO extra CUDA graph variants!). Must be called in lockstep across all TP4 ranks!
@@ -3274,7 +3420,7 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Pass 15G (audit P1-4): Stage calibrated `(base_scale, mk_scale)` into the 8-byte device POD
+    // (audit P1-4): Stage calibrated `(base_scale, mk_scale)` into the 8-byte device POD
     // (`d_proposal_scales_`), skipping H2D when unchanged and using 0 extra CUDA graph variants!
     bool set_proposal_scales(
         float base_scale,
@@ -3283,7 +3429,7 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Pass 19C: Stage per-slot 5x4 natural `(c_B, c_M)[j][H]` tables + optional
+    // Stage per-slot 5x4 natural `(c_B, c_M)[j][H]` tables + optional
     // request-local GPU suffix tables for causal multi-depth `q_mix` (`j = 0..K-1`).
     // Uses 0 extra CUDA graph variants as table entries adapt online!
     bool set_p19c_draft_state(
@@ -3296,7 +3442,7 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Pass 19C: Retrieve per-depth `(d_j, sam_kind, sam_tok, sam_alpha, r_sam, h_bucket)`
+    // Retrieve per-depth `(d_j, sam_kind, sam_tok, sam_alpha, r_sam, h_bucket)`
     // from the most recent `draft_dspark_block` call (slot-major `[B * K]`).
     bool get_last_p19c_step_out(
         int B,
@@ -3304,7 +3450,7 @@ public:
         ds41::propcal_p19c::DsparkP19cStepOut* out_steps
     ) const noexcept;
 
-    // Pass 25B: Stage strictly per-request (`BINV=1`) OCO logit inverse temperatures,
+    // Stage strictly per-request (`BINV=1`) OCO logit inverse temperatures,
     // continuous `SAM/TAGE` soft-prior tables, and per-slot `HfdThinkGuard` masks
     // for the upcoming `draft_dspark_block` call (0 extra RoCE hops, 0 extra graph variants!).
     bool set_p25b_draft_state(
@@ -3320,7 +3466,7 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Pass 15R: Configure Exact Shared-Gumbel Top-8 Draft Switcher (`DS41_GSAMPLE_TOP8`).
+    // Configure Exact Shared-Gumbel Top-8 Draft Switcher (`DS41_GSAMPLE_TOP8`).
     // Hard-guarded: `gumbel_top8_active()` is strictly false unless `verify_mode == SpecVerifyMode::Gumbel`.
     void set_gumbel_top8_config(
         const ds41::gumbel_top8::Top8SwitchConfig& cfg,
@@ -3340,9 +3486,9 @@ public:
         return (spec_verify_mode_ == ds41::bverify::SpecVerifyMode::Gumbel) && gumbel_top8_cfg_.enabled;
     }
 
-    // Pass 15R/15S/16N: Zero-extra-hop Fork metadata (up to #2 & #3 candidates) from the most recent
+    // Zero-extra-hop Fork metadata (up to #2 & #3 candidates) from the most recent
     // `draft_dspark_block` call when `gumbel_top8_active()` was used (slot 0, bit-identical across all 4 TP ranks).
-    // Pass 15S Wave 1 / 16G / 16N: Under T > 0, `out_p1`/`out_p2`/`out_p3` carry calibrated posteriors
+    // Wave 1 / 16G / 16N: Under T > 0, `out_p1`/`out_p2`/`out_p3` carry calibrated posteriors
     // `(pi_primary, pi_alt, pi_alt2)` and `*out_is_gumbel_posterior` is set to true; under T <= 0, exact full-129K probs.
     bool get_last_draft_top8_fork(
         int K,
@@ -3355,7 +3501,7 @@ public:
         double* out_p3 = nullptr
     ) const noexcept;
 
-    // Pass 15S Wave 1: Per-slot Gumbel-realized `pi_primary(b, 0..K-1)` for Clairvoyant C2..C16 PB-B18!
+    // Wave 1: Per-slot Gumbel-realized `pi_primary(b, 0..K-1)` for Clairvoyant C2..C16 PB-B18!
     bool get_last_draft_top16_pi1(
         int b,
         int K,
@@ -3363,7 +3509,7 @@ public:
         bool* out_is_gumbel_pi = nullptr
     ) const noexcept;
 
-    // Pass 19D: Zero-extra-sync Top-16/32 sparse support per depth from the most recent
+    // Zero-extra-sync Top-16/32 sparse support per depth from the most recent
     // `draft_dspark_block` call (`B == 1`, `save_draft_logits == true`, BlockVerify mode).
     // Replaces slow `extract_dspark_top2_for_fork` host syncs completely!
     struct DraftSparseSupportRow {
@@ -3380,7 +3526,7 @@ public:
         DraftSparseSupportRow* out_rows
     ) const noexcept;
 
-    // Pass 19A: Exact distributed FP64 DSpark probability query r_j(tok) from saved `d_draft_logits_local_`
+    // Exact distributed FP64 DSpark probability query r_j(tok) from saved `d_draft_logits_local_`
     // (0-ULP batch-invariant across W=1..4; fixes hardcoded q_dspark_s=0.0 in optimal_alpha!).
     bool eval_dspark_token_probs_distributed(
         const int32_t* draft_rows,
@@ -3490,7 +3636,7 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Pass 27A: Zero-sync pinned host readout of representative MoE layer router top-6 expert IDs
+    // Zero-sync pinned host readout of representative MoE layer router top-6 expert IDs
     // from the most recent decode `forward_tokens` call on Rank 0 (`M <= kMaxTetrisM`, 3 KiB piggyback D2H).
     bool get_last_tetris_row_eids(
         int row_idx,
@@ -3520,7 +3666,7 @@ public:
         return true;
     }
 
-    // Pass 19A: Zero-overhead PB-Cert-BV per-step telemetry (sampled by engine when DS41_PROFILE_STEP=1)
+    // Zero-overhead PB-Cert-BV per-step telemetry (sampled by engine when DS41_PROFILE_STEP=1)
     struct PbCertStepTelemetry {
         uint64_t pb_cert_rows     = 0u;
         uint64_t pb_fallback_rows = 0u;
@@ -3529,7 +3675,7 @@ public:
     const PbCertStepTelemetry& last_pb_cert_telemetry() const noexcept { return last_pb_cert_tel_; }
     void clear_last_pb_cert_telemetry() noexcept { last_pb_cert_tel_ = PbCertStepTelemetry{}; }
 
-    // Pass 15G: Extract exact distributed global Top-2 (primary + without-replacement Plackett-Luce
+    // Extract exact distributed global Top-2 (primary + without-replacement Plackett-Luce
     // sibling + strictly causal p_top1/p_top2) from saved `d_draft_logits_local_[0..K-1]` for B == 1!
     bool extract_dspark_top2_for_fork(
         int K,
@@ -3543,7 +3689,7 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Pass 15G: Copy target `[0..K+1, V]` and draft `[0..K-1, V]` logits to host for exact FP64
+    // Copy target `[0..K+1, V]` and draft `[0..K-1, V]` logits to host for exact FP64
     // `verify_selective_fork_exact_fp64` (used on W == 1 stochastic T > 0 fork verification).
     bool copy_fork_logits_to_host_w1(
         int K,
@@ -3554,26 +3700,26 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Pass 8C: Distributed Exact Token/Block Verification (Sun et al. 2024 / Leviathan et al. 2023)
+    // Distributed Exact Token/Block Verification (Sun et al. 2024 / Leviathan et al. 2023)
     // Uses saved sharded `d_draft_logits_local_` + target `d_logits_local_` with ZERO full-vocab AllGather!
     struct BlockVerifySlotReq {
-        int32_t  slot_id           = -1;   // Pass 15P: slot ID for zero-sync HFD-1214 online KD update (-1 when HFD bypassed)
+        int32_t  slot_id           = -1;   // slot ID for zero-sync HFD-1214 online KD update (-1 when HFD bypassed)
         int32_t  kv_slot_id        = -1;   // Physical slot ID for KV fault attribution (preserved even when HFD bypassed)
         int32_t  draft_row_offset  = 0;    // base row in `d_draft_logits_local_`
         int32_t  verify_row_offset = 0;    // base row in `d_logits_local_`
         int32_t  k_slot            = 0;    // drafted tokens in [1..kMaxSpecK]
-        int32_t  fork_sib_row      = -1;   // Pass 15J/19D: optional sibling 0 target row in `d_logits_local_` (<0 => none)
-        int32_t  fork_sib_row2     = -1;   // Pass 19D: optional sibling 1 target row for conditional F=2 (<0 => none)
+        int32_t  fork_sib_row      = -1;   // optional sibling 0 target row in `d_logits_local_` (<0 => none)
+        int32_t  fork_sib_row2     = -1;   // optional sibling 1 target row for conditional F=2 (<0 => none)
         int32_t  fork_sib_slot     = -1;   // Physical fork slot ID for sibling 0 KV fault attribution (<0 => none)
         int32_t  fork_sib_slot2    = -1;   // Physical fork slot ID for sibling 1 KV fault attribution (<0 => none)
-        int32_t  fork_depth        = -1;   // Pass 15J/19D: optional fork depth j* in [0..k_slot-1] (<0 => none)
-        int32_t  fork_alt_tok      = -1;   // Pass 15J/19D: optional sibling 0 token ID at j* (<0 => none)
+        int32_t  fork_depth        = -1;   // optional fork depth j* in [0..k_slot-1] (<0 => none)
+        int32_t  fork_alt_tok      = -1;   // optional sibling 0 token ID at j* (<0 => none)
         uint64_t seed              = 0;    // per-step independent Philox seed
         uint64_t base_pos          = 0;    // sequence position of first drafted token X_0
         float    target_temp       = 1.0f; // target temperature T > 0
-        double   draft_temp        = 1.0;  // effective draft temperature T * gcouple > 0 (Pass 14D audit P0-5 FP64 exact)
+        double   draft_temp        = 1.0;  // effective draft temperature T * gcouple > 0 (audit P0-5 FP64 exact)
         int32_t  draft_tokens[kMaxSpecK]{};
-        // Pass 15M: Per-depth Stochastic SAM proposal spec (100% lossless TVD = 0):
+        // Per-depth Stochastic SAM proposal spec (100% lossless TVD = 0):
         //   sam_kind[j]: 0 = PureNeural, 1 = Mixture ((1-alpha)*q_DSpark + alpha*1[v==sam_tok]), 2 = PointMass (1[v==sam_tok])
         uint8_t  sam_kind[kMaxSpecK]{};
         int32_t  sam_tok[kMaxSpecK]{};
@@ -3583,12 +3729,12 @@ public:
     struct BlockVerifySlotOut {
         int32_t accepted_drafts     = 0;  // a in [0..k_slot]
         int32_t final_token         = -1; // exact Y_a (residual if a < k_slot, bonus if a == k_slot, or sparse-OT emitted token)
-        int32_t fork_sib_bonus_tok  = -1; // Pass 15J/19D: exact target bonus token for Row `fork_sib_row` (<0 if unused)
-        int32_t fork_sib_bonus_tok2 = -1; // Pass 19D: exact target bonus token for Row `fork_sib_row2` (<0 if unused)
+        int32_t fork_sib_bonus_tok  = -1; // exact target bonus token for Row `fork_sib_row` (<0 if unused)
+        int32_t fork_sib_bonus_tok2 = -1; // exact target bonus token for Row `fork_sib_row2` (<0 if unused)
         int32_t fork_took_sib_idx   = -1; // Pass 19D: -1 none, 0 sib1 accepted, 1 sib2 accepted (ZERO Round-3!)
-        double  w[kMaxSpecK + 1]{};       // Pass 12H: exact Sun et al. w[0..k_slot] (Block mode)
-        double  residual_mass[kMaxSpecK]{}; // Pass 12H: exact S[0..k_slot-1] (Block mode)
-        // Pass 19C: Exact 10-scalar analytical moments piggybacked on Round-2 (0 extra RoCE hops!)
+        double  w[kMaxSpecK + 1]{};       // exact Sun et al. w[0..k_slot] (Block mode)
+        double  residual_mass[kMaxSpecK]{}; // exact S[0..k_slot-1] (Block mode)
+        // Exact 10-scalar analytical moments piggybacked on Round-2 (0 extra RoCE hops!)
         ds41::propcal_p19c::PropCalMomentsShard propcal_moments[kMaxSpecK]{};
         double  sam_target_prob[kMaxSpecK]{};
         uint8_t has_propcal_moments[kMaxSpecK]{};
@@ -3604,7 +3750,7 @@ public:
         const ds41::ot_fork::SparseForkSupport* sparse_fork = nullptr
     );
 
-    // Pass 8A: Ensure per-row symmetric INT8 LM head is ready for DSpark proposal drafting.
+    // Ensure per-row symmetric INT8 LM head is ready for DSpark proposal drafting.
     // Reuses `weights_->cert_int8_head()` with ZERO extra VRAM when already attached;
     // otherwise builds an owned compact INT8 copy from BF16 `head.weight` once on GPU. If the drafter has dropped the
     // raw table since, this brings back the same bytes, from Packed7 or from `head.weight`.
@@ -3619,12 +3765,14 @@ public:
     // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, in parts above DS41_LMHEAD_G16_MAX_M rows. exchange:
     // thresholds of all four ranks, once per part, only where the ranks run the ring argmax for the same rows.
     bool run_lmhead_g16(int M, bool exchange, std::string* err_out);
+    template <class Pass> void bind_lmhead_g16(Pass& p, int m0, int rows) const;
+    bool queue_token_lists(const ds41::SampleParams* sample_params, int M, std::string* err_out);
     const CertInt8HeadView* active_dspark_int8_head() const noexcept;
-    // Pass 9C / 15S: Build per-group-32 symmetric INT4 DSpark proposal head (~88 MB) from INT8 head (all M >= 1!).
+    // Build per-group-32 symmetric INT4 DSpark proposal head (~88 MB) from INT8 head (all M >= 1!).
     bool ensure_dspark_int4_head(std::string* err_out = nullptr);
-    // Pass 15S: Ensure tiny scratch buffers for L2-resident Rank-256 INT8 SVD drafter head.
+    // Ensure tiny scratch buffers for L2-resident Rank-256 INT8 SVD drafter head.
     bool ensure_dspark_svd_scratch(int min_rows, int rank_svd, int rescore_k, std::string* err_out = nullptr);
-    // Pass 20A: DSpark Diet — L2-resident INT8 Markov-256 head, 1-AllGather shortlist scratch,
+    // DSpark Diet — L2-resident INT8 Markov-256 head, 1-AllGather shortlist scratch,
     // and on-load Blackwell MXFP4 quantization of DSpark's own 3-layer body dense weights + main_proj.
     bool ensure_dspark_mk_int8_head(const DenseTensorView& eff_mk_head, int V_local, int vocab_off,
                                     std::string* err_out = nullptr);
@@ -3656,7 +3804,7 @@ public:
     // Mutable accessor for persistent slot taps (useful for standalone EAGLE-3 tests)
     __nv_bfloat16* d_slot_taps_mut() noexcept { return d_slot_taps_; }
 
-    // Pass 5C Task D / Pass 17H.2: Exact 0-ULP Parked-Slot Prefix Reuse helpers
+    // Task D / Exact 0-ULP Parked-Slot Prefix Reuse helpers
     // When `resident_in_place == true`, records `(slot_id, reset_epoch, seq_len, comp_len)`
     // metadata ONLY (0 bytes D2H, 0 cudaStreamSynchronize!) after flushing pending seeds.
     bool checkpoint_slot_state(
@@ -3682,8 +3830,16 @@ public:
     bool restore_slot_state(
         int slot_id,
         const SlotStateCheckpoint& snap,
-        std::string* err_out = nullptr
+        std::string* err_out = nullptr,
+        int32_t pre_think_seq_len = 0
     );
+    bool pre_think_ckpt_enabled() const noexcept { return pre_think_ckpt_enabled_; }
+    void set_pre_think_ckpt_enabled(bool enabled) noexcept { pre_think_ckpt_enabled_ = enabled; }
+    // DS41_FOLLOWUP_SHARED: in a pass split over the ranks, each chat runs the search over its cached keys that it runs alone.
+    void set_followup_shared(bool on) noexcept { followup_shared_ = on; }
+    uint64_t pre_think_ckpt_startup_tag() const noexcept {
+        return ds41::pre_think_ckpt::startup_tag(pre_think_ckpt_enabled_);
+    }
     // DS41_PREFIX_RESUME: keep compressed KV [0, keep_len), zero the SWA rings and
     // 2:1 carries, set seq_len = replay_start and arm the [replay_start, keep_len)
     // write redirect for the first replay chunk (see include/ds41_prefix_resume.hpp).
@@ -3705,6 +3861,8 @@ public:
     // `child_slot` was given the first hit_len tokens of `donor_slot` by other means.
     void l20_ckpt_inherit(int child_slot, int donor_slot, int hit_len);
     bool l20_ckpt_active() const noexcept { return l20_store_.ready(); }
+    // Parts of DS41_SHORT_PREFILL that all ranks agreed on.
+    int short_prefill_parts() const noexcept { return short_prefill_mask_; }
     uint64_t l20_ckpt_startup_tag() const noexcept;
     const ds41::l20_ckpt::Store& l20_ckpt_store() const noexcept { return l20_store_; }
     // One host collective: every rank contributes local_ok. Returns false only if the transport
@@ -3720,15 +3878,39 @@ public:
     bool agree_cold_shield(ds41::cold_shield::Rows& shield);
     // Numerical quarantine: this rank saw NaN/Inf in a KV latent it stored for the slot. Rank-local,
     // valid after a stream sync, holds until the slot is reset.
+    int fault_slot_cap() const noexcept {
+        return router_guard::fault_slot_cap(h_fault_sink_ext_);
+    }
+    uint32_t* fault_slot_arr() const noexcept {
+        return router_guard::fault_slot_arr(h_fault_sink_, h_fault_sink_ext_);
+    }
+    uint32_t* fault_slot_pos_arr() const noexcept {
+        return router_guard::fault_slot_pos_arr(h_fault_sink_, h_fault_sink_ext_);
+    }
+    uint32_t* fault_slot_cleared_arr() const noexcept {
+        return router_guard::fault_slot_cleared_arr(h_fault_sink_, h_fault_sink_ext_);
+    }
+    uint32_t* slot_cleared_seq_ptr() noexcept {
+        return h_fault_sink_ext_ ? slot_cleared_seq_ext_.data() : slot_cleared_seq_;
+    }
+    const uint32_t* slot_cleared_seq_ptr() const noexcept {
+        return h_fault_sink_ext_ ? slot_cleared_seq_ext_.data() : slot_cleared_seq_;
+    }
+    uint32_t* slot_logged_seq_ptr() noexcept {
+        return h_fault_sink_ext_ ? slot_logged_seq_ext_.data() : slot_logged_seq_;
+    }
+    uint32_t slot_cleared_seq_at(int slot_id) const noexcept {
+        if (slot_id < 0 || slot_id >= fault_slot_cap()) return 0u;
+        return __atomic_load_n(slot_cleared_seq_ptr() + slot_id, __ATOMIC_ACQUIRE);
+    }
+    void record_host_slot_fault(int slot_id) noexcept {
+        router_guard::record_host_slot_fault(h_fault_sink_, h_fault_sink_ext_, fault_seq_, slot_id);
+    }
     bool slot_state_faulted(int slot_id) const noexcept {
-        return h_fault_sink_ != nullptr && slot_id >= 0 && slot_id < kMaxSlots &&
-               __atomic_load_n(h_fault_sink_->slot_fault + slot_id, __ATOMIC_ACQUIRE) >
-                   __atomic_load_n(slot_cleared_seq_ + slot_id, __ATOMIC_ACQUIRE);
+        return router_guard::slot_faulted(h_fault_sink_, h_fault_sink_ext_, slot_cleared_seq_ptr(), slot_id);
     }
     bool slot_state_faulted_at(int slot_id, int32_t pos) const noexcept {
-        if (!slot_state_faulted(slot_id)) return false;
-        const uint32_t fpos = __atomic_load_n(h_fault_sink_->slot_fault_pos + slot_id, __ATOMIC_ACQUIRE);
-        return pos < 0 || fpos <= static_cast<uint32_t>(pos);
+        return router_guard::slot_faulted_at(h_fault_sink_, h_fault_sink_ext_, slot_cleared_seq_ptr(), slot_id, pos);
     }
     bool last_row_faulted(int row) const noexcept {
         return h_row_fault_ != nullptr && row >= 0 && row < cfg_.max_batch_tokens &&
@@ -3737,9 +3919,9 @@ public:
     // Clear a speculative KV fault only if its earliest bad position was rolled back (>= new_len);
     // sticky faults at committed positions (< new_len) are preserved.
     void clear_rolled_back_slot_fault(int slot_id, int32_t new_len) noexcept {
-        if (h_fault_sink_ == nullptr || slot_id < 0 || slot_id >= kMaxSlots || new_len < 0) return;
-        if (!slot_state_faulted(slot_id)) return;
-        const uint32_t fpos = __atomic_load_n(h_fault_sink_->slot_fault_pos + slot_id, __ATOMIC_ACQUIRE);
+        if (new_len < 0 || !slot_state_faulted(slot_id)) return;
+        const uint32_t* const pos_arr = fault_slot_pos_arr();
+        const uint32_t fpos = __atomic_load_n(pos_arr + slot_id, __ATOMIC_ACQUIRE);
         if (fpos >= static_cast<uint32_t>(new_len)) {
             clear_slot_state_fault(slot_id);
         }
@@ -3778,6 +3960,20 @@ public:
         TokenSampleOutput* out_toks,
         std::string* err_out = nullptr
     );
+    // Draws rows of the last pass, or the last token of a slot, again under a grammar mask. Every rank calls it with the same
+    // rows. Norm, dense head, noise and tie rule are those of a masked draw inside the pass, so the token and its score are too.
+    // Changes no state of the slots, the drafter or the pass. `masks`: vocab_words(kVocabSize) words per row.
+    bool sample_rows_masked(
+        const ds41::grammar::MaskedRow* rows,
+        int n,
+        const uint32_t* masks,
+        TokenSampleOutput* out,
+        std::string* err_out = nullptr,
+        bool* fault_witness = nullptr
+    );
+    // The same logits of such rows, for a draw on the CPU (grammar::FilteredRedraw). Every rank calls it with the same rows.
+    // `out` on rank 0: [n, kVocabSize], valid until the next call.
+    bool gather_row_logits(const ds41::grammar::MaskedRow* rows, int n, const float** out, std::string* err_out = nullptr);
 
     // Opt-in Weightless GLP (GGUF Layer Projection) runtime steering (OFF by default, 0 extra VRAM when OFF or alpha == 0).
     // Invalidates cached decode graphs on change; supports both `residual_stream_post_layer` (v1/v2/v3)
@@ -3883,7 +4079,7 @@ public:
     uint64_t glp_cache_namespace_id() const noexcept { return glp_cache_namespace_id_; }
     size_t glp_device_bytes() const noexcept { return glp_device_bytes_; }
 
-    // Pass 6A/12A: Single-Graph / 3-Segment Overlapped Engram Decode Capture controls
+    // Single-Graph / 3-Segment Overlapped Engram Decode Capture controls
     // DS41_PREFILL_SLICE: while a hook is set, the next prefill forward calls `yield(L)` before every
     // encoder layer L whose bit is set in `*cuts`. At that point all streams are drained and the live
     // scratch is parked, so `yield` may run decode, draft and slot commands for OTHER slots on this
@@ -3930,6 +4126,7 @@ public:
 
     void invalidate_decode_graphs() noexcept;
     bool cuda_graph_enabled() const noexcept { return cuda_graph_enabled_; }
+    std::vector<ds41::SmallSwitch> small_switches() const; // those of the runtime, as the ranks agreed on them
     bool graph_engram_split_enabled() const noexcept { return graph_engram_split_enabled_; }
     void set_graph_engram_split_enabled(bool enabled) noexcept { graph_engram_split_enabled_ = enabled; }
     DecodeGraphCacheStats decode_graph_stats() const noexcept;
@@ -4265,6 +4462,12 @@ private:
     // DS41_TP3_QTAIL_HEADS: what rank 2 reads of `wq_b` after the slice in wq_b_slice_span. Empty elsewhere.
     l2pf_windows::Span qtail_rest_span(const LayerWeights& lw, int M) const;
     l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
+    // The matrix that the router of this layer reads first on this rank. `rank2_routes`: ds41::tp3_rank2::router_pass().
+    l2pf_windows::Span router_gate_span(const LayerWeights& lw, int M, bool rank2_routes) const;
+    // `behind`: an event on stream_ to start behind, or null for the end of stream_ now. `unless`: a count in device memory,
+    // the kernel loads nothing if it is not 0 then.
+    bool launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind = nullptr,
+                         const int32_t* unless = nullptr);
     l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
         int layer_id,
@@ -4367,7 +4570,9 @@ private:
     bool start_l1_gap_prefetch(std::string* err_out);
     bool start_seam_prefetch(std::string* err_out);
     bool early_l14_active(int M, bool split_graph) const noexcept;
-    bool run_engram_l14_early(int M, std::string* err_out);
+    bool run_engram_l14_early(int M, bool in_wait, uint32_t before, std::string* err_out);
+    bool run_engram_l1_early(int M, std::string* err_out);
+    template <class F> int wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept;
     bool run_seed_stage_body(int M, std::string* err_out);
     bool stage_dspark_seed(const int32_t* positions, int M, std::string* err_out);
     bool commit_staged_seed(const int32_t* slots, const int32_t* rows, const int32_t* positions, int count,
@@ -4406,7 +4611,7 @@ private:
     void invalidate_dspark_body_graphs() noexcept;
     void invalidate_dspark_full_graphs() noexcept;
 
-    // Pass 15M: Encoder-only (L0..L19) CQSP-64 full-64-head weight replication & gating
+    // Encoder-only (L0..L19) CQSP-64 full-64-head weight replication & gating
     struct EncCqsp64LayerWeights {
         Fp8WeightView   wq_b{};      // [32768, 1280]
         Fp8WeightView   wo_a{};      // [8192, 4096]
@@ -4479,15 +4684,19 @@ private:
     ds41::tp::NvmeOffloadSpec nvme_spec() const noexcept { return ds41::tp::NvmeOffloadSpec::for_world(weights_->world_size()); }
     ForwardConfig           cfg_{};
     Tp4CommHooks            comm_{};
+    uint64_t                graph_folds_ = 0;     // decode steps below position 32 with the graphs of long positions
+    uint64_t                tp2_wave_resets_ = 0; // expert waves whose counters the tile splitter cleared
     EngramRuntimeProvider   engram_{};
     Ds41KvPool              kv_pool_;
     cudaStream_t            stream_ = nullptr;
     cudaStream_t            s_aux_ = nullptr;
     cudaEvent_t             ev_moe_in_ready_ = nullptr;
-    cudaEvent_t             ev_dspark_mhc_start_ = nullptr; // Pass 17F.1: mHC-behind-AR start sync
-    cudaEvent_t             ev_dspark_mhc_done_  = nullptr; // Pass 17F.1: mHC-behind-AR completion sync
+    cudaEvent_t             ev_dspark_mhc_start_ = nullptr; // mHC-behind-AR start sync
+    cudaEvent_t             ev_dspark_mhc_done_  = nullptr; // mHC-behind-AR completion sync
     cudaEvent_t             ev_shared_done_ = nullptr;
     cudaEvent_t             ev_l2pf_trigger_ = nullptr;
+    cudaEvent_t             ev_gap_l2pf_     = nullptr; // DS41_GAP_L2PF: the end of the resident experts
+    unsigned                gap_l2pf_        = 0u;      // its parts that are on
     cudaEvent_t             ev_aux_idle_ = nullptr;
     // Lazily allocated on first prefill_slice_point() so C=1 and disabled slicing create 0 events.
     cudaEvent_t             ev_slice_join_comm_    = nullptr; // A13: pre-park event join for comm_stream_
@@ -4567,6 +4776,7 @@ private:
     uint8_t*                d_early_act_fp8_ = nullptr; // [16, 6144]
     uint8_t*                d_early_act_sc_ = nullptr;  // [16, 192]
     __nv_bfloat16*          d_engram_kv_l14_ = nullptr; // [16, 25600]
+    __nv_bfloat16*          d_engram_kv_l1_ = nullptr;  // the same for layer 1, only with DS41_TP2_ENGRAM_IN_WAIT=2
     __nv_bfloat16*          d_seed_stage_ = nullptr;    // [3, 64, 512]
     __nv_bfloat16*          h_early_tx_ = nullptr;      // pinned [16, 6400]
     __nv_bfloat16*          h_early_rx_ = nullptr;      // pinned [4, 16, 6400]
@@ -4642,11 +4852,12 @@ private:
     float*         d_hc_post_   = nullptr; // [max_M, 4]
     float*         d_hc_comb_   = nullptr; // [max_M, 16]
     float*         d_mhc_rsqrt_ = nullptr; // [max_M] rsqrt(h4_a)
-    float*         d_mhc_rsqrt_b_ = nullptr; // [max_M] Pass 17B: independent rsqrt(h4_b)
-    float*         d_mhc_split_scratch_ = nullptr; // 512 KiB Pass 17B: dedicated [128, 24, 40] FP32 split scratch
-    uint32_t*      d_mhc_arrive_ctr_ = nullptr; // 128 B Pass 17B: cache-line-aligned self-resetting arrive counter
-    bool           mhc_onthefly_fp32_ = true; // Pass 17B: DS41_MHC_ONTHEFLY_FP32 (default 1)
-    bool           mhc_behind_ar_     = true; // Pass 17B: DS41_MHC_BEHIND_AR (default 1)
+    float*         d_mhc_rsqrt_b_ = nullptr; // [max_M] independent rsqrt(h4_b)
+    float*         d_mhc_split_scratch_ = nullptr; // 512 KiB dedicated [128, 24, 40] FP32 split scratch
+    uint32_t*      d_mhc_arrive_ctr_ = nullptr; // 128 B cache-line-aligned self-resetting arrive counter
+    bool           mhc_onthefly_fp32_ = true; // DS41_MHC_ONTHEFLY_FP32 (default 1)
+    bool           mhc_behind_ar_     = true; // DS41_MHC_BEHIND_AR (default 1)
+    int            prefill_mhc_rows_  = 0;    // DS41_PREFILL_MHC_ROWS, agreed at prewarm
     // DS41_MHC_SIDE_STREAM (default 1). `mhc_core_fork_task_` is the attention
     // task waiting for its fork at the attention core (modes 1, 2); it only ever
     // points at a task on the stack of the running `forward_single_layer_impl`.
@@ -4703,27 +4914,27 @@ private:
     bool           lmhead_int8_refused_        = false; // no memory for the INT8 table behind g16: dense head above its rows
     bool           prefill_superbatch_enabled_ = true;  // DS41_PREFILL_SUPERBATCH (startup snapshot)
     uint64_t       cublaslt_startup_tag_    = 0ULL;  // Frozen cuBLASLt availability/version/row-split tag
-    double*        d_mhc_sq_part_ = nullptr; // [16 * 8] Pass 9C: 4-CTA per-token sum_sq partials
-    float*         d_mhc_inv_rms_ = nullptr; // [16] Pass 9C: 4-CTA broadcast inv_rms
-    uint32_t*      d_mhc_barrier_ = nullptr; // [32] Pass 9C: [0..15]=arrive_ctr, [16..31]=epoch
-    __nv_bfloat16* d_mhc_x_raw_tmp_ = nullptr; // [8, 5120] Pass 13A: 48-CTA 2-phase mHC L2-hot scratch
-    double*        d_mhc_sq_h4_8_   = nullptr; // [8, 8]    Pass 13A: 48-CTA 2-phase mHC sum_sq_h4 partials
-    double*        d_mhc_sq_x_8_    = nullptr; // [8, 8]    Pass 13A: 48-CTA 2-phase mHC sum_sq_x partials
-    void*          d_pdl_epilogue_scratch_ = nullptr; // Pass 15C/20C: 31,872 B self-resetting PdlEpilogueScratch (multi-CTA kernels, M <= 28)
+    double*        d_mhc_sq_part_ = nullptr; // [16 * 8] 4-CTA per-token sum_sq partials
+    float*         d_mhc_inv_rms_ = nullptr; // [16] 4-CTA broadcast inv_rms
+    uint32_t*      d_mhc_barrier_ = nullptr; // [32] [0..15]=arrive_ctr, [16..31]=epoch
+    __nv_bfloat16* d_mhc_x_raw_tmp_ = nullptr; // [8, 5120] 48-CTA 2-phase mHC L2-hot scratch
+    double*        d_mhc_sq_h4_8_   = nullptr; // [8, 8]    48-CTA 2-phase mHC sum_sq_h4 partials
+    double*        d_mhc_sq_x_8_    = nullptr; // [8, 8]    48-CTA 2-phase mHC sum_sq_x partials
+    void*          d_pdl_epilogue_scratch_ = nullptr; // 31,872 B self-resetting PdlEpilogueScratch (multi-CTA kernels, M <= 28)
     __nv_bfloat16* d_x_norm_    = nullptr; // [max_M, 5120]
     float*         d_sub_out_   = nullptr; // [max_M, 5120]
 
-    // Pass 6B/12H: Sequence-Parallel Residual Prefill & Overlapped N-Band (4/5/10) C4 W2-RS resources
+    // Sequence-Parallel Residual Prefill & Overlapped N-Band (4/5/10) C4 W2-RS resources
     static constexpr int kMaxSpW2Bands = 20;
     __nv_bfloat16* d_sub_out_bf16_      = nullptr; // [max_M_sp, 5120] BF16 RS output for rank's quarter
     __nv_bfloat16* d_sub_out_band_bf16_ = nullptr; // [num_bands, max_M_sp, band_cols] BF16 overlapped RS output
     cudaStream_t   comm_stream_         = nullptr; // high-priority non-blocking stream for N-band W2-RS overlap
     std::array<cudaEvent_t, kMaxSpW2Bands> sp_w2_ev_{};
-    std::array<cudaEvent_t, kMaxSpW2Bands> sp_w2_tx_ev_{}; // Pass 16B: Direct-MR TX slot reservation events
+    std::array<cudaEvent_t, kMaxSpW2Bands> sp_w2_tx_ev_{}; // Direct-MR TX slot reservation events
     cudaEvent_t    sp_moe_ag_done_ev_ = nullptr;
     cudaEvent_t    sp_comm_done_ev_     = nullptr;
 
-    // Pass 15M: Cyclic-4 SP CED per-rank extracted metadata scratch + inline win_prev state
+    // Cyclic-4 SP CED per-rank extracted metadata scratch + inline win_prev state
     int32_t*       d_c4_slot_sp_        = nullptr; // [(max_M + 3) / 4]
     int32_t*       d_c4_pos_sp_         = nullptr; // [(max_M + 3) / 4]
     int32_t*       d_c4_cblk_sp_        = nullptr; // [min(max_M, 2560)/4 + 1, kCandidateTopKBlocks]
@@ -4731,7 +4942,7 @@ private:
     int            c4_cand_sp_cap_      = 0;
     int            inline_win_p0_       = -1;      // >= 0 => FlashAttn uses inline (win_start + w) - inline_win_p0_
 
-    // Pass 15H/15J: Lazily allocated zero-alias staging buffers & events for Dual-Microbatch A/B Prefill Ping-Pong
+    // Lazily allocated zero-alias staging buffers & events for Dual-Microbatch A/B Prefill Ping-Pong
     // (0 bytes allocated when DS41_PREFILL_PINGPONG=0 or M < min_pingpong_tokens; honors 8192 MiB RAM floor!)
     std::array<uint8_t*, 2> d_pp_qkv_ag_{};
     std::array<uint8_t*, 2> d_pp_wo_a2a_tx_{};
@@ -4820,7 +5031,7 @@ private:
     bool           l20_frontier_active_ = false; // one-shot: d_h4_a_ holds the rows on entry to layer 20
     bool           l20_incomplete_logged_ = false;
 
-    // Pass 15M / Pass 24B: Encoder (L0..L19) + Decoder Cyclic-4 (L20..L36) CQSP-64 full-64-head views
+    // Encoder (L0..L19) + Decoder Cyclic-4 (L20..L36) CQSP-64 full-64-head views
     // (0 extra bytes when rank*.ds41 is unsharded; lazy AllGather + independent fail-closed RAM check if sharded!)
     std::array<EncCqsp64LayerWeights, kNumLayers> enc_cqsp64_layers_{};
     std::vector<void*> enc_cqsp64_owned_allocs_;
@@ -4830,7 +5041,7 @@ private:
     bool               dec_cqsp64_enabled_ = false;
     bool               dec_cqsp64_needs_lazy_gather_ = false;
     int                dec_cqsp64_num_sharded_ = 0;
-    // Pass 24B: Cyclic-4 Decoder CQSP-64 rank-local topk / cand_blocks / phys-cache tracking
+    // Cyclic-4 Decoder CQSP-64 rank-local topk / cand_blocks / phys-cache tracking
     int32_t*           c4_local_topk_ptr_          = nullptr;
     int32_t*           c4_local_topk_n_ptr_        = nullptr;
     int32_t*           d_c4_local_topk_            = nullptr; // [c4_sp_cap, kIndexTopK] persistent when DS41_PF_SCRATCH=1
@@ -4871,15 +5082,15 @@ private:
     float*         d_comp_cscore_ = nullptr; // [max_M, 512]
     __nv_bfloat16* d_comp_latent_ = nullptr; // [max_M, 512]
     __nv_bfloat16* d_iq_          = nullptr; // [max_M, 32, 128]
-    ds41::longctx::PackedIndexQuery* d_iq_packed_ = nullptr; // [max_M] Pass 13A: 2176B packed MXFP4 index queries
+    ds41::longctx::PackedIndexQuery* d_iq_packed_ = nullptr; // [max_M] 2176B packed MXFP4 index queries
     int            query_spread_  = -1;      // see note_index_queries, -1 = off
     float*         d_iw_          = nullptr; // [max_M, 32]
     int32_t*       d_comp_topk_   = nullptr; // [max_M, 512] persistent across non-index-source layers!
     int32_t*       d_comp_topk_n_ = nullptr; // [max_M]
-    int32_t*       d_topk_phys_   = nullptr; // [topk_phys_cap_, 512] Pass 13A: pre-resolved (phys_pg<<6)|(c&63)
+    int32_t*       d_topk_phys_   = nullptr; // [topk_phys_cap_, 512] pre-resolved (phys_pg<<6)|(c&63)
     int            topk_phys_cap_ = 0;
     int            topk_phys_resolved_src_ = -1;
-    // Pass 16C/16H: Shared physical CSA2 page-table cache (reused across 4-layer/6-layer index groups!)
+    // Shared physical CSA2 page-table cache (reused across 4-layer/6-layer index groups!)
     int32_t*       d_cqsp64_topk_phys_     = nullptr;
     int            cqsp64_topk_phys_cap_   = 0;
     int            cqsp64_phys_resolved_src_  = -1;
@@ -4890,7 +5101,7 @@ private:
     int32_t*       d_cand_blocks_ = nullptr; // [max_M, 2048] L20 candidate blocks for L24/28/32/36
     int32_t*       d_cand_count_  = nullptr; // [max_M] (0 => no candidate mask active)
 
-    // Pass 13A: Long-Context Radix Decode/Prefill Indexer Workspace & TP4 4-way gather scratch (<= 24 MiB)
+    // Long-Context Radix Decode/Prefill Indexer Workspace & TP4 4-way gather scratch (<= 24 MiB)
     uint32_t*      d_lctx_ord_scores_    = nullptr; // [lctx_ws_max_m_, lctx_ws_max_c_len_]
     uint32_t*      d_lctx_hist0_         = nullptr; // [lctx_ws_max_m_, 2048] (self-resetting)
     uint32_t*      d_lctx_hist1_         = nullptr; // [lctx_ws_max_m_, 2048] (self-resetting)
@@ -4901,12 +5112,13 @@ private:
     uint32_t*      d_lctx_blk_max_       = nullptr; // [lctx_ws_max_m_, lctx_ws_max_c_len_ / 8]
     int            lctx_ws_max_m_        = 0;
     int            lctx_ws_max_c_len_    = 0;
-    // Pass 16E: Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)
+    // Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)
     void*          d_csa2_super_c_       = nullptr; // [(csa2_cert_max_pages_/64)] PackedIndexPage
     float*         d_csa2_r_lo_          = nullptr; // [csa2_cert_max_pages_]
     float*         d_csa2_r_hi_          = nullptr; // [csa2_cert_max_pages_]
     int            csa2_cert_max_pages_  = 0;       // per KV source
     bool           prefill_indexer_q8_   = false;   // DS41_PREFILL_INDEXER_Q8; the workspace then holds all KV sources
+    uint8_t        kv_search_mode_       = 0u;      // DS41_KV_SEARCH_ASIDE, fixed before graph capture
     float*         d_tp4_idx_local_val_  = nullptr; // [tp4_idx_max_m_, 512]
     int32_t*       d_tp4_idx_local_idx_  = nullptr; // [tp4_idx_max_m_, 512]
     float*         d_tp4_idx_gather_val_ = nullptr; // [4, tp4_idx_max_m_, 512]
@@ -4917,20 +5129,20 @@ private:
     float*         d_router_raw_    = nullptr; // [max_M, 384]
     int32_t*       d_router_eids_   = nullptr; // [max_M, 6]
     float*         d_router_rw_     = nullptr; // [max_M, 6]
-    // Pass 27A: MoE-TETRIS zero-sync 4-layer router top-6 capture (3 KiB device + 3 KiB pinned host)
+    // MoE-TETRIS zero-sync 4-layer router top-6 capture (3 KiB device + 3 KiB pinned host)
     uint16_t*      d_tetris_eids_   = nullptr; // [4, 64, 6]
     uint16_t*      h_tetris_eids_   = nullptr; // pinned [4, 64, 6]
     int            tetris_last_m_   = 0;
     uint8_t        tetris_last_tap_mask_ = 0u;
     bool           moe_tetris_capture_enabled_ = true;
-    // Pass 20D-1: Certified INT8 Router scratch (~3.1 KB total, CUDA-Graph safe)
+    // Certified INT8 Router scratch (~3.1 KB total, CUDA-Graph safe)
     uint32_t*      d_cert_router_surv_mask_ = nullptr; // [32, 12]
     int32_t*       d_cert_router_cand_eids_ = nullptr; // [384]
     int32_t*       d_cert_router_cand_cnt_  = nullptr; // [1]
     uint32_t*      d_cert_router_arrive_    = nullptr; // [2] (self-resetting)
     int32_t*       d_active_exp_    = nullptr; // [384]
     int32_t*       d_expert_offs_   = nullptr; // [385]
-    int32_t*       d_expert_mid_    = nullptr; // [385] Pass 16A: Half-A/B split offset per expert
+    int32_t*       d_expert_mid_    = nullptr; // [385] Half-A/B split offset per expert
     int32_t*       d_expert_rows_   = nullptr; // [max_M * 6]
     float*         d_pair_rw_       = nullptr; // [max_M * 6]
     int32_t*       d_tok_to_pairs_  = nullptr; // [max_M * 6]
@@ -4948,11 +5160,11 @@ private:
     float*         d_moe_out_band_  = nullptr; // [max_M, 1024] L2-resident FP32 band for C4 prefill W2 (<=16.8 MB)
     uint32_t*      d_moe_ticket_    = nullptr; // [ds41::moe_w2::ticket_words()] self-resetting canonical ticket array
     uint32_t*      d_moe_work_ctr_  = nullptr; // [64] two sets of 32 persistent work counters
-    uint32_t*      d_moe_lpt_state_ = nullptr; // Pass 16F: self-resetting persistent LPT MoE state (3.1 KiB)
+    uint32_t*      d_moe_lpt_state_ = nullptr; // self-resetting persistent LPT MoE state (3.1 KiB)
     int32_t*       d_moe_tile_ei_   = nullptr; // [4096] flat (ei, m_off) work queue for parallel hot-expert A4/C4
     int32_t*       d_moe_tile_moff_ = nullptr; // [4096]
     int32_t*       d_moe_num_tiles_ = nullptr; // [1]
-    void*          d_p16a_work_items_ = nullptr; // [p16a_work_cap_] Pass 16A expert-local N-major W1W3 work table
+    void*          d_p16a_work_items_ = nullptr; // [p16a_work_cap_] expert-local N-major W1W3 work table
     int32_t*       d_p16a_num_work_   = nullptr; // [1]
     int            p16a_work_cap_     = 0;
     // Expert width 768 only: single-batch prefill may run the tiled MoE kernels (ds41::moe_w2::tiled_pass).
@@ -4961,7 +5173,7 @@ private:
     bool           idx_q8_smem_ok_    = false;
     bool           p24a_smem_ok_      = false;
     bool           tile_moe_ready_    = false;
-    // Pass 16H: Expert-Adaptive Hybrid W1W3 scratch (m_cnt <= 16 -> p13c<16>, m_cnt > 16 -> a4_opt<128>)
+    // Expert-Adaptive Hybrid W1W3 scratch (m_cnt <= 16 -> p13c<16>, m_cnt > 16 -> a4_opt<128>)
     int32_t*       d_moe_sparse_ei_        = nullptr; // [384]
     int32_t*       d_moe_num_sparse_       = nullptr; // [1]
     int32_t*       d_moe_dense_tile_ei_    = nullptr; // [4096]
@@ -4972,8 +5184,8 @@ private:
     __nv_bfloat16* d_shared_act_    = nullptr; // [max_M, I_shared_max]
     uint8_t*       d_shared_act_fp8_= nullptr; // [max_M, I_shared_max] zero-alias WIDE_SH scratch
     uint8_t*       d_shared_act_sc_ = nullptr; // [max_M, I_shared_max / 32]
-    float*         d_sh_p12_scratch_= nullptr; // [2 * 16, I_shared_max] Pass 13A: 144-CTA W1+W3 decode scratch
-    uint32_t*      d_sh_p12_ctr_    = nullptr; // [I_shared_max / 32]    Pass 13A: self-resetting arrive counters
+    float*         d_sh_p12_scratch_= nullptr; // [2 * 16, I_shared_max] 144-CTA W1+W3 decode scratch
+    uint32_t*      d_sh_p12_ctr_    = nullptr; // [I_shared_max / 32]    self-resetting arrive counters
     __nv_bfloat16* d_sh_pair_buf_   = nullptr; // [128, I_shared_max] narrow prefill W1+W3: values of both block halves
     uint32_t*      d_sh_pair_ctr_   = nullptr; // [I_shared_max / 32] narrow prefill W1+W3: self-resetting arrivals
     float*         d_shared_out_    = nullptr; // [max_M, 5120]
@@ -4981,8 +5193,8 @@ private:
     // Engram scratch buffers (allocated lazily on demand if any layer has Engram weights)
     __nv_bfloat16* d_engram_rows_      = nullptr; // [max_M, 6144]
     __nv_bfloat16* d_engram_kv_        = nullptr; // [max_M, 25600]
-    int32_t*       d_engram_dedup_src_ = nullptr; // [2048] Pass 24D exact 4-gram unique source row indices
-    int32_t*       d_engram_dedup_map_ = nullptr; // [2048] Pass 24D orig row -> unique row map
+    int32_t*       d_engram_dedup_src_ = nullptr; // [2048] exact 4-gram unique source row indices
+    int32_t*       d_engram_dedup_map_ = nullptr; // [2048] orig row -> unique row map
 
     // Opt-in 4-phase prefill scratch arena (`DS41_PF_SCRATCH=1`, default 0).
     // When non-null, owns the single backing allocation for all 24 disjoint-phase scratch pointers.
@@ -4991,7 +5203,7 @@ private:
     size_t         pf_scratch_saved_bytes_  = 0u;
     bool           pf_scratch_enabled_      = false;
 
-    // Pass 8B: TP4 Sharded Replicated Reads BF16 AllGather scratch (fixed GPU pointers, graph-capturable)
+    // TP4 Sharded Replicated Reads BF16 AllGather scratch (fixed GPU pointers, graph-capturable)
     __nv_bfloat16* d_sharded_ag_tx_  = nullptr; // [sharded_max_m_, 6400]
     __nv_bfloat16* d_sharded_ag_buf_ = nullptr; // [4, sharded_max_m_, 6400]
     int            sharded_max_m_    = 0;
@@ -5011,35 +5223,39 @@ private:
     float*         d_logits_local_  = nullptr; // [max_logits_rows, head_rows]
     double*        d_arg_scores_    = nullptr; // [max_M]
     int32_t*       d_arg_ids_       = nullptr; // [max_M]
-    DistributedArgmaxCandidate* d_lm_arg_local_  = nullptr; // Pass 16J: [kDecodeGraphMaxM] packed local argmax
-    DistributedArgmaxCandidate* d_lm_arg_gather_ = nullptr; // Pass 16J: [4 * kDecodeGraphMaxM] ring-gathered argmax
-    DistributedArgmaxCandidate* h_lm_arg_out_    = nullptr; // Pass 16J: pinned [max_M] zero-alloc D2H argmax
+    DistributedArgmaxCandidate* d_lm_arg_local_  = nullptr; // [kDecodeGraphMaxM] packed local argmax
+    DistributedArgmaxCandidate* d_lm_arg_gather_ = nullptr; // [4 * kDecodeGraphMaxM] ring-gathered argmax
+    DistributedArgmaxCandidate* h_lm_arg_out_    = nullptr; // pinned [max_M] zero-alloc D2H argmax
     uint32_t*      h_row_fault_     = nullptr; // pinned [max_M] rt_row_fault_kernel output (block/token verify only)
-    router_guard::FaultSink* h_fault_sink_ = nullptr; // pinned; reports written by the GPU
-    uint32_t       fault_seq_ = 1u;                   // number of the current forward
-    uint32_t       slot_cleared_seq_[kMaxSlots] = {}; // forward at the slot's last reset
-    uint32_t       slot_logged_seq_[kMaxSlots] = {};
-    int32_t*       h_fwd_slot_ids_  = nullptr; // Pass 16J: pinned [max_M] zero-sync metadata H2D
-    int32_t*       h_fwd_token_ids_ = nullptr; // Pass 16J: pinned [max_M]
-    int32_t*       h_fwd_positions_ = nullptr; // Pass 16J: pinned [max_M]
-    int32_t*       h_fwd_tap_dst_   = nullptr; // Pass 16J: pinned [max_M]
-    int32_t*       h_fwd_pair_even_ = nullptr; // Pass 16J: pinned [kDecodeGraphMaxM]
-    int32_t*       h_fwd_save_even_ = nullptr; // Pass 16J: pinned [kDecodeGraphMaxM]
-    int32_t*       h_fwd_win_prev_  = nullptr; // Pass 16J: pinned [kDecodeGraphMaxM * kSwaWindow]
-    uint64_t*      h_fwd_seeds_     = nullptr; // Pass 16J: pinned [max_M]
-    uint64_t*      h_fwd_spos_      = nullptr; // Pass 16J: pinned [max_M]
-    float*         h_fwd_temps_     = nullptr; // Pass 16J: pinned [max_M]
-    ds41::p17g::DecodeMetaSlab* d_dec_meta_slab_ = nullptr; // Pass 17G: fixed-address contiguous decode metadata slab (M <= 96)
-    ds41::p17g::DecodeMetaSlab* h_dec_meta_slab_ = nullptr; // Pass 17G: pinned host mirror for 1-DMA batched H2D
+    router_guard::FaultSink*    h_fault_sink_     = nullptr; // pinned 784 B; frozen for <= 64 slots
+    router_guard::FaultSinkExt* h_fault_sink_ext_ = nullptr; // pinned 1536 B; allocated ONLY when max_slots > 64
+    uint32_t       fault_seq_ = 1u;                          // number of the current forward
+    uint32_t       slot_cleared_seq_[kMaxActiveRequests] = {}; // forward at the slot's last reset (<= 64)
+    uint32_t       slot_logged_seq_[kMaxActiveRequests]  = {};
+    std::vector<uint32_t> slot_cleared_seq_ext_;             // empty when cfg_.max_slots <= 64
+    std::vector<uint32_t> slot_logged_seq_ext_;              // empty when cfg_.max_slots <= 64
+    int32_t*       h_fwd_slot_ids_  = nullptr; // pinned [max_M] zero-sync metadata H2D
+    int32_t*       h_fwd_token_ids_ = nullptr; // pinned [max_M]
+    int32_t*       h_fwd_positions_ = nullptr; // pinned [max_M]
+    int32_t*       h_fwd_tap_dst_   = nullptr; // pinned [max_M]
+    int32_t*       h_fwd_pair_even_ = nullptr; // pinned [kDecodeGraphMaxM]
+    int32_t*       h_fwd_save_even_ = nullptr; // pinned [kDecodeGraphMaxM]
+    int32_t*       h_fwd_win_prev_  = nullptr; // pinned [kDecodeGraphMaxM * kSwaWindow]
+    uint64_t*      h_fwd_seeds_     = nullptr; // pinned [max_M]
+    uint64_t*      h_fwd_spos_      = nullptr; // pinned [max_M]
+    float*         h_fwd_temps_     = nullptr; // pinned [max_M]
+    ds41::p17g::DecodeMetaSlab* d_dec_meta_slab_ = nullptr; // fixed-address contiguous decode metadata slab (M <= 96)
+    ds41::p17g::DecodeMetaSlab* h_dec_meta_slab_ = nullptr; // pinned host mirror for 1-DMA batched H2D
     // DS41_CSA2_SHARED_BIGM: row groups of the running decode step in d_dec_meta_slab_, one entry per
     // indexer tile. Null outside such a step: the indexers then use their uniform query groups.
     const LctxQueryGroups* d_csa2_groups_ = nullptr;
     // Points into the decode slab during a pass that may be cut (DS41_TP2_COLD_SHIELD), else null.
     ds41::cold_shield::Rows* d_cold_shield_ = nullptr;
+    const uint64_t* d_run_key_ = nullptr; // into the decode slab as well, null without one
     uint64_t*      d_sample_seeds_  = nullptr; // [max_M]
     uint64_t*      d_sample_pos_    = nullptr; // [max_M]
     float*         d_sample_temps_  = nullptr; // [max_M]
-    float*         d_sample_top_ps_ = nullptr; // [max_M] Pass 15R: per-slot top_p for pick_top8
+    float*         d_sample_top_ps_ = nullptr; // [max_M] per-slot top_p for pick_top8
     int            logits_buf_rows_ = 0;
 
     // Certified INT8 LM Head scratch (M <= 64 default, M <= 96 under DS41_CONC_UNIFY=1, 0-ULP exact!)
@@ -5067,6 +5283,105 @@ private:
     __nv_bfloat16* d_batch_taps_         = nullptr; // [dspark_max_tap_rows_, dspark_num_taps_, 5120]
     __nv_bfloat16* d_slot_last_hidden_   = nullptr; // [max_slots, 5120]
     __nv_bfloat16* d_batch_last_hidden_  = nullptr; // [dspark_max_tap_rows_, 5120]
+    // DS41_PRE_THINK_CKPT=1: per-slot raw FP32 carry staging for row (P - 2)
+    // across L2/L8/L14 (768 KiB for 64 slots) + 16 KiB 4-rank SP AllGather staging buffer.
+    bool                 pre_think_ckpt_enabled_  = false;
+    float*               d_pre_think_carry_ckv_   = nullptr; // [max_slots, 3, 512]
+    float*               d_pre_think_carry_cscore_= nullptr; // [max_slots, 3, 512]
+    bool                 followup_shared_ = false;
+    float*               d_pre_think_ag_buf_      = nullptr; // [kWorldSize, 2 * 512]
+    std::vector<int32_t>  pre_think_prompt_seq_len_;
+    std::vector<uint64_t> pre_think_prompt_epoch_;
+    std::vector<int32_t>  pre_think_arm_seq_len_;
+    std::vector<uint64_t> pre_think_arm_epoch_;
+    std::vector<int32_t>  pre_think_carry_seq_len_;
+    std::vector<uint64_t> pre_think_carry_epoch_;
+    std::vector<uint8_t>  pre_think_carry_mask_;
+    std::vector<ds41::pre_think_ckpt::CaptureTarget> pre_think_targets_scratch_;
+
+    void clear_pre_think_slot_state(int slot_id) noexcept {
+        if (slot_id < 0 || static_cast<size_t>(slot_id) >= pre_think_prompt_seq_len_.size()) return;
+        const size_t si = static_cast<size_t>(slot_id);
+        pre_think_prompt_seq_len_[si] = 0;
+        pre_think_prompt_epoch_[si]   = 0u;
+        pre_think_arm_seq_len_[si]    = 0;
+        pre_think_arm_epoch_[si]      = 0u;
+        pre_think_carry_seq_len_[si]  = 0;
+        pre_think_carry_epoch_[si]    = 0u;
+        pre_think_carry_mask_[si]     = 0u;
+    }
+
+    void arm_pre_think_capture(
+        const int32_t* slot_ids,
+        const int32_t* token_ids,
+        const int32_t* positions,
+        int M,
+        uint32_t prompt_total_len,
+        const ForwardOutput* out
+    ) {
+        if (!pre_think_ckpt_enabled_ || pre_think_prompt_seq_len_.empty()) return;
+        const bool last_only   = out != nullptr && out->lm_head_last_row_only;
+        const bool slice_tails = out != nullptr && out->lm_head_slice_tails_only;
+        const bool skip_head   = out != nullptr && out->skip_lm_head;
+        ds41::pre_think_ckpt::find_capture_targets(
+            slot_ids, token_ids, positions, M, prompt_total_len,
+            last_only, slice_tails, skip_head, cfg_.max_slots, pre_think_targets_scratch_);
+        for (const auto& t : pre_think_targets_scratch_) {
+            const size_t si = static_cast<size_t>(t.slot_id);
+            const uint64_t ep = kv_pool_.slot_reset_epoch(t.slot_id);
+            if (t.is_think_end) {
+                pre_think_prompt_seq_len_[si] = t.prompt_seq_len;
+                pre_think_prompt_epoch_[si]   = ep;
+                if (t.needs_carry) {
+                    pre_think_arm_seq_len_[si]   = t.prompt_seq_len;
+                    pre_think_arm_epoch_[si]     = ep;
+                    pre_think_carry_seq_len_[si] = t.prompt_seq_len;
+                    pre_think_carry_epoch_[si]   = ep;
+                    pre_think_carry_mask_[si]    = 0u;
+                } else {
+                    pre_think_arm_seq_len_[si]   = 0;
+                    pre_think_arm_epoch_[si]     = 0u;
+                    pre_think_carry_seq_len_[si] = 0;
+                    pre_think_carry_epoch_[si]   = 0u;
+                    pre_think_carry_mask_[si]    = 0u;
+                }
+            } else {
+                clear_pre_think_slot_state(t.slot_id);
+            }
+        }
+    }
+
+    bool pre_think_arm_matches(int slot_id, int32_t pos) const noexcept {
+        if (!pre_think_ckpt_enabled_ || slot_id < 0 ||
+            static_cast<size_t>(slot_id) >= pre_think_arm_seq_len_.size()) {
+            return false;
+        }
+        const size_t si = static_cast<size_t>(slot_id);
+        const int32_t armed_p = pre_think_arm_seq_len_[si];
+        return armed_p >= 2 && pos == armed_p - 1 &&
+               pre_think_arm_epoch_[si] == kv_pool_.slot_reset_epoch(slot_id);
+    }
+
+    bool pre_think_ready_for_ckpt(int slot_id, int32_t seq_len, bool* out_needs_carry) const noexcept {
+        if (out_needs_carry) *out_needs_carry = false;
+        if (!pre_think_ckpt_enabled_ || seq_len < 2 || slot_id < 0 ||
+            static_cast<size_t>(slot_id) >= pre_think_prompt_seq_len_.size()) {
+            return false;
+        }
+        const size_t si = static_cast<size_t>(slot_id);
+        const uint64_t ep = kv_pool_.slot_reset_epoch(slot_id);
+        if (pre_think_prompt_seq_len_[si] != seq_len || pre_think_prompt_epoch_[si] != ep) return false;
+        const bool need_carry = ds41::pre_think_ckpt::needs_carry_capture(seq_len);
+        if (need_carry) {
+            if (!d_pre_think_carry_ckv_ || !d_pre_think_carry_cscore_) return false;
+            if (pre_think_carry_seq_len_[si] != seq_len || pre_think_carry_epoch_[si] != ep ||
+                pre_think_carry_mask_[si] != ds41::pre_think_ckpt::kAllSourcesMask) {
+                return false;
+            }
+        }
+        if (out_needs_carry) *out_needs_carry = need_carry;
+        return true;
+    }
     int32_t*       d_tap_slot_dst_       = nullptr; // [max_M] (>=0 => also write to d_slot_taps_[dst])
     __nv_bfloat16* d_dspark_main_in_     = nullptr; // [max_slots, dspark_num_taps_ * 5120]
     __nv_bfloat16* d_dspark_main_x_      = nullptr; // [max_slots, 5120]
@@ -5122,13 +5437,13 @@ private:
     int32_t*       d_dspark_win_count_   = nullptr; // [max_slots]
     double*        d_dspark_part_s_      = nullptr; // [max_slots * 64] fused Markov+Argmax partials
     int32_t*       d_dspark_part_id_     = nullptr; // [max_slots * 64]
-    void*          d_dspark_part_top2_   = nullptr; // Pass 15S: [max_slots * 64 * 48] RankTop4LseCand partials
-    void*          d_dspark_top8_out_    = nullptr; // Pass 15R/15S: [max_slots * kMaxSpecK * 32] DsparkTop8Out
+    void*          d_dspark_part_top2_   = nullptr; // [max_slots * 64 * 48] RankTop4LseCand partials
+    void*          d_dspark_top8_out_    = nullptr; // [max_slots * kMaxSpecK * 32] DsparkTop8Out
     std::vector<int32_t>  dspark_win_last_pos_;
     std::vector<int32_t>  dspark_win_valid_count_;
     std::vector<uint64_t> dspark_win_slot_epoch_;
 
-    // Pass 8A/9C/20A: DSpark INT8 + INT4 proposal head, INT8 Markov-256 head, MXFP4 dense cache,
+    // DSpark INT8 + INT4 proposal head, INT8 Markov-256 head, MXFP4 dense cache,
     // persistent pinned host staging buffers, packed step D2H, & body graphs
     CertInt8HeadView owned_dspark_int8_head_{};
     bool             dspark_int8_head_missing_ = false; // its allocation failed, and the log says so
@@ -5137,21 +5452,41 @@ private:
     const float*     d_dspark_int4_rscale_  = nullptr; // aliased from active_dspark_int8_head()->row_scale
     int              dspark_int4_v_local_   = 0;
     int              dspark_int4_hidden_    = 0;
-    // Pass 20A Opt 1: L2-resident per-row symmetric INT8 Markov-256 head (~8.4 MB/rank)
+    // DS41_DRAFT_VOCAB: the drafter leaves out the tokens of scripts that the text does not use.
+    bool init_draft_vocab(std::string* err_out);
+    bool init_draft_vocab_packed(ds41::draft_vocab::Mode mode, std::string* err_out);
+    // `token`: the last one of the text, at position `anchor`. It may not have been fed yet.
+    bool draft_vocab_fits(int slot, int token, int anchor) const noexcept {
+        return draft_vocab_.rows > 0 && ds41::draft_vocab::kept(token) &&
+               draft_vocab_follow_.small_ok(slot, anchor, kv_pool_.slot_reset_epoch(slot));
+    }
+    bool draft_vocab_small(const int32_t* slot_ids, const int32_t* tokens, const int32_t* anchor_positions,
+                           const ds41::SampleParams* sample_params, int B) const noexcept;
+    void count_draft_vocab(bool small) noexcept;
+    int  last_draft_vocab_rows_ = 0;
+    const int32_t* draft_vocab_row_ids() const noexcept {
+        return draft_vocab_packed_.row_ids != nullptr ? draft_vocab_packed_.row_ids : weights_->lmhead_g16().row_ids;
+    }
+    ds41::draft_vocab::Tables       draft_vocab_{};
+    ds41::draft_vocab::PackedTables draft_vocab_packed_{}; // three and four nodes: copies of the kept rows of the draft head
+    ds41::draft_vocab::Follow     draft_vocab_follow_;
+    ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
+    struct { uint64_t drafts = 0, small = 0, choices = 0; } draft_vocab_count_;
+    // Opt 1: L2-resident per-row symmetric INT8 Markov-256 head (~8.4 MB/rank)
     int8_t*          d_dspark_mk_i8_w_      = nullptr; // [V_local, D_mk]
     float*           d_dspark_mk_i8_sc_     = nullptr; // [V_local]
     const void*      dspark_mk_i8_src_      = nullptr;
     int              dspark_mk_i8_v_local_  = 0;
     int              dspark_mk_i8_d_mk_     = 0;
     int              dspark_mk_i8_head_off_ = 0;
-    // Pass 20A Opt 1: 1-AllGather Top-128 shortlist buffers (`B = 1, GCOUPLE = 0`)
+    // Opt 1: 1-AllGather Top-128 shortlist buffers (`B = 1, GCOUPLE = 0`)
     void*            d_dspark_sl_local_     = nullptr; // [cap_k * 128] ShortlistCandI8
     void*            d_dspark_sl_gather_    = nullptr; // [kWorldSize * cap_k * 128] ShortlistCandI8
     bool             gumbel_1ag_ready_      = false;
     bool             dspark_mk_int8_ready_  = false;
     bool             dspark_mk_shortlist_1ag_ready_ = false;
     int              dspark_sl_cap_k_       = 0;
-    // Pass 20A Opt 2: On-load Blackwell MXFP4 dense weights for DSpark 3L body + main_proj (~107 MB/rank)
+    // Opt 2: On-load Blackwell MXFP4 dense weights for DSpark 3L body + main_proj (~107 MB/rank)
     struct DsparkLayerFp4Cache {
         ds41::dspark_diet_p20a::DsparkMxfp4WeightView wq_a;
         ds41::dspark_diet_p20a::DsparkMxfp4WeightView wkv;
@@ -5169,8 +5504,8 @@ private:
     bool                                           dspark_dense_fp4_ready_ = false;
     dspark_svd::DsparkSvdHeadScratch dspark_svd_scratch_{};
     void*            d_dspark_step_pack_    = nullptr; // [max_slots * max(kMaxSpecK*16, 48)] DsparkStepOut / RankTop4LseCand
-    void*            d_dspark_gather_pack_  = nullptr; // Pass 12B/15S: [4 * max_slots * 48] rank-major DsparkStepOut / RankTop4LseCand
-    void*            d_dspark_out_all_      = nullptr; // Pass 12B: [max_slots * kMaxSpecK * 16] global winning DsparkStepOut
+    void*            d_dspark_gather_pack_  = nullptr; // [4 * max_slots * 48] rank-major DsparkStepOut / RankTop4LseCand
+    void*            d_dspark_out_all_      = nullptr; // [max_slots * kMaxSpecK * 16] global winning DsparkStepOut
     int32_t*         h_dspark_slot_ids_     = nullptr; // pinned [max_slots]
     int32_t*         h_dspark_win_start_    = nullptr; // pinned [max_slots]
     int32_t*         h_dspark_win_count_    = nullptr; // pinned [max_slots]
@@ -5180,11 +5515,11 @@ private:
     uint64_t*        h_dspark_seeds_        = nullptr; // pinned [max_slots]
     uint64_t*        h_dspark_spos_         = nullptr; // pinned [max_slots]
     float*           h_dspark_temps_        = nullptr; // pinned [max_slots]
-    float*           h_dspark_top_ps_       = nullptr; // pinned [max_slots] Pass 15R
-    float*           h_dspark_conf_         = nullptr; // pinned [max_slots] Pass 15R host-sync fallback
+    float*           h_dspark_top_ps_       = nullptr; // pinned [max_slots]
+    float*           h_dspark_conf_         = nullptr; // pinned [max_slots] host-sync fallback
     void*            h_dspark_step_pack_    = nullptr; // pinned [max_slots * kMaxSpecK * 16]
-    void*            h_dspark_top8_out_     = nullptr; // pinned [max_slots * kMaxSpecK * 32] Pass 15R
-    // Pass 19D: Zero-extra-sync Top-16/32 sparse support buffers for BlockVerify (`B == 1`, `<= 4.5 KB`)
+    void*            h_dspark_top8_out_     = nullptr; // pinned [max_slots * kMaxSpecK * 32]
+    // Zero-extra-sync Top-16/32 sparse support buffers for BlockVerify (`B == 1`, `<= 4.5 KB`)
     void*            d_dspark_sparse_local_  = nullptr; // [kMaxSpecK] RankTop12LseCand
     void*            d_dspark_sparse_gather_ = nullptr; // [kWorldSize * kMaxSpecK] RankTop12LseCand
     void*            h_dspark_sparse_gather_ = nullptr; // pinned [kWorldSize * kMaxSpecK] RankTop12LseCand
@@ -5195,21 +5530,21 @@ private:
                            int32_t* tokens, float* conf);
     c1_pipe::State* h_c1_ = nullptr;
     c1_pipe::State* d_c1_ = nullptr;
-    ds41::engram_dpf::DsparkStreamMailbox* h_dspark_stream_mb_ = nullptr; // Pass 16J: mapped host mailbox
-    ds41::engram_dpf::DsparkStreamMailbox* d_dspark_stream_mb_ = nullptr; // Pass 16J: device alias of mailbox
+    ds41::engram_dpf::DsparkStreamMailbox* h_dspark_stream_mb_ = nullptr; // mapped host mailbox
+    ds41::engram_dpf::DsparkStreamMailbox* d_dspark_stream_mb_ = nullptr; // device alias of mailbox
     uint64_t         dspark_stream_gen_     = 0ULL;
     bool             dspark_stream_mb_armed_= false;
     bool             pending_dspark_seed_   = false; // Pass 16J/17H.5: deferred prefill DSpark SWA seed
     int              pending_dspark_seed_count_ = 0;
     std::array<int32_t, kSwaWindow> pending_dspark_seed_slots_{};
     std::array<int32_t, kSwaWindow> pending_dspark_seed_pos_{};
-    // Pass 17H.5: Deferred batched-prefill DSpark SWA window commit queue (reads from d_batch_taps_)
+    // Deferred batched-prefill DSpark SWA window commit queue (reads from d_batch_taps_)
     std::vector<int32_t> pending_batch_seed_slots_;
     std::vector<int32_t> pending_batch_seed_rows_;
     std::vector<int32_t> pending_batch_seed_pos_;
-    // Pass 17H.5: Reusable flat slot-indexed scratch for M > 96 h_win_prev construction
+    // Reusable flat slot-indexed scratch for M > 96 h_win_prev construction
     SwaWinPrevScratch h_win_prev_scratch_{};
-    // Pass 17F.2: Deferred speculative verify DSpark SWA commit (captured as DSpark full graph prologue!)
+    // Deferred speculative verify DSpark SWA commit (captured as DSpark full graph prologue!)
     // + single pinned/device coalesced metadata slab (replaces 11-14 tiny H2D cudaMemcpyAsync calls).
     bool             pending_batch_win_commit_       = false;
     int              pending_batch_win_commit_count_ = 0;
@@ -5257,8 +5592,8 @@ private:
     double           last_draft_top8_p1_[kMaxSpecK]{};
     double           last_draft_top8_p2_[kMaxSpecK]{};
     double           last_draft_top8_p3_[kMaxSpecK]{};
-    std::vector<float>   last_draft_top16_pi1_;   // Pass 15S Wave 1: [B * K] pi_primary for Clairvoyant B18
-    std::vector<uint8_t> last_draft_top16_is_pi_; // Pass 15S Wave 1: [B] 1 iff Gumbel-realized posterior
+    std::vector<float>   last_draft_top16_pi1_;   // Wave 1: [B * K] pi_primary for Clairvoyant B18
+    std::vector<uint8_t> last_draft_top16_is_pi_; // Wave 1: [B] 1 iff Gumbel-realized posterior
     int dspark_x_stride_ = 0;
     DsparkStepProfile dspark_profile_{};
     uint64_t* h_dspark_stamps_ = nullptr;
@@ -5268,13 +5603,13 @@ private:
     DraftBodyCache dspark_body_graphs_{{}, 32u, DraftBodyCache::kCompactBatchLimit};
     DraftFullCache dspark_full_graphs_{{}, DraftFullCache::kCompactCapacity, DraftFullCache::kCompactBatchLimit};
     uint64_t         dspark_scratch_gen_    = 1u;
-    // Pass 15D: DSpark 3L Body Opt (Noise-Row Dedup + Split-8 mHC + Fused Shared/MoE) scratch
+    // DSpark 3L Body Opt (Noise-Row Dedup + Split-8 mHC + Fused Shared/MoE) scratch
     float*           d_dspark_mhc_split_    = nullptr; // [kMaxVerifyRows, 24, 8] FP32
     uint32_t*        d_dspark_mhc_arrive_   = nullptr; // [kMaxVerifyRows] zero-init, self-resetting
     int32_t*         d_dspark_dedup_ids_    = nullptr; // [max_slots + 1]
     int32_t*         h_dspark_dedup_ids_    = nullptr; // pinned [max_slots + 1]
     __nv_bfloat16*   dspark_conf_x_pre_ptr_ = nullptr; // alias to d_o_local_ (P15D) or d_h4_b_ (legacy)
-    // Pass 15G (audit P1-4): 8-byte device POD for online proposal scale calibration (0 extra graphs!)
+    // (audit P1-4): 8-byte device POD for online proposal scale calibration (0 extra graphs!)
     void*            d_proposal_scales_     = nullptr; // DeviceProposalScales (8 bytes)
     bool             proposal_scales_dynamic_ = false;
     float            proposal_base_scale_   = 1.0f;
@@ -5283,7 +5618,7 @@ private:
     bool             proposal_scales_staged_once_ = false;
     // Device fork metadata for CUDA graph KV prefix sync
     void*            d_fork_meta_ = nullptr;
-    // Pass 28A: Cached state from immediately preceding `B == 1` `draft_dspark_block` for zero-extra-layer
+    // Cached state from immediately preceding `B == 1` `draft_dspark_block` for zero-extra-layer
     // Markov fork continuation (invalidated at start of every `draft_dspark_block` and `forward_tokens`!).
     struct DsparkForkContCtx {
         gumbel_top8::GraphYContinuation graph_y{};
@@ -5305,10 +5640,11 @@ private:
         float         dspark_mk_scale     = 1.0f;
         const int8_t* mk_i8_w             = nullptr;
         const float*  mk_i8_sc            = nullptr;
+        bool          small_vocab         = false; // DS41_DRAFT_VOCAB: the base logits and mk_i8_* have its rows
     };
     DsparkForkContCtx last_dspark_cont_ctx_{};
 
-    // Pass 19C: 5x4 Natural `(c_B, c_M)[j][H]` + Causal Multi-Depth `q_mix` + R2 Moments
+    // 5x4 Natural `(c_B, c_M)[j][H]` + Causal Multi-Depth `q_mix` + R2 Moments
     bool ensure_p19c_draft_scratch(int need_slots, int need_draft_rows, int V_local, bool need_bm_snap, std::string* err_out);
     bool ensure_p19c_r2_scratch(int need_items, std::string* err_out);
     bool                                         p19c_5x4_active_         = false;
@@ -5347,7 +5683,7 @@ private:
     ds41::propcal_p19c::PropCalMomentsShard*     h_p19c_merged_mom_       = nullptr;
     double*                                      h_p19c_merged_psam_      = nullptr;
 
-    // Pass 25B: Per-request OCO inv_tau scales, causal SAM/TAGE soft-prior tables, and HFD think-guard mask
+    // Per-request OCO inv_tau scales, causal SAM/TAGE soft-prior tables, and HFD think-guard mask
     bool ensure_p25b_draft_scratch(int need_slots, std::string* err_out);
     bool                                         p25b_oco_scale_active_   = false;
     bool                                         p25b_sp_active_          = false;
@@ -5394,7 +5730,7 @@ private:
     // Eliminates 125.8M inline FP32->BF16 splits/sublayer and enables contiguous 24KB cp.async.cg!
     std::array<__nv_bfloat16*, kNumLayers> d_hc_attn_hilo_{};
     std::array<__nv_bfloat16*, kNumLayers> d_hc_ffn_hilo_{};
-    // Pass 21B: Single reusable 2.81 MiB L2-hot pre-split 3xBF16 hc_fn scratch (shared across all layers!)
+    // Single reusable 2.81 MiB L2-hot pre-split 3xBF16 hc_fn scratch (shared across all layers!)
     __nv_bfloat16* d_hc_fn_hilo_scratch_ = nullptr;
 
     // Optional zero-overhead per-operator profiler (nullptr in production)
@@ -5404,7 +5740,7 @@ private:
     cudaEvent_t       prof_ev0_ = nullptr;
     cudaEvent_t       prof_ev1_ = nullptr;
 
-    // Pass 6A: Single-Graph 40-Layer TP4 Decode Capture state (cleanly isolated)
+    // Single-Graph 40-Layer TP4 Decode Capture state (cleanly isolated)
     bool           resw2_ready_           = false;
     int            sm_count_              = 48;
     int32_t*       d_comp_pair_even_      = nullptr; // [max_M] pre-uploaded once/step for L2/L8/L14 2:1 carry
@@ -5417,7 +5753,7 @@ private:
     uint8_t        prestaged_engram_mask_ = 0u;
     DecodeGraphCache decode_graphs_{};
 
-    // Pass 8C/12H: Lazily allocated device scratch for Distributed Exact Block Verification
+    // Lazily allocated device scratch for Distributed Exact Block Verification
     // (0 bytes allocated when default DS41_SPEC_VERIFY_MODE=gumbel is active!).
     bool ensure_block_verify_scratch(int need_draft_rows, int need_items, int V_local, std::string* err_out, int need_slots = 0);
     float*                             d_draft_logits_local_ = nullptr; // [bv_draft_rows_cap_, V_local]
@@ -5428,16 +5764,16 @@ private:
     int32_t*                           d_bv_t_row_           = nullptr; // [bv_items_cap_]
     int32_t*                           d_bv_d_row_           = nullptr; // [bv_items_cap_]
     int32_t*                           d_bv_tok_ids_         = nullptr; // [bv_items_cap_]
-    uint8_t*                           d_bv_sam_kind_        = nullptr; // [bv_items_cap_] Pass 15M R1 SAM proposal kind
-    int32_t*                           d_bv_sam_tok_         = nullptr; // [bv_items_cap_] Pass 15M R1 SAM token ID
-    double*                            d_bv_sam_alpha_       = nullptr; // [bv_items_cap_] Pass 15M R1 SAM mixture alpha
+    uint8_t*                           d_bv_sam_kind_        = nullptr; // [bv_items_cap_] R1 SAM proposal kind
+    int32_t*                           d_bv_sam_tok_         = nullptr; // [bv_items_cap_] R1 SAM token ID
+    double*                            d_bv_sam_alpha_       = nullptr; // [bv_items_cap_] R1 SAM mixture alpha
     double*                            d_bv_inv_tp_          = nullptr; // [bv_items_cap_]
     double*                            d_bv_inv_tq_          = nullptr; // [bv_items_cap_]
     int32_t*                           d_bv_r2_t_row_        = nullptr; // [bv_items_cap_] GPU-resident R2 target rows
     int32_t*                           d_bv_r2_d_row_        = nullptr; // [bv_items_cap_] GPU-resident R2 draft rows
-    uint8_t*                           d_bv_r2_sam_kind_     = nullptr; // [bv_items_cap_] Pass 15M R2 SAM proposal kind
-    int32_t*                           d_bv_r2_sam_tok_      = nullptr; // [bv_items_cap_] Pass 15M R2 SAM token ID
-    double*                            d_bv_r2_sam_alpha_    = nullptr; // [bv_items_cap_] Pass 15M R2 SAM mixture alpha
+    uint8_t*                           d_bv_r2_sam_kind_     = nullptr; // [bv_items_cap_] R2 SAM proposal kind
+    int32_t*                           d_bv_r2_sam_tok_      = nullptr; // [bv_items_cap_] R2 SAM token ID
+    double*                            d_bv_r2_sam_alpha_    = nullptr; // [bv_items_cap_] R2 SAM mixture alpha
     double*                            d_bv_r2_inv_tp_       = nullptr; // [bv_items_cap_] GPU-resident R2 inv_tp
     double*                            d_bv_r2_inv_tq_       = nullptr; // [bv_items_cap_] GPU-resident R2 inv_tq
     double*                            d_bv_log_w_           = nullptr; // [bv_items_cap_]
@@ -5456,18 +5792,18 @@ private:
     int32_t*                           d_bv_slot_k_          = nullptr; // [bv_slots_cap_]
     int32_t*                           d_bv_slot_draft_off_  = nullptr; // [bv_slots_cap_]
     int32_t*                           d_bv_slot_item_off_   = nullptr; // [bv_slots_cap_]
-    int32_t*                           d_bv_slot_fork_item_idx_ = nullptr; // [bv_slots_cap_] Pass 15J fork R2 item idx
+    int32_t*                           d_bv_slot_fork_item_idx_ = nullptr; // [bv_slots_cap_] fork R2 item idx
     ds41::bverify::DeviceBlockVerifyR1Slot* d_bv_r1_slots_   = nullptr; // [bv_slots_cap_]
     ds41::bverify::DeviceBlockVerifyResult* d_bv_results_    = nullptr; // [bv_slots_cap_]
     ds41::bverify::DeviceBlockVerifyResult* h_bv_results_    = nullptr; // pinned [bv_slots_cap_]
-    // Pass 19D: Zero-Round-3 Sparse-Support Sequential OT-ForkVerify GPU scratch
+    // Zero-Round-3 Sparse-Support Sequential OT-ForkVerify GPU scratch
     uint32_t*                                 d_bv_r2_bonus_dom_ = nullptr; // [bv_items_cap_] per-item bonus Philox domain
     ds41::ot_fork::SparseForkSupport*         d_bv_sparse_sup_   = nullptr; // [1]
     ds41::ot_fork::ShardSparseForkR2Payload*  d_bv_sparse_part_  = nullptr; // [kBvSplitParts]
     ds41::ot_fork::SparseOtForkDecision*      d_bv_sparse_dec_   = nullptr; // [1]
     ds41::ot_fork::SparseOtForkDecision*      h_bv_sparse_dec_   = nullptr; // pinned [1]
 
-    // Pass 15J/15Q: Non-invasive runtime DSpark confidence/Markov/CausalRefiner override packs
+    // Non-invasive runtime DSpark confidence/Markov/CausalRefiner override packs
     // (`DS41_DSPARK_OVERRIDE_PACK`, `DS41_DSPARK_MARKOV_OVERRIDE`, `DS41_DSPARK_CONF_OVERRIDE`) — never touches production `rank*.ds41`!
     bool load_dspark_overrides_from_env(std::string* err_out);
     void*           d_override_conf_proj_       = nullptr;
@@ -5485,8 +5821,18 @@ private:
     ds41::res16::Res16DeviceAdapter            res16_adapter_{};
     ds41::res16::Res16DeviceScratch            res16_scratch_{};
     uint64_t        dspark_override_digest_u64_ = 0ULL;
-    // Pass 15N: Optional 0-ULP Z2B-MXFP8 decode bridge (owned, fail-closed fallback to raw FP8)
+    // Optional 0-ULP Z2B-MXFP8 decode bridge (owned, fail-closed fallback to raw FP8)
     ds41::z2b::RuntimeBridge* z2b_bridge_ = nullptr;
+    // DS41_DENSE_ONE_COPY: raw weights of the large dense matrices for prefill, src/runtime/21b_dense_one_copy.cuh.
+    struct DenseOneCopy;
+    struct DenseRaw;
+    std::unique_ptr<DenseOneCopy> dense_one_;
+    bool        init_dense_one_copy(std::string* err_out);
+    bool        dense_complete(std::string* err_out) const;
+    uint64_t    dense_free_mib(uint64_t avail_mib) const noexcept;
+    bool        dense_ahead(int layer, int rows, std::string* err_out);
+    void        dense_graph_ran() noexcept;
+    uintptr_t   dense_address(const Fp8WeightView& w, int kind) const noexcept;
     // v0.7 Native Vision: opt-in gate + one-shot embedding injection descriptor & lazy device staging buffers
     // (0 bytes allocated and 0 kernels launched on text-only servers!)
     bool                           vision_enabled_ = false;
@@ -5496,6 +5842,9 @@ private:
     // True inside such a forward and inside a BINV=1 prefill chunk of up to 2,048 rows
     // (forward_tokens: `class_chunk`).
     bool                           force_prefill_class_active_  = false;
+    int                            short_prefill_mask_          = 0;
+    int                            short_prefill_               = 0;
+    int                            short_prefill_said_          = 0;
     uint32_t* d_vis_chunk_rows_ = nullptr;
     uint32_t* d_vis_embed_idx_  = nullptr;
     uint8_t*  d_vis_row_mask_   = nullptr;
@@ -5505,10 +5854,10 @@ private:
     int       vis_buf_cap_      = 0;
     bool      vis_chunk_active_ = false;
 
-    // Pass 15Q: GPU-HBM self-resetting / monotonic wave sync for Wormhole 4-Wave RoCE (`wo_b`, `shared_w2`, `W2`).
+    // GPU-HBM self-resetting / monotonic wave sync for Wormhole 4-Wave RoCE (`wo_b`, `shared_w2`, `W2`).
     void*           d_wormhole_wave_sync_       = nullptr;
 
-    // Pass 15Q: Cached GB10 18 MiB Hardware Persisting L2 capabilities + active limit tracker
+    // Cached GB10 18 MiB Hardware Persisting L2 capabilities + active limit tracker
     // (cleanly reset after prefill so decode is 100% untouched!).
     void ensure_w2_l2_pin_limit(size_t pin_bytes) noexcept;
     void reset_w2_l2_pin_limit() noexcept;
@@ -5516,7 +5865,7 @@ private:
     size_t          l2_policy_max_win_bytes_    = 0;
     size_t          l2_persist_cur_bytes_       = 0;
 
-    // Pass 15P: HFD-1214 L2-Resident Sharded Hippocampal Fast-Weights (`DS41_HFD_FASTWEIGHTS=1`)
+    // HFD-1214 L2-Resident Sharded Hippocampal Fast-Weights (`DS41_HFD_FASTWEIGHTS=1`)
     ds41::hfd::HfdDeviceBank* hfd_bank_         = nullptr;
     ds41::hfd::HfdConfig      hfd_cfg_{};
     float*                    d_hfd_keys_       = nullptr; // [hfd_keys_rows_cap_, rank] matching d_draft_logits_local_
@@ -5525,14 +5874,14 @@ private:
     int32_t*                  d_hfd_bv_slot_ids_ = nullptr; // [max_slots]
     int32_t*                  d_hfd_bv_v_off_    = nullptr; // [max_slots]
     int32_t*                  d_hfd_bv_d_off_    = nullptr; // [max_slots]
-    int32_t*                  d_hfd_bv_k_neural_ = nullptr; // [max_slots] Pass 19A: leading neural prefix cap
+    int32_t*                  d_hfd_bv_k_neural_ = nullptr; // [max_slots] leading neural prefix cap
     double*                   d_hfd_bv_inv_tp_   = nullptr; // [max_slots]
     double*                   d_hfd_bv_inv_tq_   = nullptr; // [max_slots]
     cudaEvent_t               ev_hfd_bv_ready_   = nullptr;
     cudaEvent_t               ev_hfd_upd_done_   = nullptr;
     bool                      hfd_upd_pending_   = false;
 
-    // Pass 15P: PB-Cert-BV 0-ULP Progressive-Bitplane Certified BlockVerify LM Head (`DS41_PB_CERT_BV=1`)
+    // PB-Cert-BV 0-ULP Progressive-Bitplane Certified BlockVerify LM Head (`DS41_PB_CERT_BV=1`)
     bool init_pb_cert_head(std::string* err_out);
     void destroy_pb_cert_head() noexcept;
     bool                                 pb_cert_ready_         = false;
@@ -5562,9 +5911,9 @@ private:
     uint64_t*                            d_pbc_active_masks_    = nullptr; // [V_local]
     double*                              d_pbc_row_inv_tp_      = nullptr; // [64]
     int32_t*                             d_pbc_row_draft_tok_   = nullptr; // [64]
-    int32_t*                             d_pbc_row_sam_tok_     = nullptr; // [64] Pass 19A: SAM mixture tok exact rescore
-    int32_t*                             d_pbc_slot_fork_depth_ = nullptr; // [64] Pass 19A: fork depth per slot
-    int32_t*                             d_pbc_slot_fork_alt_tok_ = nullptr; // [64] Pass 19A: fork alt_tok per slot
+    int32_t*                             d_pbc_row_sam_tok_     = nullptr; // [64] SAM mixture tok exact rescore
+    int32_t*                             d_pbc_slot_fork_depth_ = nullptr; // [64] fork depth per slot
+    int32_t*                             d_pbc_slot_fork_alt_tok_ = nullptr; // [64] fork alt_tok per slot
     ds41::pb_cert::ShardIntervalLseTok*  d_pbc_lse_part_        = nullptr; // [64 * 16]
     ds41::pb_cert::ShardIntervalLseTok*  d_pbc_lse_out_         = nullptr; // [64]
     ds41::pb_cert::ShardIntervalLseTok*  d_pbc_all_lse_         = nullptr; // [4 * 64]
@@ -5584,74 +5933,40 @@ private:
     int32_t*                             h_pbc_any_uncert_      = nullptr; // pinned [1]
     PbCertStepTelemetry                  last_pb_cert_tel_{};
 
-    // Lazy device buffers for one-shot per-row grammar bitmasks (allocated only when first used).
-    bool                                 pending_grammar_active_ = false;
-    int                                  staged_grammar_rows_    = 0;
-    uint32_t                             staged_grammar_words_   = 0u;
-    uint32_t*                            d_grammar_masks_            = nullptr;
-    uint8_t*                             d_grammar_row_active_       = nullptr;
-    int                                  grammar_mask_rows_cap_      = 0;
-    uint32_t                             grammar_mask_words_cap_     = 0u;
-    std::unique_ptr<uint32_t[]>          h_grammar_masks_stage_;
-    std::unique_ptr<uint8_t[]>           h_grammar_row_active_stage_;
-    size_t                               h_grammar_masks_stage_cap_  = 0u;
-    size_t                               h_grammar_flags_stage_cap_  = 0u;
-
-    bool ensure_grammar_mask_scratch(int need_rows, uint32_t need_words) noexcept {
-        if (need_rows <= 0 || need_words == 0u) return true;
-        if (teardown_quarantined()) return false;
-        const size_t need_mask_elems = static_cast<size_t>(need_rows) * static_cast<size_t>(need_words);
-        const size_t need_flag_elems = static_cast<size_t>(need_rows);
-        if (d_grammar_masks_ && d_grammar_row_active_ &&
-            need_rows <= grammar_mask_rows_cap_ && need_words <= grammar_mask_words_cap_ &&
-            h_grammar_masks_stage_ && h_grammar_masks_stage_cap_ >= need_mask_elems &&
-            h_grammar_row_active_stage_ && h_grammar_flags_stage_cap_ >= need_flag_elems) {
-            return true;
-        }
-        const int rcap = std::max(need_rows, std::max(grammar_mask_rows_cap_, 16));
-        const uint32_t wcap = std::max(need_words, grammar_mask_words_cap_);
-        const size_t h_mask_elems = static_cast<size_t>(rcap) * static_cast<size_t>(wcap);
-        const size_t h_flag_elems = static_cast<size_t>(rcap);
-        std::unique_ptr<uint32_t[]> nh_masks(new (std::nothrow) uint32_t[h_mask_elems]);
-        std::unique_ptr<uint8_t[]>  nh_flags(new (std::nothrow) uint8_t[h_flag_elems]);
-        if (!nh_masks || !nh_flags) {
-            return false;
-        }
-        const bool need_dev_alloc =
-            !(d_grammar_masks_ && d_grammar_row_active_ &&
-              need_rows <= grammar_mask_rows_cap_ && need_words <= grammar_mask_words_cap_);
-        uint32_t* n_masks = nullptr;
-        uint8_t*  n_flags = nullptr;
-        if (need_dev_alloc) {
-            const size_t mask_bytes = h_mask_elems * sizeof(uint32_t);
-            const size_t flag_bytes = h_flag_elems * sizeof(uint8_t);
-            if (cudaMalloc(reinterpret_cast<void**>(&n_masks), mask_bytes) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&n_flags), flag_bytes) != cudaSuccess) {
-                if (n_masks) (void)cudaFree(n_masks);
-                if (n_flags) (void)cudaFree(n_flags);
-                return false;
-            }
-        }
-        if (stream_ && cudaStreamSynchronize(stream_) != cudaSuccess) {
-            mark_teardown_quarantined();
-            if (n_masks) (void)cudaFree(n_masks);
-            if (n_flags) (void)cudaFree(n_flags);
-            return false;
-        }
-        if (need_dev_alloc) {
-            if (d_grammar_masks_) (void)cudaFree(d_grammar_masks_);
-            if (d_grammar_row_active_) (void)cudaFree(d_grammar_row_active_);
-            d_grammar_masks_        = n_masks;
-            d_grammar_row_active_   = n_flags;
-            grammar_mask_rows_cap_  = rcap;
-            grammar_mask_words_cap_ = wcap;
-        }
-        h_grammar_masks_stage_      = std::move(nh_masks);
-        h_grammar_row_active_stage_ = std::move(nh_flags);
-        h_grammar_masks_stage_cap_  = h_mask_elems;
-        h_grammar_flags_stage_cap_  = h_flag_elems;
-        return true;
-    }
+    bool stored_rows_ready(const ds41::grammar::MaskedRow* rows, int n, std::string* err_out);
+    template <class Check>
+    bool queue_stored_rows(const ds41::grammar::MaskedRow* rows, int n, size_t mask_words, float* d_logits, const Check& check);
+    template <class Queue>
+    bool run_stored_rows(const Queue& queue, bool gather, std::string* err_out);
+    // Scratch of sample_rows_masked() and gather_row_logits(), apart from everything a pass or a drafter uses: their logits stay
+    // readable after a redraw. 4.5 MiB on the GPU, and 4 MiB of host memory on rank 0.
+    struct MaskedDrawInput {
+        static constexpr int kRows = ds41::grammar::kMaxMaskedRows;
+        uint64_t seeds[kRows];
+        uint64_t pos[kRows];
+        float    temps[kRows];
+        float    pre_mix[kRows][kHcMult];
+        uint8_t  active[kRows];
+        uint32_t masks[kRows * ds41::grammar::vocab_words(kVocabSize)];
+    };
+    struct MaskedDrawDevice {
+        MaskedDrawInput in;
+        alignas(256) __nv_bfloat16 h4[MaskedDrawInput::kRows][kHcMult][kHiddenSize]; // only stream 0 is ever written
+        alignas(256) __nv_bfloat16 x_norm[MaskedDrawInput::kRows][kHiddenSize];
+        double  scores[MaskedDrawInput::kRows];
+        int32_t ids[MaskedDrawInput::kRows];
+        alignas(256) ds41::token_list::List lists[(1 + kWorldSize) * ds41::token_list::kMaxRows]; // own ones, then those of all ranks
+    };
+    struct MaskedDrawHost {
+        MaskedDrawInput            in;
+        DistributedArgmaxCandidate best[MaskedDrawInput::kRows];
+        ds41::token_list::List     lists[kWorldSize * ds41::token_list::kMaxRows]; // rank 0 only
+    };
+    uint64_t lists_wanted_ = 0u; // rows of the last pass that have lists, one bit each
+    MaskedDrawDevice* d_masked_        = nullptr;
+    float*            d_masked_logits_ = nullptr; // [kRows, head_rows], or that for every rank
+    MaskedDrawHost*   h_masked_        = nullptr; // pinned
+    float*            h_row_logits_    = nullptr; // pinned [kRows, kVocabSize], rank 0 only
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);
@@ -5663,14 +5978,19 @@ private:
         return w;
     }
     bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, bool& out_large_banks, std::string* err_out);
+    bool alloc_writable_slabs(uint32_t slots_per_layer, uint64_t slot_bytes);
     void destroy_nvme_offload(bool preserve_gpu_bufs) noexcept;
     bool init_tp2_display_carveout(int cuda_device) noexcept;
     // Latches an NVMe fault for the GPU and stops the transport, so that the peer rank fails too instead of waiting.
     void poison_nvme_offload() noexcept;
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
-    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
+    void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows, bool final_chunk = false) noexcept;
+    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, uint32_t* d_pool_used, cudaStream_t to,
                          std::string* err_out);
+    struct GuessInput { const __nv_bfloat16 *first, *second; };
+    bool guesses_layer(int target, int M, const __nv_bfloat16* x) const;
+    bool fork_guess(cudaStream_t& on, std::string* err_out);
     bool run_nvme_offload_moe_routed(
         int layer_id,
         int M,
@@ -5686,17 +6006,18 @@ private:
         bool force_prefill_kernels,
         const std::function<bool()>& start_shared,  // DS41_OFFLOAD_DOORBELL_FIRST, else it does nothing
         const std::function<bool()>& finish_shared, // starts it as well if nobody has
-        const __nv_bfloat16* d_x_norm,
+        bool shared_beside,                         // it runs on s_aux_, not on stream_ in finish_shared()
+        GuessInput input,
         float* d_moe_out,
         const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
         bool one_w2,
         std::string* err_out
     );
     // Launches the guess of the cold experts of `layer_id + 1` on `s_aux_`, behind the request that `stream_` has just
-    // posted. `launched` = false when this layer or pass does not predict. The caller joins `s_aux_` before `d_x_norm`
+    // posted. `launched` = false when this layer or pass does not predict. The caller joins `s_aux_` before the inputs
     // or the request number change.
     bool launch_offload_router_pred(
-        int layer_id, int M, const __nv_bfloat16* d_x_norm, bool& launched, std::string* err_out);
+        int layer_id, int M, GuessInput input, bool& launched, std::string* err_out);
 
     // One prefill chunk of a layer for the TP=2 wave sweep (src/runtime/26b_tp2_prefill_waves.cuh).
     struct Tp2PrefillChunk {
@@ -5710,6 +6031,7 @@ private:
         std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
         std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
         const ds41::tp2_prefill_tma::JoinedRows* joined = nullptr; // the rows of several chunks, see tp2_join_chunks()
+        const ds41::w2_group::Tables* grouped = nullptr; // DS41_PREFILL_W2_GROUP: the pairs of an expert in another order
     };
     // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared pass one chunk of up
     // to eight prompts.
@@ -5752,7 +6074,8 @@ private:
     bool tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int bank, std::array<const uint8_t*, kNumRoutedExperts>& cold,
                        std::string* err_out);
     bool tp2_launch_wave(const Tp2PrefillChunk& chunk, int s, int ei_begin, int ei_count, int bank,
-                         bool cold, bool only, bool with_w2, std::string* err_out);
+                         bool cold, bool only, bool with_w2, std::string* err_out,
+                         const int32_t* w13_map = nullptr, int w13_count = 0);
     // `one_w2`: the waves run W1/W3 only and leave the weights of W2 in d_tp2_pf_slot_ptrs_, for one chunk.
     bool run_tp2_prefill_wave_sweep(int layer, int prestream_layer, bool bulk_cold,
                                     Tp2PrefillChunk* chunks, int n_chunks,
@@ -5779,6 +6102,32 @@ private:
         bool                                      in_rows = false; // the waves ran W2 too, the output is in d_shared_out_
     } tp2_w2_layer_;
     bool  tp2_w2_short_ = false;  // a layer had no room, which the log tells once
+    // DS41_PREFILL_W2_GROUP (include/ds41_prefill_w2_group.hpp), for the single W2 pass only.
+    bool init_tp2_groups();
+    void release_tp2_groups(bool preserve_gpu_bufs) noexcept;
+    bool tp2_groups_for(int rows) const noexcept; // may a chunk of the single W2 pass sort its rows? Every rank finds the same
+    // The same in the paired 32K layer of four ranks.
+    void init_p32k_groups();
+    void release_p32k_groups(bool preserve_gpu_bufs) noexcept;
+    ds41::w2_group::Layout p32k_groups_for(const ds41::paired_32k::Paired32kChunkTransportPlan& c0,
+                                           const ds41::paired_32k::Paired32kChunkTransportPlan& c1,
+                                           const std::array<int, 4>& rows, bool disjoint_local_q) const noexcept;
+    bool                   p32k_group_ready_   = false;
+    void*                  d_p32k_group_mem_   = nullptr;
+    int32_t*               h_p32k_group_saved_ = nullptr; // pinned [encoder layers], only for DS41_PROFILE_PREFILL
+    ds41::w2_group::Tables p32k_group_tab_{};
+    ds41::w2_group::Layout p32k_group_{}; // of the running pair
+    bool tp2_launch_groups(int rows, const int32_t* d_num_active, std::string* err_out);
+    void tp2_take_groups(int layer, Tp2PrefillChunk& chunk) noexcept; // or not, if the counts promise nothing
+    bool     tp2_group_ready_ = false;
+    void*    d_tp2_group_mem_ = nullptr;
+    int32_t* h_tp2_group_bounds_ = nullptr; // pinned [3 * experts]
+    ds41::w2_group::Tables tp2_group_tab_{};
+    struct {                                // of the running layer
+        bool                    on = false;
+        bool                    counted = false; // the guard has the counts of the map
+        ds41::w2_group::Halves  halves{};
+    } tp2_group_;
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
     bool init_tp2_join();
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.
@@ -5795,7 +6144,11 @@ private:
     }
 
     // Waits until the proxy has answered the last decode step, so that the banks and slots are free for a prefill.
+    bool tp2_drain_idle(std::string* err_out);
+    bool tp2_finish_broken_pass(std::string* err_out);
     bool tp2_quiesce_decode(std::string* err_out);
+    // Launches the promotions that an earlier layer has held back. `pass_ends`: whatever the layer at hand misses.
+    bool tp2_promote_held(bool pass_ends, std::string* err_out);
 
     // Layer-major encoder, src/runtime/28c_tp1_layer_major.cuh.
     struct Tp1LmFrame { // what one chunk keeps while the others run
@@ -5904,6 +6257,13 @@ private:
     void tp2_trace_flush() noexcept;
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
+    uint64_t tp2_early_w13_used_         = 0;    // layers
+    int      tp2_early_w13_rows_         = 0;    // DS41_PREFILL_EARLY_W13, scalar waves only
+    bool     tp2_early_w13_chunk_        = false;
+    int      tp2_few_guesses_rows_       = 0;    // DS41_PREFILL_FEW_GUESSES
+    bool     tp2_few_guesses_chunk_      = false;
+    int      tp2_seed_beside_rows_       = 0;    // DS41_PREFILL_SEED_BESIDE
+    bool     tp2_seed_beside_chunk_      = false;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     int      tp2_prefill_seed_rows_      = 128;  // from this many prompt rows on, set with the line above
     ds41::tp2_idle::IdleLoad tp2_idle_{};        // DS41_TP2_IDLE_LOAD, src/runtime/26d_tp2_idle_load.cuh
@@ -5912,6 +6272,9 @@ private:
     uint32_t tp2_idle_bad_               = 0u;   // the GPU found a bad expert in the last piece
     uint64_t tp2_prefill_seed_tag_       = 0ULL;
     ds41::tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
+    ds41::tp2::NewChatRule tp2_new_chat_{}; // DS41_TP2_NEW_CHAT
+    bool     tp2_alone_                  = false; // no other request, and the admission serial of this one
+    uint64_t tp2_lone_id_                = 0ULL;
     int      tp2_experts_fd_          = -1;
     uint64_t tp2_residency_digest_u64_ = 0ULL;
     uint64_t tp2_step_id_             = 1ULL;
@@ -5936,10 +6299,16 @@ private:
     std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kPrefillScratchBanks> tp2_prefill_bank_slabs_{};
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};
     ds41::router_pred::Config  tp2_router_pred_{};    // DS41_OFFLOAD_ROUTER_PRED*
+    ds41::router_pred::RunKey  tp2_run_key_{};
+    ds41::router_pred::GuessSwitch tp2_guess_switch_{};  // only with `by_misses`
+    bool                       tp2_router_guesses_ = true; // in this decode pass
+    bool                       tp2_step_decoded_   = false; // this step had a pass whose experts the directory looks up
     bool                       offload_doorbell_first_ = false; // DS41_OFFLOAD_DOORBELL_FIRST
     bool                       offload_doorbell_first_ran_ = false; // a pass has taken it, and the log says so
     ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload
     ds41::tp2::Tp2HostNumaSlab tp2_probation_slab_{}; // W13 bytes read ahead for the next layer
+    std::vector<ds41::tp2::Tp2HostNumaSlab> tp2_writable_slabs_; // DS41_TP1_ROTATE_SLOTS
+    ds41::tp2::DriveCells      tp2_drive_cells_{};
     ds41::tp2::Tp2ExpertCacheDir         tp2_cache_dir_{};
     ds41::tp2::NvmeArbiter               tp2_arbiter_{};
     ds41::tp2::Tp2NvmeUringEngine        tp2_uring_{};
@@ -5970,13 +6339,15 @@ private:
     int32_t*       d_tp2_cold_eids_     = nullptr; // [384]
     int32_t*       d_tp2_num_hot_         = nullptr; // [1]
     int32_t*       d_tp2_num_cold_        = nullptr; // [1]
-    int32_t*       d_tp2_num_misses_      = nullptr; // [1]
+    int32_t*       d_tp2_num_misses_      = nullptr; // [kNumLayers] only the split writes it, DS41_GAP_L2PF reads it on s_aux_
     const uint8_t** d_tp2_hot_active_ptrs_  = nullptr; // [384] cudaMalloc device-resident active hot slot ptrs
     const uint8_t** d_tp2_cold_active_ptrs_ = nullptr; // [384] cudaMalloc device-resident active cold slot ptrs
     uint64_t*      d_tp2_step_id_dev_     = nullptr; // [1] cudaMalloc monotonic step_id (CUDA Graph safe!)
     uint8_t*       d_tp2_tok_cold_mask_   = nullptr; // [aligned(max_M, 4)]
     float*         d_tp2_partials_        = nullptr; // [tp2_partials_max_m_ * 6 * kHiddenSize]
-    float*         d_tp2_pred_raw_        = nullptr; // [router_pred::kMaxRows, 384] next layer's router scores
+    float*         d_tp2_pred_raw_        = nullptr; // [router_pred::raw_bytes()] next layer's router scores
+    uint8_t*       d_tp2_pred_gate4_      = nullptr; // [guess_gate::kLayerBytes] per guessed layer, in order (DS41_OFFLOAD_ROUTER_PRED_GATE4)
+    ds41::router_pred::Correction* d_tp2_pred_correction_ = nullptr; // DS41_OFFLOAD_ROUTER_PRED_LEARN
     int32_t*       h_tp2_pf_num_active_   = nullptr; // pinned [1]
     int32_t*       h_tp2_pf_active_exp_   = nullptr; // pinned [384]
     int32_t*       h_tp2_pf_expert_offs_  = nullptr; // pinned [385]
@@ -5992,6 +6363,11 @@ private:
     bool           tp2_promo_late_      = false;   // DS41_TP2_PROMO_STREAM: s_promo_ has the promotions of a layer, up to the split of the next one
     bool           tp2_cold_beside_     = false;   // DS41_TP2_COLD_BESIDE: s_promo_ has the cold experts of a layer, up to its combine
     bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
+    int            tp2_promo_in_wait_   = 0;       // DS41_TP2_PROMO_IN_WAIT
+    bool           tp2_rotate_idle_     = false;
+    bool           tp2_pass_open_       = false;   // ... and a decode pass has begun and not reached its end
+    bool           link_guard_          = false;
+    int            tp2_engram_in_wait_  = 0;       // DS41_TP2_ENGRAM_IN_WAIT
     bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 
     // DS41_TP2_PREFILL_TMA: the tensor maps of every expert slot and the tables of the two banks
@@ -6008,6 +6384,7 @@ private:
 
     // DS41_PREFILL_JOIN_CHUNKS: one CSR over all chunks of a sweep
     bool             tp2_join_on_       = false;
+    bool             tp1_block_w2_      = false;
     Tp2PrefillChunk  tp2_join_{};                 // its tables
     ds41::tp2_prefill_tma::JoinedRows tp2_join_rows_{};
     int32_t*         h_tp2_join_tab_    = nullptr; // pinned: active experts, offsets, then JoinFirst
@@ -6016,14 +6393,17 @@ private:
     float*           d_tp2_join_pair_rw_     = nullptr;
     uint8_t*         d_tp2_join_pair_slot_   = nullptr;
 
-    // DS41_PREFILL_COPY_COLD: slots in device memory for the cold experts of a joined wave. The layer-major pass borrows
-    // them with its frames (Tp1LmOps::borrow) and gives them back with them, so the list is empty outside of that pass.
+    // DS41_PREFILL_COPY_COLD: slots borrowed with the layer-major frames, or from scratch for one shared sweep.
+    ds41::tp2_ws::Span    tp2_shared_copy_range_{};
+    uint64_t              tp2_shared_copy_slots_ = 0; // 0: DS41_PREFILL_SHARED_COPY has no effect
+    uint64_t              tp2_shared_copies_     = 0; // experts copied there
+    int                   tp2_sp_scratch_        = 0; // DS41_TP2_SP_SCRATCH as agreed; 1 if 2 finds no slot
     int                   tp2_copy_slots_ = 0;
     std::vector<uint8_t*> tp2_copy_refs_;
 };
 
 // Lightweight debug/unit-test wrappers around the runtime's exact MXFP8 linear kernels
-// (used by `tests/test_pass8b_sharded_reads.cu` for real-pack 0-ULP parity & microbenchmarks).
+// (used by `tests/test_sharded_reads.cu` for real-pack 0-ULP parity & microbenchmarks).
 void debug_act_quant_mxfp8(
     const __nv_bfloat16* d_x_bf16,
     uint8_t* d_act_fp8,
@@ -6042,7 +6422,7 @@ cudaError_t debug_linear_fp8_prequant(
     cudaStream_t stream
 );
 
-// Pass 15S Wave 1: Direct 0-ULP GPU verification hooks for cert_int8 M <= 64 and fused router M <= 8
+// Wave 1: Direct 0-ULP GPU verification hooks for cert_int8 M <= 64 and fused router M <= 8
 bool debug_verify_cert_int8_wide_parity_gpu(
     int M,
     int V_local,
@@ -6052,7 +6432,7 @@ bool debug_verify_cert_int8_wide_parity_gpu(
     std::string* err_out = nullptr
 );
 
-// Pass 17C: Exhaustive 0-ULP GPU verification + cold-L2 GB10 benchmark hook
+// Exhaustive 0-ULP GPU verification + cold-L2 GB10 benchmark hook
 //   mode: 0 = Legacy Baseline (scalar uint2 + unpruned FP64 Gumbel)
 //         1 = Stage 17C-1 (TC-INT8 + Integer-Philox LUT)
 //         2 = Stage 17C-2A (Split-Nibble hi4 82.7 MB -> Direct BF16)

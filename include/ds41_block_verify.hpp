@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_block_verify.hpp — Pass 8C Distributed Exact Block Verification
+// include/ds41_block_verify.hpp — Distributed Exact Block Verification
 //   (Sun et al., NeurIPS 2024 / ICLR 2025 & Leviathan et al. 2023)
 //
 // Strictly 100% mathematically lossless exact target distribution `p` at T > 0
@@ -139,7 +139,7 @@ enum class SpecVerifyPolicy : int32_t {
     Gumbel  = 0, // Always Shared-Gumbel (default)
     Token   = 1, // Always Leviathan TokenVerify
     Block   = 2, // Always Sun et al. BlockVerify
-    C1Block = 3, // Pass 19A: BlockVerify when active_reqs == 1 && temp > 0, Shared-Gumbel when active_reqs >= 2
+    C1Block = 3, // BlockVerify when active_reqs == 1 && temp > 0, Shared-Gumbel when active_reqs >= 2
 };
 
 inline const char* spec_verify_policy_name(SpecVerifyPolicy p) noexcept {
@@ -178,6 +178,37 @@ inline SpecVerifyPolicy parse_spec_verify_policy_env() noexcept {
     return parse_spec_verify_policy(std::getenv("DS41_SPEC_VERIFY_MODE"));
 }
 
+// Settings that a sampled check other than gumbel cannot keep its promise with. The start is refused with this text.
+struct VerifySettings {
+    int  world_size        = 1;
+    bool batch_invariant   = true;  // DS41_BATCH_INVARIANT_EXACT
+    bool propcal_5x4       = true;  // DS41_PROPCAL_5X4
+    bool propcal_online    = true;  // DS41_PROPCAL_ONLINE, after settle_online()
+    bool qmix_all_depths   = true;  // DS41_QMIX_ALL_DEPTHS
+    bool calibrate         = false; // DS41_PROPOSAL_CALIBRATE
+    int  copy_draft_chats  = 0;     // DS41_COPY_DRAFT_CHATS
+    bool copy_draft        = true;  // DS41_COPY_DRAFT
+};
+inline const char* refused_verify_settings(SpecVerifyPolicy policy, const VerifySettings& s) noexcept {
+    if (policy == SpecVerifyPolicy::Gumbel) return nullptr;
+    // What a rank sends depends on memory that only this rank may be short of, and what it learns on the number of chats.
+    if (policy != SpecVerifyPolicy::Token && s.world_size > 1 && s.propcal_5x4 && s.propcal_online) {
+        return "DS41_SPEC_VERIFY_MODE=block and c1_block on several Sparks do not work with DS41_PROPCAL_ONLINE=1: the Sparks could "
+               "wait for each other for good, and the text of a seed could depend on other chats. Leave out DS41_PROPCAL_ONLINE";
+    }
+    // The check would use draft probabilities of an earlier step.
+    if (s.calibrate && !s.propcal_5x4 && s.qmix_all_depths) {
+        return "DS41_SPEC_VERIFY_MODE=token, block and c1_block do not work with DS41_PROPOSAL_CALIBRATE=1 and DS41_PROPCAL_5X4=0: "
+               "tokens would come with wrong probabilities. Leave out one of the two";
+    }
+    // c1_block uses its own check only for a chat that writes alone, and the number of chats is then always one.
+    if (policy != SpecVerifyPolicy::C1Block && s.batch_invariant && s.copy_draft && s.copy_draft_chats > 0) {
+        return "DS41_SPEC_VERIFY_MODE=token and block do not work with DS41_COPY_DRAFT_CHATS: the text of a seed would depend on the "
+               "number of chats. Leave it out, or set DS41_BATCH_INVARIANT_EXACT=0";
+    }
+    return nullptr;
+}
+
 inline SpecVerifyMode resolve_step_verify_mode(
     SpecVerifyPolicy policy,
     int32_t active_reqs
@@ -209,13 +240,19 @@ DS41_BV_HD uint64_t derive_step_seed(uint64_t base_seed, uint64_t step_counter) 
     return z ^ (z >> 31);
 }
 
-// Eligibility check for exact distributed Token/Block verification.
-// Cleanly falls back to Shared Gumbel / greedy whenever T <= 0, top_p < 1, or top_k > 0.
-inline bool can_use_exact_verify(SpecVerifyMode mode, const SampleParams& sp) noexcept {
+// Both verifiers subtract log Z from logit / T, also for the residual. Keep
+// at least 35 fraction bits in FP64 for |logit| <= 128. Below this use the
+// target's own draw, before picking a step seed or a draft length.
+inline constexpr float kMinVerifyTemperature = 0x1p-10f;
+inline bool verify_temperature_ok(double t) noexcept {
+    return std::isfinite(t) && t >= kMinVerifyTemperature;
+}
+
+inline bool can_use_exact_verify(SpecVerifyMode mode, const SampleParams& sp, double gcouple = 1.0) noexcept {
     if (mode == SpecVerifyMode::Gumbel) return false;
-    if (!std::isfinite(sp.temperature) || sp.temperature <= 0.0f) return false;
+    if (!verify_temperature_ok(sp.temperature) || !verify_temperature_ok(sp.temperature * gcouple)) return false;
     if (!std::isfinite(sp.top_p) || sp.top_p < 1.0f) return false;
-    if (sp.top_k > 0) return false;
+    if (sp.top_k > 0 || sp.min_p > 0.0f) return false;
     return true;
 }
 
@@ -1046,7 +1083,7 @@ inline CpuVerifyResult verify_block_distributed_cpu(
 }
 
 // ============================================================================
-// Pass 12C: GPU-Resident 2-Round Distributed Block-Verify Records
+// GPU-Resident 2-Round Distributed Block-Verify Records
 //   (Trivially copyable POD structs shared across Host & CUDA Device)
 // ============================================================================
 
@@ -1067,7 +1104,7 @@ struct DeviceBlockVerifyResult {
     int32_t correction_or_bonus_tok = -1; // residual winner (tau < K) or bonus winner (tau == K)
     int32_t proposed_count          = 0;  // K in [0..kBvMaxK]
     int32_t needs_fallback          = 0;  // 1 iff correction_or_bonus_tok < 0 (degenerate zero residual)
-    int32_t fork_sib_bonus_tok      = -1; // Pass 15J: exact target bonus token for fork sibling row (<0 if unused)
+    int32_t fork_sib_bonus_tok      = -1; // exact target bonus token for fork sibling row (<0 if unused)
     int32_t pad0                    = 0;  // explicit 8-byte alignment for double arrays
     double  w[kBvMaxK + 1]{};             // exact w[0..K]
     double  log_w[kBvMaxK + 1]{};         // exact log_w[0..K]
@@ -1075,7 +1112,7 @@ struct DeviceBlockVerifyResult {
 };
 
 // ============================================================================
-// Pass 12C: Exact Block Acceptance Telemetry, Off-Policy Identities &
+// Exact Block Acceptance Telemetry, Off-Policy Identities &
 //   Strictly-Causal Online Proposal Calibration (100% Lossless!)
 // ============================================================================
 
@@ -1465,7 +1502,7 @@ private:
 };
 
 // ============================================================================
-// Pass 19A: Exact Compensated Double-Double (106-bit) Empty-Residual Repair
+// Exact Compensated Double-Double (106-bit) Empty-Residual Repair
 //   Eliminates non-exact unconditional-target fallback when FP64 logZ/exp
 //   rounding produces zero positive residual entries at depth a < K (`TVD = 0`).
 // ============================================================================

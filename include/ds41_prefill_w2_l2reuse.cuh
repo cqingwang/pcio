@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w2_l2reuse.cuh — Pass 24A 0-ULP Blackwell sm_121a Prefill W2 Kernel
+// include/ds41_prefill_w2_l2reuse.cuh — 0-ULP Blackwell sm_121a Prefill W2 Kernel
 //   1. __maxnreg__(128) (same 1 CTA/SM @ 512T -> 0 bytes stack frame, 0 spills!)
 //   2. Compile-time unrolled K-loop + unrolled cp.async with hoisted per-tile
 //      act_fp8/W2 base pointers. InterWidth 576: 5 steps (4x128 + 1x64).
@@ -64,6 +64,7 @@ struct P24aCyclic3Tx {};
 // Base of a Tx that holds the output, shared expert and ticket pointers of several chunks: the tiles have the rows of all
 // of them (ds41_tp2_prefill_tma.cuh). One rank stores everything itself.
 struct P24aJoinedTag {};
+struct P24aBlockedRows;
 template <class Tx>
 inline constexpr bool p24a_joined_v = std::is_base_of_v<P24aJoinedTag, Tx>;
 template <class Tx>
@@ -450,15 +451,16 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
         // ---- 2. Routed W2 Tile (Unrolled K-loop, Sibling act_fp8 L2 Reuse, TX L2::evict_first) ----
         const int rem_rt = FUSE_SHARED ? (rem_all - n_sh_mtiles * cur_grp) : rem_all;
         const int wt         = p39e::tile_row(rem_rt, cur_grp);
-        const int loc_in_grp = rem_rt - wt * cur_grp;
-        const int nt_loc     = nt_base + loc_in_grp;
-        const int col_global = (nt256_start + nt_loc) * N_TILE;
+        int loc_in_grp = rem_rt - wt * cur_grp;
 
         const int ei      = tile_ei[wt];
-        const int m_off   = tile_moff[wt];
+        int m_off         = tile_moff[wt];
         const int e       = active_exp[ei];
         const int p0      = expert_offs[ei];
         const int m_cnt   = (expert_ends ? expert_ends[ei] : expert_offs[ei + 1]) - p0;
+        if constexpr (std::is_same_v<Tx, P24aBlockedRows>) p39e::block_w2(m_cnt, m_off, loc_in_grp);
+        const int nt_loc     = nt_base + loc_in_grp;
+        const int col_global = (nt256_start + nt_loc) * N_TILE;
         const int m_valid = min(M_TILE, m_cnt - m_off);
 
         const uint8_t* w2_e = w2_ptrs[e];

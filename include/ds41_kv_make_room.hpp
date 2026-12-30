@@ -7,6 +7,11 @@ namespace ds41::kv_vmm {
 
 enum class MakeRoom { kFatal, kShort, kEnough };
 
+// The KV slabs that a request may map before its image: one, the headroom, and those for its own pages if they are known.
+inline uint64_t spare_slabs(int headroom_slabs, int own_pages, int slab_pages) noexcept {
+    return static_cast<uint64_t>(headroom_slabs) + 1u + (static_cast<uint64_t>(own_pages) + slab_pages - 1u) / slab_pages;
+}
+
 // Rank 0, no request active. Unmaps empty KV slabs, then drops parked prompts one by one, least recently used first,
 // until `need_mib` + `spare_mib` of RAM are free. The spare is for KV that the request maps itself. Drops nothing when
 // `reclaimable_mib`, all KV that can be unmapped, would not free `need_mib`.

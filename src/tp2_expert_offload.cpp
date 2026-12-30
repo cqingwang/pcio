@@ -7,11 +7,15 @@
 
 #if defined(__linux__)
 #include <csignal>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
 #include <linux/io_uring.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #endif
 
@@ -135,29 +139,33 @@ Tp2HostNumaSlab::Tp2HostNumaSlab(Tp2HostNumaSlab&& other) noexcept
       req_bytes_(other.req_bytes_),
       alloc_bytes_(other.alloc_bytes_),
       vmm_handle_(other.vmm_handle_),
+      vmm_mapped_(other.vmm_mapped_),
       is_cuda_vmm_(other.is_cuda_vmm_),
       quarantined_(other.quarantined_) {
     other.ptr_         = nullptr;
     other.req_bytes_   = 0u;
     other.alloc_bytes_ = 0u;
     other.vmm_handle_  = 0ULL;
+    other.vmm_mapped_  = false;
     other.is_cuda_vmm_ = false;
     other.quarantined_ = false;
 }
 
 Tp2HostNumaSlab& Tp2HostNumaSlab::operator=(Tp2HostNumaSlab&& other) noexcept {
     if (this != &other) {
-        free();
+        (void)free();
         ptr_               = other.ptr_;
         req_bytes_         = other.req_bytes_;
         alloc_bytes_       = other.alloc_bytes_;
         vmm_handle_        = other.vmm_handle_;
+        vmm_mapped_        = other.vmm_mapped_;
         is_cuda_vmm_       = other.is_cuda_vmm_;
         quarantined_       = other.quarantined_;
         other.ptr_         = nullptr;
         other.req_bytes_   = 0u;
         other.alloc_bytes_ = 0u;
         other.vmm_handle_  = 0ULL;
+        other.vmm_mapped_  = false;
         other.is_cuda_vmm_ = false;
         other.quarantined_ = false;
     }
@@ -165,7 +173,7 @@ Tp2HostNumaSlab& Tp2HostNumaSlab::operator=(Tp2HostNumaSlab&& other) noexcept {
 }
 
 bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init, bool for_uring_register) noexcept {
-    free();
+    if (!free()) return false;
     if (req_bytes == 0u) return false;
 
 #if defined(DS41_ENABLE_CUDA_VMM)
@@ -206,21 +214,6 @@ bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init, bool for_uring_reg
         return false;
     }
 
-    CUdeviceptr dptr = 0;
-    CUmemGenericAllocationHandle handle = 0;
-    if (api.addr_res(&dptr, aligned, gran, 0, 0ULL) != CUDA_SUCCESS || dptr == 0) {
-        return false;
-    }
-    if (api.create(&handle, aligned, &prop, 0ULL) != CUDA_SUCCESS) {
-        (void)api.addr_free(dptr, aligned);
-        return false;
-    }
-    if (api.map(dptr, aligned, 0u, handle, 0ULL) != CUDA_SUCCESS) {
-        (void)api.release(handle);
-        (void)api.addr_free(dptr, aligned);
-        return false;
-    }
-
     CUmemAccessDesc access[2]{};
     access[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access[0].location.id   = static_cast<int>(dev);
@@ -228,17 +221,57 @@ bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init, bool for_uring_reg
     access[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
     access[1].location.id   = numa_id;
     access[1].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (api.set_acc(dptr, aligned, access, 2u) != CUDA_SUCCESS) {
-        (void)api.unmap(dptr, aligned);
-        (void)api.release(handle);
-        (void)api.addr_free(dptr, aligned);
+
+    struct VmmAllocOps {
+        const CudaVmmDriverApi& api;
+        const CUmemAllocationProp& prop;
+        const CUmemAccessDesc* access;
+        bool addr_res(uint64_t* out, size_t n, size_t g) const noexcept {
+            CUdeviceptr d = 0;
+            if (api.addr_res(&d, n, g, 0, 0ULL) != CUDA_SUCCESS) return false;
+            *out = static_cast<uint64_t>(d);
+            return true;
+        }
+        bool create(uint64_t* out, size_t n) const noexcept {
+            CUmemGenericAllocationHandle h = 0;
+            if (api.create(&h, n, &prop, 0ULL) != CUDA_SUCCESS) return false;
+            *out = static_cast<uint64_t>(h);
+            return true;
+        }
+        bool map(uint64_t d, size_t n, uint64_t h) const noexcept {
+            return api.map(static_cast<CUdeviceptr>(d), n, 0u, static_cast<CUmemGenericAllocationHandle>(h), 0ULL) == CUDA_SUCCESS;
+        }
+        bool set_acc(uint64_t d, size_t n) const noexcept {
+            return api.set_acc(static_cast<CUdeviceptr>(d), n, access, 2u) == CUDA_SUCCESS;
+        }
+        bool unmap(uint64_t d, size_t n) const noexcept {
+            return api.unmap(static_cast<CUdeviceptr>(d), n) == CUDA_SUCCESS;
+        }
+        bool release(uint64_t h) const noexcept {
+            return api.release(static_cast<CUmemGenericAllocationHandle>(h)) == CUDA_SUCCESS;
+        }
+        bool addr_free(uint64_t d, size_t n) const noexcept {
+            return api.addr_free(static_cast<CUdeviceptr>(d), n) == CUDA_SUCCESS;
+        }
+    };
+
+    VmmSlabState st{};
+    if (!vmm_slab_alloc(st, aligned, gran, VmmAllocOps{api, prop, access})) {
+        ptr_         = reinterpret_cast<void*>(static_cast<uintptr_t>(st.dptr));
+        req_bytes_   = 0u;
+        alloc_bytes_ = st.alloc_bytes;
+        vmm_handle_  = st.handle;
+        vmm_mapped_  = st.mapped;
+        is_cuda_vmm_ = st.quarantined;
+        quarantined_ = st.quarantined;
         return false;
     }
 
-    ptr_         = reinterpret_cast<void*>(dptr);
+    ptr_         = reinterpret_cast<void*>(static_cast<uintptr_t>(st.dptr));
     req_bytes_   = req_bytes;
-    alloc_bytes_ = aligned;
-    vmm_handle_  = static_cast<uint64_t>(handle);
+    alloc_bytes_ = st.alloc_bytes;
+    vmm_handle_  = st.handle;
+    vmm_mapped_  = st.mapped;
     is_cuda_vmm_ = true;
     quarantined_ = false;
     if (zero_init) std::memset(ptr_, 0, aligned);
@@ -257,45 +290,55 @@ bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init, bool for_uring_reg
     req_bytes_   = req_bytes;
     alloc_bytes_ = aligned;
     vmm_handle_  = 0ULL;
+    vmm_mapped_  = false;
     is_cuda_vmm_ = false;
     quarantined_ = false;
     return true;
 #endif
 }
 
-void Tp2HostNumaSlab::free() noexcept {
-    if (!ptr_) {
-        quarantined_ = false;
-        return;
-    }
+bool Tp2HostNumaSlab::free() noexcept {
     if (quarantined_) {
-        // Intentionally leak quarantined backing allocation so in-flight kernel DMA cannot UAF.
-        ptr_         = nullptr;
-        req_bytes_   = 0u;
-        alloc_bytes_ = 0u;
-        vmm_handle_  = 0ULL;
-        is_cuda_vmm_ = false;
-        quarantined_ = false;
-        return;
+        // Intentionally retain quarantined backing allocation so in-flight DMA or failed VMM cleanup cannot UAF.
+        return false;
+    }
+    if (!ptr_ && vmm_handle_ == 0ULL) {
+        return true;
     }
 #if defined(DS41_ENABLE_CUDA_VMM)
     if (is_cuda_vmm_) {
         const auto& api = CudaVmmDriverApi::get();
-        if (api.ready) {
-            const CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr_);
-            (void)api.unmap(dptr, alloc_bytes_);
-            if (vmm_handle_ != 0ULL) {
-                (void)api.release(static_cast<CUmemGenericAllocationHandle>(vmm_handle_));
+        VmmSlabState st{
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr_)),
+            alloc_bytes_,
+            vmm_handle_,
+            vmm_mapped_,
+            quarantined_,
+        };
+        struct VmmFreeOps {
+            const CudaVmmDriverApi& api;
+            bool ready() const noexcept { return api.ready; }
+            bool unmap(uint64_t d, size_t n) const noexcept {
+                return api.unmap(static_cast<CUdeviceptr>(d), n) == CUDA_SUCCESS;
             }
-            (void)api.addr_free(dptr, alloc_bytes_);
+            bool release(uint64_t h) const noexcept {
+                return api.release(static_cast<CUmemGenericAllocationHandle>(h)) == CUDA_SUCCESS;
+            }
+            bool addr_free(uint64_t d, size_t n) const noexcept {
+                return api.addr_free(static_cast<CUdeviceptr>(d), n) == CUDA_SUCCESS;
+            }
+        };
+        const bool ok = vmm_slab_free(st, VmmFreeOps{api});
+        ptr_         = reinterpret_cast<void*>(static_cast<uintptr_t>(st.dptr));
+        alloc_bytes_ = st.alloc_bytes;
+        vmm_handle_  = st.handle;
+        vmm_mapped_  = st.mapped;
+        quarantined_ = st.quarantined;
+        if (ok) {
+            req_bytes_   = 0u;
+            is_cuda_vmm_ = false;
         }
-        ptr_         = nullptr;
-        req_bytes_   = 0u;
-        alloc_bytes_ = 0u;
-        vmm_handle_  = 0ULL;
-        is_cuda_vmm_ = false;
-        quarantined_ = false;
-        return;
+        return ok;
     }
 #endif
     std::free(ptr_);
@@ -303,8 +346,10 @@ void Tp2HostNumaSlab::free() noexcept {
     req_bytes_   = 0u;
     alloc_bytes_ = 0u;
     vmm_handle_  = 0ULL;
+    vmm_mapped_  = false;
     is_cuda_vmm_ = false;
     quarantined_ = false;
+    return true;
 }
 
 // ============================================================================
@@ -464,6 +509,15 @@ public:
     void close_ring() noexcept override {
         if (is_open() && inflight_sqes_ > 0u) {
             cancel_all_inflight();
+        }
+        if (inflight_sqes_ > 0u) {
+            // Reads that did not come back, not even cancelled: they hold their own references to the registered pages, so
+            // an unregister would not end them, and some kernels let it wait for them without a limit. The caller MUST
+            // quarantine the backing slabs; closing the ring gives the rest back.
+            buffers_quarantined_ = true;
+            registered_files_    = false;
+            registered_bufs_     = false;
+            registered_fd_       = -1;
         }
         if (ring_fd_ >= 0 && registered_files_) {
             if (sys_io_uring_register(ring_fd_, IORING_UNREGISTER_FILES, nullptr, 0u) != 0 && errno == EBUSY) {
@@ -1019,6 +1073,96 @@ int open_experts_file_direct(
     bool* out_o_direct_active
 ) noexcept {
     return open_expb_fd_readonly(path, /*use_o_direct=*/true, allow_buffered_fallback, out_o_direct_active);
+}
+
+bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start, uint64_t file_bytes) noexcept {
+    uint64_t fit = 0ULL;
+    for (size_t i = 0u; i < extents.size();) {
+        const FileExtent& first = extents[i];
+        uint64_t bytes = 0ULL;
+        do {
+            bytes += extents[i++].bytes;
+        } while (i < extents.size() && extents[i].known == first.known && extents[i].file_offset == first.file_offset + bytes &&
+                 extents[i].device_offset == first.device_offset + bytes);
+        // The last extent can go on behind the end of the file.
+        bytes = first.file_offset < file_bytes ? std::min(bytes, file_bytes - first.file_offset) : 0ULL;
+        if (!first.known || (device_start + first.device_offset) % kAlignedReadBytes != first.file_offset % kAlignedReadBytes) continue;
+        const uint64_t head = bytes_to_block(first.file_offset, kAlignedReadBytes);
+        if (bytes > head) fit += (bytes - head) / kAlignedReadBytes * kAlignedReadBytes;
+    }
+    return fit > file_bytes / 2u;
+}
+
+uint64_t read_block_device(const std::string& sys, unsigned dev_major, unsigned dev_minor, DriveCommandMap& map) {
+    const auto number = [](const std::string& path, unsigned long long& out) {
+        std::FILE* const f = std::fopen(path.c_str(), "r");
+        if (f == nullptr) return false;
+        const bool ok = std::fscanf(f, "%llu", &out) == 1;
+        std::fclose(f);
+        return ok;
+    };
+    const std::string link = sys + "/dev/block/" + std::to_string(dev_major) + ":" + std::to_string(dev_minor);
+    char* const real = ::realpath(link.c_str(), nullptr);
+    if (real == nullptr) return 0ULL;
+    std::string disk = real;
+    std::free(real);
+    unsigned long long value = 0ULL, start_sectors = 0ULL;
+    bool start_known = true;
+    if (number(disk + "/partition", value)) {
+        start_known = number(disk + "/start", start_sectors);
+        if (!start_known) start_sectors = 0ULL;
+        disk.resize(disk.rfind('/'));
+    }
+    // An NVMe drive behind a network has another transport.
+    char transport[8] = {};
+    if (std::FILE* const f = std::fopen((disk + "/device/transport").c_str(), "r"); f != nullptr) {
+        if (std::fscanf(f, "%7s", transport) != 1) transport[0] = '\0';
+        std::fclose(f);
+    }
+    map.one_nvme = disk.compare(disk.rfind('/') + 1u, 4u, "nvme") == 0 && std::strcmp(transport, "pcie") == 0;
+    if (number(disk + "/queue/max_sectors_kb", value) && value >= kPageBytes / 1024u && value <= kMaxSqeBytes / 1024u) {
+        map.command_bytes = static_cast<uint32_t>(value) * 1024u;
+        map.known         = start_known;
+    }
+    return start_sectors * 512ULL;
+}
+
+DriveCommandMap read_drive_command_map(int fd) {
+    DriveCommandMap map{};
+#if defined(__linux__)
+    struct stat st{};
+    if (fd < 0 || ::fstat(fd, &st) != 0) return map;
+    const uint64_t device_start = read_block_device("/sys", major(st.st_dev), minor(st.st_dev), map);
+    std::vector<FileExtent> extents;
+
+    constexpr uint32_t kBatch = 256u;
+    std::vector<uint64_t> raw((sizeof(struct fiemap) + kBatch * sizeof(struct fiemap_extent)) / sizeof(uint64_t) + 1u);
+    auto* const fm = reinterpret_cast<struct fiemap*>(raw.data());
+    uint64_t at = 0ULL;
+    for (bool last = false; !last;) {
+        std::fill(raw.begin(), raw.end(), 0ULL);
+        fm->fm_start        = at;
+        fm->fm_length       = FIEMAP_MAX_OFFSET - at;
+        fm->fm_extent_count = kBatch;
+        if (::ioctl(fd, FS_IOC_FIEMAP, fm) != 0) {
+            map.borders.clear(); // a file system without this call
+            return map;
+        }
+        if (fm->fm_mapped_extents == 0u) break;
+        for (uint32_t i = 0u; i < fm->fm_mapped_extents; ++i) {
+            const struct fiemap_extent& e = fm->fm_extents[i];
+            if (e.fe_logical > 0ULL) map.borders.push_back(e.fe_logical);
+            extents.push_back(FileExtent{e.fe_logical, e.fe_physical, e.fe_length,
+                (e.fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_NOT_ALIGNED)) == 0u});
+            at   = e.fe_logical + e.fe_length;
+            last = (e.fe_flags & FIEMAP_EXTENT_LAST) != 0u;
+        }
+    }
+    map.blocks_fit = file_blocks_fit(extents, device_start, static_cast<uint64_t>(st.st_size));
+#else
+    (void)fd;
+#endif
+    return map;
 }
 
 } // namespace ds41::tp2

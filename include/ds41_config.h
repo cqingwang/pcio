@@ -57,6 +57,7 @@ inline constexpr int kCandidateBlockSize     = 8;
 inline constexpr int kNumRoutedExperts       = 384;
 inline constexpr int kNumSharedExperts       = 1;
 inline constexpr int kTopK                   = 6;
+inline constexpr int kLongChunkRows          = 18432; // most rows of a prompt pass (DS41_PREFILL_LONG_ROWS), a usual chunk has 16,384
 inline constexpr int kMoeInterSize           = 2304;
 inline constexpr int kMoeInterPerRank        = kMoeInterSize / kWorldSize; // 576
 inline constexpr float kRoutedScalingFactor  = 1.5f;
@@ -110,6 +111,13 @@ inline constexpr int kImageTokenId           = 129264;
 inline constexpr int kBosTokenId             = 0;
 inline constexpr int kEosTokenId             = 1;
 inline constexpr int kPadTokenId             = 2;
+inline constexpr int kUserTokenId            = 128803; // starts a message of the user in the prompt format of the model
+inline constexpr int kAssistantTokenId       = 128804; // starts an answer
+// Ids of the model's tokenizer.json, the same in the built-in test vocabulary of the front end.
+inline constexpr int kThinkStartTokenId      = 128821; // <think>, last token of a thinking prompt
+inline constexpr int kThinkEndTokenId        = 128822; // </think>, stands there once the thinking was dropped
+// Shortest prompt whose end is copied to the host (checkpoint 0).
+inline constexpr int kPromptCkptMinTokens    = 512;
 
 // GB10 hardware constants & hard safety floors
 inline constexpr double kGb10ClockCapMhz     = 2200.0;
@@ -124,7 +132,8 @@ inline constexpr uint64_t resolve_min_free_ram_mib(uint64_t cfg_min_free_ram_mib
 }
 inline constexpr uint64_t kOdirectAlignBytes = 65536; // 64 KiB O_DIRECT alignment
 
-// Batching limits (v0.3 supports C1..C64 slots, up to M=512 decode rows, 12 prose / 256 copy spec rows)
+// Batching limits (default 64 slots; opt-in up to 128 resident slots via DS41_MAX_SLOTS=128,
+// with at most kMaxActiveRequests = 64 running concurrently and the rest available for parked prefixes)
 inline constexpr int kMaxVerifyRows = 192;
 inline constexpr int kDsparkRouterWords = 8;
 inline constexpr int kDsparkRouterRows = 32 * kDsparkRouterWords;
@@ -132,7 +141,9 @@ inline constexpr bool dspark_router_rows_ok(int rows) noexcept {
     return rows > 0 && rows <= kDsparkRouterRows;
 }
 static_assert(kMaxVerifyRows <= kDsparkRouterRows && kDsparkRouterRows * kDsparkTopK < 65536);
-inline constexpr int kMaxSlots               = 64;
+inline constexpr int kMaxActiveRequests      = 64;  // max concurrent running requests & low FaultSink width
+inline constexpr int kMaxSlots               = 128; // max resident slots (running + parked conversations)
+static_assert(kMaxActiveRequests == 64 && kMaxSlots == 128 && kMaxActiveRequests <= kMaxSlots);
 inline constexpr int kMaxProseSpecRowsPerReq = 12;  // 1 root + variable-length Markov/EAGLE tree
 inline constexpr int kMaxCopySpecRowsPerReq  = 256; // 8 -> 32 -> 64 -> 128 -> 192 -> 256 copy verifier
 inline constexpr int kMaxSpecRowsPerReq      = 12;  // backward-compatible alias

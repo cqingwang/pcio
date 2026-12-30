@@ -222,10 +222,10 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             const auto at = [&](auto*& ptr, ds41::tp1_lm::Buffer b) {
                 const auto& p = loan.at[static_cast<size_t>(s)][static_cast<size_t>(b)];
                 if (p.layer < 0) return; // stays the one of the runtime
-                const auto l = static_cast<size_t>(p.layer);
-                const uint64_t first = rt.tp2_cache_dir_.layer(static_cast<uint32_t>(p.layer)).base_cap(); // without the loan
+                const auto l = static_cast<uint32_t>(p.layer);
+                const uint32_t first = rt.tp2_cache_dir_.layer(l).base_cap(); // without the loan
                 ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(
-                    rt.tp2_resident_cuda_ptrs_[l] + first * rt.tp2_pool_backing_.resident_slot_stride() + p.offset);
+                    rt.tp2_pool_backing_.fixed_slot_address(l, first) + p.offset);
             };
             Tp1LmFrame& f = frames[static_cast<size_t>(s)];
             f.h4_b   = rt.d_h4_b_;
@@ -493,14 +493,12 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, s_w2_, comm_stream_, stream_}) {
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) mark_teardown_quarantined();
         }
-        if (h_fault_sink_ != nullptr && slot_ids[0] < kMaxSlots) {
-            ++fault_seq_;
-            __atomic_store_n(h_fault_sink_->slot_fault + slot_ids[0], fault_seq_, __ATOMIC_RELEASE);
-        }
+        record_host_slot_fault(slot_ids[0]);
         (void)kv_pool_.reset_slot(slot_ids[0]);
         return false;
     };
     const auto one_by_one = [&](const char* reason) {
+        if (weights_->world_size() > 1) tp2_alone_ = false; // the command of a group does not tell the other rank
         const uint64_t n = ++tp1_lm_fallbacks_;
         if (n <= 3ULL || (n & (n - 1ULL)) == 0ULL) {
             std::fprintf(stderr, "[ds41_tp1_lm] %d chunks of %d rows run one by one: %s (count=%llu)\n",
@@ -524,6 +522,9 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     if (c1_moe_pdl_redasync_fatal_ || mhc_recovery_fatal_ || teardown_quarantined() || nvme_offload_is_faulted()) {
         if (err_out) *err_out = "Runtime faulted before layer-major prefill (fail-closed)";
         return false;
+    }
+    if (pre_think_ckpt_enabled_) {
+        arm_pre_think_capture(slot_ids, token_ids, positions, M, prompt_total_len, out);
     }
     const char* reason = tp1_lm_reject_reason(slot_ids, positions, group, out, prompt_total_len);
     ds41::tp1_lm::Loan loan{};
@@ -584,9 +585,7 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     forward_is_prefill_ = true;
     if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, /*prefill=*/true);
     if (!ops.prefetch_engram_series()) ops.prefetch_engram(0, 0); // loads behind layer 0
-    if (tp2_seeds_from(M)) {
-        tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[M - 1], positions[M - 1], static_cast<uint64_t>(M));
-    }
+    tp2_begin_seed_chunk(slot_ids, positions, M);
     tp2_pf_end_layer_ = kNumEncoderLayers;
 
     if (!ds41::tp1_lm::run_layer_major(ops, group.count)) return fail();

@@ -1,6 +1,7 @@
 // tests/test_kv_vmm_host.cpp — Host unit & fault-injection tests for Elastic CUDA VMM KV Pool (`DS41_KV_VMM`)
 // Uses unconditional REQ_CHECK (never assert) so release builds (-DNDEBUG -Werror) exercise every invariant.
 #include "ds41_ctrl_fastpath.hpp"
+#include "ds41_engram_prewarm.hpp"
 #include "ds41_kv_grow.hpp"
 #include "ds41_kv_make_room.hpp"
 #include "ds41_kv_vmm.hpp"
@@ -8,6 +9,7 @@
 #include "ds41_prefix_resume.hpp"
 #include "ds41_spec.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -16,10 +18,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <fstream>
+#include <iterator>
 #include <new>
 #include <poll.h>
 #include <sys/socket.h>
+#include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -453,6 +460,8 @@ static void test_zero_heap_allocations_on_hot_tx_path() {
         // Lineage-aware LRU eviction selection MUST perform 0 heap allocations!
         const int32_t victim = pm.select_lru_evict_slot(/*exclude=*/-1);
         REQ_CHECK(victim == 3); // lineage {1,2} touched at tick 4 > slot 3 at tick 3!
+        pm.set_branches(true); // DS41_PREFIX_BRANCHES: neither does the other choice
+        REQ_CHECK(pm.select_lru_evict_slot(-1) >= 0);
 
         REQ_CHECK(guard.count() == 0ULL);
     }
@@ -760,6 +769,78 @@ static void test_vmm_env_defaults_and_rollback() {
     for (const char* k : keys) ::unsetenv(k);
 }
 
+// What EngramStore::init_hot_cache() grants: the engine's own rule for the setting, its fresh cap, and the 4-way cache's rule.
+static size_t hot_cache_grant_mib(const char* setting, size_t avail_mib, uint64_t floor_mib, size_t behind_mib, bool readable = true) {
+    const auto r = ds41::engram_pw::parse_engram_cache_mib_spec(setting, avail_mib, readable, behind_mib, 3072u,
+                                                               static_cast<size_t>(floor_mib));
+    const size_t mib = std::min(r.cache_mib, compute_vmm_engram_hard_cap_mib(avail_mib, readable, floor_mib, behind_mib));
+    const size_t rc4 = ds41::engram_pw::rowcache_4way_mib(mib, r.used_auto_mode);
+    return rc4 > 0u ? rc4 : mib;
+}
+
+static void test_hot_cache_leaves_the_startup_buffers() {
+    // Static KV: the Engram buffers of the pre-touch (one node, two nodes with 16,384 and 18,432 rows, none) come behind the cache.
+    for (const size_t later : {624u, 217u, 244u, 0u}) {
+        for (const uint64_t floor : {3072ULL, 3584ULL, 8192ULL}) {
+            for (const char* setting : {"0", "384", "4096", "auto"}) {
+                for (size_t avail = 0u; avail < 24000u; avail += 13u) {
+                    const size_t got = hot_cache_grant_mib(setting, avail, floor, later);
+                    REQ_CHECK(got == 0u || avail >= floor + later + got);
+                    // An explicit size that fits together with them is granted in full, as before.
+                    const size_t before = hot_cache_grant_mib(setting, avail, floor, 0u);
+                    if (std::strcmp(setting, "auto") != 0 && avail >= floor + later + before) REQ_CHECK(got == before);
+                }
+            }
+        }
+    }
+    // 800 MiB above the floor: 384 and 624 would end 208 MiB below it.
+    REQ_CHECK(hot_cache_grant_mib("384", 3584u + 800u, 3584ULL, 0u) == 384u);
+    REQ_CHECK(hot_cache_grant_mib("384", 3584u + 800u, 3584ULL, 624u) == 176u);
+    // Nobody knows the free RAM: no cache.
+    for (const char* setting : {"384", "4096", "auto"}) REQ_CHECK(hot_cache_grant_mib(setting, 0u, 3584ULL, 624u, false) == 0u);
+
+    // Elastic KV, the default: only the floor and the KV reserve count. Free RAM and reserve of v0.19.0 on one and two nodes.
+    REQ_CHECK(compute_vmm_engram_hard_cap_mib(7457u, true, 3584ULL, 3208u) == 665u);
+    REQ_CHECK(hot_cache_grant_mib("384", 7457u, 3584ULL, 3208u) == 384u);
+    REQ_CHECK(compute_vmm_engram_hard_cap_mib(8172u, true, 3584ULL, 3208u) == 1380u);
+    REQ_CHECK(hot_cache_grant_mib("384", 8172u, 3584ULL, 3208u) == 384u);
+
+    // The last check: one rank below the floor (0 = the coordinator) or one that does not answer, and every rank stops.
+    const auto sent = [](const WireVmmMsg&) noexcept { return true; };
+    for (int bad = 0; bad <= 3; ++bad) {
+        WireVmmMsg fin[3]{};
+        REQ_CHECK(!run_coord_ack_barrier(7u, 3, bad != 0, 0u,
+            [&](int w, const WireVmmMsg& m) noexcept { fin[w] = m; return true; },
+            [&](int w, WireVmmMsg& m) noexcept {
+                m = WireVmmMsg{kVmmMsgMagic, 7u, 1u, w + 1 != bad ? uint8_t{1} : uint8_t{0}, 0u, 0u};
+                return true;
+            }));
+        for (int w = 0; w < 3; ++w) {
+            REQ_CHECK(fin[w].magic == kVmmMsgMagic && fin[w].phase == 2u && fin[w].ok == 0u);
+            REQ_CHECK(!run_worker_ack_barrier(7u, w + 1 != bad, 0u, sent,
+                                              [&](WireVmmMsg& m) noexcept { m = fin[w]; return true; }));
+        }
+    }
+    REQ_CHECK(!run_coord_ack_barrier(7u, 1, true, 0u, [](int, const WireVmmMsg&) noexcept { return true; },
+                                     [](int, WireVmmMsg&) noexcept { return false; }));
+    REQ_CHECK(!run_worker_ack_barrier(7u, true, 0u, sent, [](WireVmmMsg&) noexcept { return false; }));
+
+    // The rest reads the engine's source only: each kind of KV has its own reserve, static KV the one of the pre-touch, that
+    // reserve reaches the cache with the fresh cap on, and the last check has no condition.
+    std::ifstream in("src/engine/14_c_api.cuh");
+    std::string api((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    api.erase(std::remove_if(api.begin(), api.end(), [](char c) { return c == ' ' || c == '\n'; }), api.end());
+    const std::string rows = "(std::max(eng->max_prefill_chunk,eng->prefill_chunks.long_rows))";
+    const auto has = [&](const std::string& text) { return api.find(text) != std::string::npos; };
+    REQ_CHECK(has("kv_pending_reserve_mib=std::min<size_t>(unmapped_mib,vcfg.engram_reserve_mib);"));
+    REQ_CHECK(has("compute_vmm_engram_hard_cap_mib(boot_avail_mib,has_boot_avail,eff_min_free_mib,kv_pending_reserve_mib);"));
+    REQ_CHECK(has("behindthecache.kv_pending_reserve_mib=(eng->engram_store.startup_bytes" + rows + "+1048575u)/1048576u;}"));
+    REQ_CHECK(has("init_hot_cache(/*kv_budget_mib=*/kv_pending_reserve_mib,"));
+    REQ_CHECK(has("engram_hard_cap_mib,/*vmm_enforce_floor=*/true,/*vmm_hard_floor_mib=*/eff_min_free_mib);"));
+    REQ_CHECK(has("eng->engram_store.pretouch_for_max_batch" + rows + ";"));
+    REQ_CHECK(has("beforeemittingREADY!{size_tready_avail_mib=0u;"));
+}
+
 static void test_meminfo_engram_floor_and_startup_digest() {
     uint64_t mib = 0ULL;
     const char* s1 = "MemTotal: 1024 kB\nMemAvailable:   16384000 kB\n";
@@ -830,267 +911,292 @@ struct FourRankCluster {
     }
 };
 
-static void test_four_rank_protocol_real_threads_and_faults() {
-    // 1. Happy path: 4 ranks grow commit + worker pressure propagation + shrink commit + shrink reject
-    {
-        FourRankCluster cl;
-        cl.init();
-        const std::vector<int32_t> grow_slabs = {0, 1};
-        const uint32_t tx1 = 101u;
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+// The votes of two to four ranks, message by message as on the links (hypercube_allgather_host_small, ring3_host_allgather),
+// so a fault can reach one rank and not another.
+struct RingVote {
+    static constexpr int64_t kUsualWaitMs = 5000; // DualRailRoceLink::kDefaultWaitMs
+    struct Seen { unsigned cast = 0u, yes = 0u; }; // a bit for each rank
+    // What one rank passes to run_ring_*.
+    struct Rank {
+        RingVote& ring;
+        int r;
+        bool vote(bool yes, bool* all_yes) { return ring.cast(r, yes, all_yes); }
+        void set_wait_ms(int64_t ms) { ring.wait_ms[r] = ms > 0 ? ms : kUsualWaitMs; }
+    };
 
-        GrowVoteOutcome w_out[3]{};
-        std::thread workers[3];
-        for (int w = 0; w < 3; ++w) {
-            workers[w] = std::thread([&, w]() {
-                const int r = w + 1;
-                const uint8_t press = (r == 2) ? uint8_t{1} : uint8_t{0}; // Rank 2 reports pressure!
-                w_out[w] = run_worker_grow_transaction(
-                    tx1, /*already_faulted=*/false, press,
-                    [&]() noexcept { return cl.vmm[r].map_slabs(grow_slabs, cl.be[r]); },
-                    [&]() noexcept { return cl.vmm[r].unmap_slabs(grow_slabs, cl.be[r]); },
-                    [&](const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.worker_fds[w], &m, sizeof(m), dl); },
-                    [&](WireVmmMsg& m) noexcept { return cl.worker_rx[w].read_exact_deadline(cl.worker_fds[w], &m, sizeof(m), 3000); });
-            });
-        }
-        bool any_press = false;
-        const GrowVoteOutcome c_out = run_coord_grow_transaction(
-            tx1, 3, 0u,
-            [&]() noexcept { return cl.vmm[0].map_slabs(grow_slabs, cl.be[0]); },
-            [&]() noexcept { return cl.vmm[0].unmap_slabs(grow_slabs, cl.be[0]); },
-            [&](int w, const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.coord_fds[w], &m, sizeof(m), dl); },
-            [&](int w, WireVmmMsg& m) noexcept { return sock_recv_deadline(cl.coord_fds[w], &m, sizeof(m), dl); },
-            &any_press);
-        for (int w = 0; w < 3; ++w) workers[w].join();
+    const int world;
+    const int64_t speedup;             // divides all times
+    int fail_rank = -1, fail_step = 0; // this rank fails before its n-th send or receive
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<Seen> box[4][4]; // [from][to]
+    bool gone[4]{};             // never answers again
+    int steps[4]{}, votes[4]{};
+    int64_t wait_ms[4]{kUsualWaitMs, kUsualWaitMs, kUsualWaitMs, kUsualWaitMs};
 
-        REQ_CHECK(c_out == GrowVoteOutcome::kCommitted);
-        REQ_CHECK(any_press); // Worker 2's pressure flag propagated to Rank 0!
-        for (int w = 0; w < 3; ++w) REQ_CHECK(w_out[w] == GrowVoteOutcome::kCommitted);
-        for (int r = 0; r < 4; ++r) {
-            REQ_CHECK(cl.vmm[r].mapped_slabs() == 2);
-            REQ_CHECK(cl.vmm[r].physical_mapped_bytes() == cl.be[r].count_mapped() * (2u << 20));
-        }
-
-        // Shrink pre-mutation REJECT when Rank 1 holds a live page in slab 1 (0 ranks unmap!)
-        const int32_t live_pg = cl.vmm[1].alloc_page();
-        REQ_CHECK(live_pg == 0);
-        const std::vector<int32_t> shrink_slabs = {0};
-        const uint32_t tx2 = 102u;
-        ShrinkVoteOutcome sw_out[3]{};
-        for (int w = 0; w < 3; ++w) {
-            workers[w] = std::thread([&, w]() {
-                const int r = w + 1;
-                sw_out[w] = run_worker_shrink_transaction(
-                    tx2, false, 0u,
-                    [&]() noexcept {
-                        return cl.vmm[r].validate_shrink_slabs(shrink_slabs)
-                            ? ShrinkValResult::kValid : ShrinkValResult::kRejectClean;
-                    },
-                    [&]() noexcept { return cl.vmm[r].unmap_slabs(shrink_slabs, cl.be[r]); },
-                    [&](const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.worker_fds[w], &m, sizeof(m), dl); },
-                    [&](WireVmmMsg& m) noexcept { return cl.worker_rx[w].read_exact_deadline(cl.worker_fds[w], &m, sizeof(m), 3000); });
-            });
-        }
-        const ShrinkVoteOutcome sc_out = run_coord_shrink_transaction(
-            tx2, 3, 0u,
-            [&]() noexcept {
-                return cl.vmm[0].validate_shrink_slabs(shrink_slabs)
-                    ? ShrinkValResult::kValid : ShrinkValResult::kRejectClean;
-            },
-            [&]() noexcept { return cl.vmm[0].unmap_slabs(shrink_slabs, cl.be[0]); },
-            [&](int w, const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.coord_fds[w], &m, sizeof(m), dl); },
-            [&](int w, WireVmmMsg& m) noexcept { return sock_recv_deadline(cl.coord_fds[w], &m, sizeof(m), dl); });
-        for (int w = 0; w < 3; ++w) workers[w].join();
-        REQ_CHECK(sc_out == ShrinkVoteOutcome::kRejected);
-        for (int w = 0; w < 3; ++w) REQ_CHECK(sw_out[w] == ShrinkVoteOutcome::kRejected);
-        for (int r = 0; r < 4; ++r) REQ_CHECK(cl.vmm[r].mapped_slabs() == 2); // zero ranks mutated!
-
-        // Free page on Rank 1, now shrink COMMITS across all 4 ranks!
-        REQ_CHECK(cl.vmm[1].free_page(live_pg));
-        const uint32_t tx3 = 103u;
-        for (int w = 0; w < 3; ++w) {
-            workers[w] = std::thread([&, w]() {
-                const int r = w + 1;
-                sw_out[w] = run_worker_shrink_transaction(
-                    tx3, false, 0u,
-                    [&]() noexcept {
-                        return cl.vmm[r].validate_shrink_slabs(shrink_slabs)
-                            ? ShrinkValResult::kValid : ShrinkValResult::kRejectClean;
-                    },
-                    [&]() noexcept { return cl.vmm[r].unmap_slabs(shrink_slabs, cl.be[r]); },
-                    [&](const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.worker_fds[w], &m, sizeof(m), dl); },
-                    [&](WireVmmMsg& m) noexcept { return cl.worker_rx[w].read_exact_deadline(cl.worker_fds[w], &m, sizeof(m), 3000); });
-            });
-        }
-        const ShrinkVoteOutcome sc2 = run_coord_shrink_transaction(
-            tx3, 3, 0u,
-            [&]() noexcept {
-                return cl.vmm[0].validate_shrink_slabs(shrink_slabs)
-                    ? ShrinkValResult::kValid : ShrinkValResult::kRejectClean;
-            },
-            [&]() noexcept { return cl.vmm[0].unmap_slabs(shrink_slabs, cl.be[0]); },
-            [&](int w, const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.coord_fds[w], &m, sizeof(m), dl); },
-            [&](int w, WireVmmMsg& m) noexcept { return sock_recv_deadline(cl.coord_fds[w], &m, sizeof(m), dl); });
-        for (int w = 0; w < 3; ++w) workers[w].join();
-        REQ_CHECK(sc2 == ShrinkVoteOutcome::kCommitted);
-        for (int w = 0; w < 3; ++w) REQ_CHECK(sw_out[w] == ShrinkVoteOutcome::kCommitted);
-        for (int r = 0; r < 4; ++r) REQ_CHECK(cl.vmm[r].mapped_slabs() == 1);
-
-        // Async GPU fault discovered during shrink validation on Worker 2 -> ALL 4 ranks escalate to kFatal!
-        const uint32_t tx4 = 104u;
-        const std::vector<int32_t> shrink_slabs2 = {1};
-        for (int w = 0; w < 3; ++w) {
-            workers[w] = std::thread([&, w]() {
-                const int r = w + 1;
-                sw_out[w] = run_worker_shrink_transaction(
-                    tx4, false, 0u,
-                    [&]() noexcept {
-                        if (r == 2) return ShrinkValResult::kFatal; // simulates newly published GPU fence loss!
-                        return cl.vmm[r].validate_shrink_slabs(shrink_slabs2)
-                            ? ShrinkValResult::kValid : ShrinkValResult::kRejectClean;
-                    },
-                    [&]() noexcept { return cl.vmm[r].unmap_slabs(shrink_slabs2, cl.be[r]); },
-                    [&](const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.worker_fds[w], &m, sizeof(m), dl); },
-                    [&](WireVmmMsg& m) noexcept { return cl.worker_rx[w].read_exact_deadline(cl.worker_fds[w], &m, sizeof(m), 3000); });
-            });
-        }
-        const ShrinkVoteOutcome sc3 = run_coord_shrink_transaction(
-            tx4, 3, 0u,
-            [&]() noexcept {
-                return cl.vmm[0].validate_shrink_slabs(shrink_slabs2)
-                    ? ShrinkValResult::kValid : ShrinkValResult::kRejectClean;
-            },
-            [&]() noexcept { return cl.vmm[0].unmap_slabs(shrink_slabs2, cl.be[0]); },
-            [&](int w, const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.coord_fds[w], &m, sizeof(m), dl); },
-            [&](int w, WireVmmMsg& m) noexcept { return sock_recv_deadline(cl.coord_fds[w], &m, sizeof(m), dl); });
-        for (int w = 0; w < 3; ++w) workers[w].join();
-        REQ_CHECK(sc3 == ShrinkVoteOutcome::kFatal);
-        for (int w = 0; w < 3; ++w) REQ_CHECK(sw_out[w] == ShrinkVoteOutcome::kFatal);
-        for (int r = 0; r < 4; ++r) REQ_CHECK(cl.vmm[r].mapped_slabs() == 1); // zero ranks unmapped!
+    explicit RingVote(int w = 4, int64_t times = 1) : world(w), speedup(times) {}
+    std::chrono::milliseconds scaled(int64_t ms) const { return std::chrono::milliseconds(ms / speedup); }
+    bool send(int r, int to, Seen s) {
+        const std::lock_guard<std::mutex> lk(m);
+        if (++steps[r] == fail_step && r == fail_rank) return false;
+        box[r][to].push_back(s);
+        cv.notify_all();
+        return true;
     }
-
-    // 2. Rank 2 rejects cleanly -> ALL 4 ranks roll back cleanly (`kRejected`, 0 physical bytes)
-    {
-        FourRankCluster cl;
-        cl.init();
-        cl.be[2].fail_map_clean_after = 2; // Rank 2 rejects
-        const std::vector<int32_t> slabs = {0, 1};
-        const uint32_t tx = 201u;
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
-
-        GrowVoteOutcome w_out[3]{};
-        std::thread workers[3];
-        for (int w = 0; w < 3; ++w) {
-            workers[w] = std::thread([&, w]() {
-                const int r = w + 1;
-                w_out[w] = run_worker_grow_transaction(
-                    tx, false, 0u,
-                    [&]() noexcept { return cl.vmm[r].map_slabs(slabs, cl.be[r]); },
-                    [&]() noexcept { return cl.vmm[r].unmap_slabs(slabs, cl.be[r]); },
-                    [&](const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.worker_fds[w], &m, sizeof(m), dl); },
-                    [&](WireVmmMsg& m) noexcept { return cl.worker_rx[w].read_exact_deadline(cl.worker_fds[w], &m, sizeof(m), 3000); });
-            });
+    bool recv(int r, int from, Seen& s) {
+        std::unique_lock<std::mutex> lk(m);
+        if (++steps[r] == fail_step && r == fail_rank) return false;
+        auto& b = box[from][r];
+        (void)cv.wait_for(lk, scaled(wait_ms[r]), [&] { return !b.empty() || gone[from]; });
+        if (b.empty()) return false;
+        s.cast |= b.front().cast;
+        s.yes |= b.front().yes;
+        b.pop_front();
+        return true;
+    }
+    bool cast(int r, bool yes, bool* all_yes) {
+        ++votes[r];
+        Seen s{1u << r, yes ? 1u << r : 0u};
+        bool ok = true;
+        if (world == 3) {
+            const int next = (r + 1) % 3, prev = (r + 2) % 3;
+            const Seen mine = s;
+            ok = send(r, next, mine) && send(r, prev, mine) && recv(r, next, s) && recv(r, prev, s);
+        } else {
+            for (int hop = 1; ok && hop < world; hop *= 2) ok = send(r, r ^ hop, s) && recv(r, r ^ hop, s);
         }
-        const GrowVoteOutcome c_out = run_coord_grow_transaction(
-            tx, 3, 0u,
-            [&]() noexcept { return cl.vmm[0].map_slabs(slabs, cl.be[0]); },
-            [&]() noexcept { return cl.vmm[0].unmap_slabs(slabs, cl.be[0]); },
-            [&](int w, const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.coord_fds[w], &m, sizeof(m), dl); },
-            [&](int w, WireVmmMsg& m) noexcept { return sock_recv_deadline(cl.coord_fds[w], &m, sizeof(m), dl); });
-        for (int w = 0; w < 3; ++w) workers[w].join();
+        if (!ok) leave(r);
+        *all_yes = ok && s.yes == (1u << world) - 1u;
+        return ok && s.cast == (1u << world) - 1u;
+    }
+    void leave(int r) {
+        const std::lock_guard<std::mutex> lk(m);
+        gone[r] = true;
+        cv.notify_all();
+    }
+    template<class Fn>
+    void on_all(Fn&& rank_fn) {
+        std::thread t[4];
+        for (int r = 0; r < world; ++r) t[r] = std::thread([&, r]() { rank_fn(r); });
+        for (int r = 0; r < world; ++r) t[r].join();
+    }
+};
 
-        REQ_CHECK(c_out == GrowVoteOutcome::kRejected);
-        for (int w = 0; w < 3; ++w) REQ_CHECK(w_out[w] == GrowVoteOutcome::kRejected);
-        for (int r = 0; r < 4; ++r) {
-            REQ_CHECK(cl.vmm[r].mapped_slabs() == 0);
-            REQ_CHECK(cl.vmm[r].physical_mapped_bytes() == 0u);
-            REQ_CHECK(cl.be[r].count_mapped() == 0u);
+// The pools of all ranks, which grow and shrink together through the votes.
+struct RankPools {
+    const int world;
+    ElasticKvVmm vmm[4];
+    FakeVmmBackend be[4];
+    TxOutcome out[4]{};
+    bool press[4]{};
+    std::function<bool(int)> pressed = [](int) { return false; }; // is rank r short of memory now
+
+    explicit RankPools(int w = 4) : world(w) {
+        const size_t pbytes[2] = {18432u, 4352u};
+        for (int r = 0; r < world; ++r) {
+            REQ_CHECK(vmm[r].init(8192, 2048, 2u * 1024u * 1024u, 2, pbytes));
+            be[r].init_from(vmm[r]);
         }
     }
-
-    // 3. Rank 2 rejects AND Rank 3 fails rollback -> Phase 4 escalates ALL 4 ranks to `kFatal`!
-    {
-        FourRankCluster cl;
-        cl.init();
-        cl.be[2].fail_map_clean_after = 2;
-        cl.be[3].fail_unmap_after = 0; // Rank 3 cannot roll back!
-        const std::vector<int32_t> slabs = {0};
-        const uint32_t tx = 301u;
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
-
-        GrowVoteOutcome w_out[3]{};
-        std::thread workers[3];
-        for (int w = 0; w < 3; ++w) {
-            workers[w] = std::thread([&, w]() {
-                const int r = w + 1;
-                w_out[w] = run_worker_grow_transaction(
-                    tx, false, 0u,
-                    [&]() noexcept { return cl.vmm[r].map_slabs(slabs, cl.be[r]); },
-                    [&]() noexcept { return cl.vmm[r].unmap_slabs(slabs, cl.be[r]); },
-                    [&](const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.worker_fds[w], &m, sizeof(m), dl); },
-                    [&](WireVmmMsg& m) noexcept { return cl.worker_rx[w].read_exact_deadline(cl.worker_fds[w], &m, sizeof(m), 3000); });
-            });
-        }
-        const GrowVoteOutcome c_out = run_coord_grow_transaction(
-            tx, 3, 0u,
-            [&]() noexcept { return cl.vmm[0].map_slabs(slabs, cl.be[0]); },
-            [&]() noexcept { return cl.vmm[0].unmap_slabs(slabs, cl.be[0]); },
-            [&](int w, const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.coord_fds[w], &m, sizeof(m), dl); },
-            [&](int w, WireVmmMsg& m) noexcept { return sock_recv_deadline(cl.coord_fds[w], &m, sizeof(m), dl); });
-        for (int w = 0; w < 3; ++w) workers[w].join();
-
-        REQ_CHECK(c_out == GrowVoteOutcome::kFatal);
-        for (int w = 0; w < 3; ++w) REQ_CHECK(w_out[w] == GrowVoteOutcome::kFatal);
-        REQ_CHECK(cl.vmm[3].quarantined());
+    void grow(RingVote& v, const std::vector<int32_t>& slabs, int slow_rank = -1, int64_t slow_ms = 0) {
+        v.on_all([&](int r) {
+            out[r] = run_ring_grow(
+                [&]() noexcept { return pressed(r); },
+                [&]() noexcept {
+                    if (r == slow_rank) std::this_thread::sleep_for(v.scaled(slow_ms));
+                    return vmm[r].map_slabs(slabs, be[r]);
+                },
+                [&]() noexcept { return vmm[r].unmap_slabs(slabs, be[r]); }, RingVote::Rank{v, r}, &press[r]);
+        });
     }
+    void shrink(RingVote& v, const std::vector<int32_t>& slabs, int fatal_rank = -1, int slow_rank = -1, int64_t slow_ms = 0) {
+        v.on_all([&](int r) {
+            out[r] = run_ring_shrink(
+                [&]() noexcept { return pressed(r); },
+                [&]() noexcept {
+                    if (r == fatal_rank) return ShrinkValResult::kFatal;
+                    return vmm[r].validate_shrink_slabs(slabs) ? ShrinkValResult::kValid : ShrinkValResult::kRejectClean;
+                },
+                [&]() noexcept {
+                    if (r == slow_rank) std::this_thread::sleep_for(v.scaled(slow_ms));
+                    return vmm[r].unmap_slabs(slabs, be[r]);
+                },
+                RingVote::Rank{v, r}, &press[r]);
+        });
+    }
+    void expect(TxOutcome want, int mapped) const {
+        for (int r = 0; r < world; ++r) {
+            REQ_CHECK(out[r] == want);
+            REQ_CHECK(vmm[r].mapped_slabs() == mapped);
+            REQ_CHECK(vmm[r].physical_mapped_bytes() == be[r].count_mapped() * (2u << 20));
+        }
+    }
+};
 
-    // 4. Asymmetric missing Phase 3 ACK + bounded deadline -> NEVER hangs, Coordinator returns kFatal!
+static void test_ring_grow_and_shrink() {
+    const auto expect_votes = [](const RingVote& v, int n) { for (const int got : v.votes) REQ_CHECK(got == n); };
     {
-        FourRankCluster cl;
-        cl.init();
-        const std::vector<int32_t> slabs = {0};
-        const uint32_t tx = 401u;
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto dl = t0 + std::chrono::milliseconds(80); // tight 80ms deadline
+        RankPools p;
+        p.pressed = [](int r) { return r == 2; };
+        { RingVote v; p.grow(v, {0, 1}); p.expect(TxOutcome::kCommitted, 2); expect_votes(v, 2); }
+        for (const bool pr : p.press) REQ_CHECK(pr); // every rank learns that rank 2 is short of memory
+        p.pressed = [](int) { return false; };
+        const int32_t live = p.vmm[1].alloc_page();
+        REQ_CHECK(live == 0);
+        { RingVote v; p.shrink(v, {0}); p.expect(TxOutcome::kRejected, 2); expect_votes(v, 3); } // rank 1 needs slab 0: no rank unmaps
+        for (const bool pr : p.press) REQ_CHECK(!pr);
+        REQ_CHECK(p.vmm[1].free_page(live));
+        { RingVote v; p.shrink(v, {0}); p.expect(TxOutcome::kCommitted, 1); expect_votes(v, 4); }
+        { RingVote v; p.shrink(v, {1}, /*fatal_rank=*/2); p.expect(TxOutcome::kFatal, 1); expect_votes(v, 1); } // a lost GPU fence
+        p.be[3].fail_unmap_after = 0;
+        { RingVote v; p.shrink(v, {1}); expect_votes(v, 3); } // rank 3 cannot unmap
+        for (const TxOutcome o : p.out) REQ_CHECK(o == TxOutcome::kFatal);
+        REQ_CHECK(p.vmm[3].quarantined());
+    }
+    { // Rank 2 has no memory: all ranks undo the growth.
+        RankPools p;
+        p.be[2].fail_map_clean_after = 2;
+        RingVote v;
+        p.grow(v, {0, 1});
+        p.expect(TxOutcome::kRejected, 0);
+        expect_votes(v, 3);
+    }
+    { // Rank 2 has no memory and rank 3 cannot undo its part.
+        RankPools p;
+        p.be[2].fail_map_clean_after = 2;
+        p.be[3].fail_unmap_after = 0;
+        RingVote v;
+        p.grow(v, {0});
+        for (const TxOutcome o : p.out) REQ_CHECK(o == TxOutcome::kFatal);
+        expect_votes(v, 2);
+        REQ_CHECK(p.vmm[3].quarantined());
+    }
+}
 
-        std::thread workers[3];
-        for (int w = 0; w < 3; ++w) {
-            workers[w] = std::thread([&, w]() {
-                const int r = w + 1;
-                if (w == 2) {
-                    // Simulate Rank 3 sending Phase 1 OK, receiving Phase 2 COMMIT, then stalling before Phase 3 ACK!
-                    (void)cl.vmm[r].map_slabs(slabs, cl.be[r]);
-                    const WireVmmMsg p1{kVmmMsgMagic, tx, 1u, 1u, 0u, 0u};
-                    (void)sock_send_deadline(cl.worker_fds[w], &p1, sizeof(p1), dl);
-                    WireVmmMsg dec{};
-                    (void)cl.worker_rx[w].read_exact_deadline(cl.worker_fds[w], &dec, sizeof(dec), 200);
-                    // Send only 3 partial bytes of Phase 3 ACK and stall!
-                    const uint8_t partial[3] = {1, 2, 3};
-                    (void)::send(cl.worker_fds[w], partial, sizeof(partial), 0);
-                    return;
+// Rank 2 is short of memory only while it holds the slab. Each rank looks once, when just its last vote is missing, so every rank
+// learns how things stand after the change and not before it.
+static void test_ring_pressure_after_the_change() {
+    RankPools p;
+    const auto run = [&p](bool shrink, TxOutcome want, int mapped, int votes, bool short_now) {
+        RingVote v;
+        int looks[4]{};
+        p.pressed = [&](int r) {
+            REQ_CHECK(v.votes[r] == votes - 1 && ++looks[r] == 1);
+            return r == 2 && p.vmm[r].mapped_slabs() > 0;
+        };
+        if (shrink) p.shrink(v, {0}); else p.grow(v, {0});
+        p.expect(want, mapped);
+        for (int r = 0; r < p.world; ++r) REQ_CHECK(looks[r] == 1 && v.votes[r] == votes && p.press[r] == short_now);
+    };
+    run(false, TxOutcome::kCommitted, 1, 2, true);
+    run(true, TxOutcome::kCommitted, 0, 4, false);
+    p.be[1].fail_map_clean_after = p.be[1].map_calls;
+    run(false, TxOutcome::kRejected, 0, 3, false); // rank 1 refuses, so rank 2 has given its slab back
+}
+
+// One rank fails before any one of its messages, so that some ranks may have a result and others not. With two, three and four
+// ranks, in a growth, a shrink and both when a rank refuses: a rank that reports success or refusal is right about all ranks,
+// and no later vote succeeds.
+static void test_ring_fault_between_two_messages() {
+    int split = 0; // cases in which rank 0 had a result and another live rank had none
+    for (int world = 2; world <= 4; ++world) {
+        for (const bool shrink : {false, true}) {
+            for (const bool refused : {false, true}) {
+                for (int bad = 0; bad < world; ++bad) {
+                    for (int step = 1;; ++step) {
+                        RankPools p(world);
+                        const std::vector<int32_t> slabs = {0};
+                        const int refuser = (bad + 1) % world;
+                        if (shrink) {
+                            for (int r = 0; r < world; ++r) REQ_CHECK(p.vmm[r].map_slabs(slabs, p.be[r]) == MapResult::kOk);
+                            if (refused) REQ_CHECK(p.vmm[refuser].alloc_page() == 0);
+                        } else if (refused) {
+                            p.be[refuser].fail_map_clean_after = 0;
+                        }
+                        RingVote v(world);
+                        v.fail_rank = bad;
+                        v.fail_step = step;
+                        if (shrink) p.shrink(v, slabs); else p.grow(v, slabs);
+                        if (v.steps[bad] < step) break; // the rank was through before: no fault
+                        REQ_CHECK(p.out[bad] == TxOutcome::kFatal);
+                        for (int r = 0; r < world; ++r) {
+                            if (p.out[r] == TxOutcome::kFatal) continue;
+                            REQ_CHECK(p.out[r] == (refused ? TxOutcome::kRejected : TxOutcome::kCommitted));
+                            const int mapped = (shrink == refused) ? 1 : 0;
+                            for (int q = 0; q < world; ++q) REQ_CHECK(p.vmm[q].mapped_slabs() == mapped);
+                            if (r != 0) continue;
+                            for (int q = 1; q < world; ++q) split += (q != bad && p.out[q] == TxOutcome::kFatal) ? 1 : 0;
+                        }
+                        // The ranks with a result go on, the others have latched their fault: the next command fails everywhere.
+                        bool next[4]{};
+                        for (int r = 0; r < world; ++r) if (p.out[r] == TxOutcome::kFatal) v.leave(r);
+                        v.on_all([&](int r) {
+                            if (p.out[r] != TxOutcome::kFatal) next[r] = run_ring_probe(true, [] { return false; }, RingVote::Rank{v, r});
+                        });
+                        for (const bool n : next) REQ_CHECK(!n);
+                    }
                 }
-                (void)run_worker_grow_transaction(
-                    tx, false, 0u,
-                    [&]() noexcept { return cl.vmm[r].map_slabs(slabs, cl.be[r]); },
-                    [&]() noexcept { return cl.vmm[r].unmap_slabs(slabs, cl.be[r]); },
-                    [&](const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.worker_fds[w], &m, sizeof(m), dl); },
-                    [&](WireVmmMsg& m) noexcept { return cl.worker_rx[w].read_exact_deadline(cl.worker_fds[w], &m, sizeof(m), 200); });
-            });
+            }
         }
-        const GrowVoteOutcome c_out = run_coord_grow_transaction(
-            tx, 3, 0u,
-            [&]() noexcept { return cl.vmm[0].map_slabs(slabs, cl.be[0]); },
-            [&]() noexcept { return cl.vmm[0].unmap_slabs(slabs, cl.be[0]); },
-            [&](int w, const WireVmmMsg& m) noexcept { return sock_send_deadline(cl.coord_fds[w], &m, sizeof(m), dl); },
-            [&](int w, WireVmmMsg& m) noexcept { return sock_recv_deadline(cl.coord_fds[w], &m, sizeof(m), dl); });
-        for (int w = 0; w < 3; ++w) workers[w].join();
-        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-
-        REQ_CHECK(c_out == GrowVoteOutcome::kFatal); // Coordinator refused to commit without all Phase 3 ACKs!
-        REQ_CHECK(elapsed_ms < 500);                 // Bounded termination!
     }
+    REQ_CHECK(split > 0);
+    // The last vote of four ranks: rank 3 has talked to rank 2 and fails before it talks to rank 1.
+    RankPools p;
+    RingVote v;
+    v.fail_rank = 3;
+    v.fail_step = 4 + 3; // two votes with two sends and two receives each
+    p.grow(v, {0});
+    REQ_CHECK(p.out[0] == TxOutcome::kCommitted && p.out[2] == TxOutcome::kCommitted);
+    REQ_CHECK(p.out[1] == TxOutcome::kFatal && p.out[3] == TxOutcome::kFatal);
+    for (const auto& pool : p.vmm) REQ_CHECK(pool.mapped_slabs() == 1);
+}
 
+// Votes in a transaction wait longer than others: a rank may cancel a write to the SSD, give back pages or map for seconds.
+static void test_ring_waits_for_a_slow_rank() {
+    constexpr int64_t kSlowMs = 10000; // more than RingVote::kUsualWaitMs, less than kDefaultTxTimeoutMs
+    const auto ready_again = [](const RingVote& v) { for (const int64_t ms : v.wait_ms) REQ_CHECK(ms == RingVote::kUsualWaitMs); };
+    const auto slow = [](const RingVote& v) { std::this_thread::sleep_for(v.scaled(kSlowMs)); };
+    { // The usual wait is not enough.
+        RingVote v(4, 20);
+        bool ok[4]{};
+        v.on_all([&](int r) { bool all = false; if (r == 1) slow(v); ok[r] = v.cast(r, true, &all); });
+        REQ_CHECK(!ok[0]);
+    }
+    { // Eviction and probe.
+        RingVote v(4, 20);
+        bool ok[4]{};
+        v.on_all([&](int r) { if (r == 1) slow(v); ok[r] = run_ring_probe(true, [] { return false; }, RingVote::Rank{v, r}); });
+        for (const bool o : ok) REQ_CHECK(o);
+        ready_again(v);
+    }
+    RankPools p;
+    { RingVote v(4, 20); p.grow(v, {0}, /*slow_rank=*/1, kSlowMs); p.expect(TxOutcome::kCommitted, 1); ready_again(v); }
+    { RingVote v(4, 20); p.shrink(v, {0}, -1, /*slow_rank=*/1, kSlowMs); p.expect(TxOutcome::kCommitted, 0); ready_again(v); }
+    // Rank 3 stays silent before its first vote, or before the last one: no rank hangs, and rank 0 does not report success.
+    for (const int silent_after : {0, 1}) {
+        RankPools q;
+        RingVote v(4, 20);
+        const std::vector<int32_t> slabs = {0};
+        const auto t0 = std::chrono::steady_clock::now();
+        v.on_all([&](int r) {
+            if (r == 3) {
+                bool all = false;
+                if (silent_after == 1) (void)(q.vmm[r].map_slabs(slabs, q.be[r]) == MapResult::kOk && v.cast(r, true, &all));
+                return;
+            }
+            q.out[r] = run_ring_grow(
+                [] { return false; }, [&]() noexcept { return q.vmm[r].map_slabs(slabs, q.be[r]); },
+                [&]() noexcept { return q.vmm[r].unmap_slabs(slabs, q.be[r]); }, RingVote::Rank{v, r});
+        });
+        REQ_CHECK(std::chrono::steady_clock::now() - t0 < 4 * v.scaled(kDefaultTxTimeoutMs));
+        for (int r = 0; r < 3; ++r) {
+            REQ_CHECK(q.out[r] == TxOutcome::kFatal);
+            REQ_CHECK(q.vmm[r].mapped_slabs() == silent_after); // a growth that no rank has agreed to is undone
+        }
+    }
+}
+
+static void test_control_channel_and_nvme_faults() {
     // 5. Partial TCP frame timeout on CtrlRxBuffer::read_exact_deadline
     {
         int sv[2]{-1, -1};
@@ -1604,7 +1710,7 @@ static void test_four_rank_protocol_real_threads_and_faults() {
         }
     }
 
-    // 6. Eviction completion ACK barrier + worker pressure probe
+    // 6. The RAM floor at the start: ACK barrier over TCP + worker pressure
     {
         FourRankCluster cl;
         cl.init();
@@ -1633,7 +1739,6 @@ static void test_four_rank_protocol_real_threads_and_faults() {
     }
 }
 
-// The probe while a request runs: four ranks, two votes each.
 static void test_make_room_idle() {
     using ds41::kv_vmm::MakeRoom;
     // `free` MiB of RAM, `empty` MiB in empty slabs, parked prompts of the given sizes.
@@ -1658,6 +1763,34 @@ static void test_make_room_idle() {
     // Enough, but not the whole spare: every parked prompt goes, and the request is tried again.
     { Box b{4597u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u, 100u) == MakeRoom::kEnough && b.parked.empty()); }
     { Box b{4700u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u, 50u) == MakeRoom::kEnough && b.evicts == 1); }
+    { // Three and four ranks: parked chats have filled the RAM up to one slab above the floor, an image needs 90 MiB there.
+        // New chats fill it again between the images, and none of these is refused.
+        constexpr uint64_t kFloor = 3584u, kNeed = kFloor + 90u, kSlab = 45u;
+        Box b{kFloor + 37u, 0u, std::vector<uint64_t>(34u, 2u * kSlab)};
+        for (int image = 0; image < 50; ++image) {
+            const int before = b.evicts;
+            REQ_CHECK(run(b, kNeed, 3u * kSlab + 32u) == MakeRoom::kEnough && b.evicts - before <= 3 && b.free >= kNeed);
+            while (b.free >= kFloor + 2u * kSlab) { b.free -= 2u * kSlab; b.parked.push_back(2u * kSlab); }
+            REQ_CHECK(b.free < kNeed);
+        }
+    }
+    { // A request that maps more context memory than the headroom takes the room of its image again. The second time room for
+        // both is made (`submit_images_make_room`).
+        constexpr uint64_t kFloor = 3584u, kNeed = kFloor + 90u, kSlab = 45u;
+        for (const uint64_t own : {1u, 4u, 5u, 7u, 40u}) {
+            Box b{kFloor + 37u, 0u, std::vector<uint64_t>(34u, 2u * kSlab)};
+            int rounds = 0;
+            for (bool fits = false; !fits; ++rounds) {
+                REQ_CHECK(rounds < 2);
+                const uint64_t spare = ds41::kv_vmm::spare_slabs(2, rounds == 0 ? 0 : static_cast<int>(own) * 2048, 2048);
+                REQ_CHECK(run(b, kNeed, spare * kSlab + 32u) == MakeRoom::kEnough);
+                fits = b.free >= kNeed + own * kSlab;
+                if (!fits) { b.free -= own * kSlab; b.empty += own * kSlab; } // refused, and what it mapped is empty again
+            }
+            REQ_CHECK(rounds == (own <= 4u ? 1 : 2)); // prompts of two slabs go one by one, so there is a little more
+        }
+        REQ_CHECK(ds41::kv_vmm::spare_slabs(2, 1, 2048) == 4u && ds41::kv_vmm::spare_slabs(0, 2049, 2048) == 3u);
+    }
     // Nothing is dropped when it cannot help.
     { Box b{4000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u, 0u) == MakeRoom::kShort && b.shrinks == 0 && b.evicts == 0); }
     { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, /*known=*/false) == MakeRoom::kShort && b.shrinks == 0); }
@@ -1665,58 +1798,30 @@ static void test_make_room_idle() {
     { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, true, -2, /*fatal_shrink=*/true) == MakeRoom::kFatal); }
 }
 
+// The probe while a request runs: four ranks, two votes each.
 static void test_ring_probe_votes() {
-    struct Vote {
-        std::mutex m;
-        std::condition_variable cv;
-        int in = 0;
-        uint64_t round = 0;
-        bool acc = true;
-        bool result = true;
-        bool cast(bool yes, bool* all_yes) {
-            std::unique_lock<std::mutex> lk(m);
-            acc = acc && yes;
-            const uint64_t mine = round;
-            if (++in == 4) {
-                result = acc;
-                acc = true;
-                in = 0;
-                ++round;
-                cv.notify_all();
-            } else if (!cv.wait_for(lk, std::chrono::seconds(5), [&] { return round != mine; })) {
-                return false; // the ranks disagree on the number of votes
-            }
-            *all_yes = result;
-            return true;
-        }
-    };
     for (int faulted = -1; faulted < 4; ++faulted) {
         for (int pressed = 0; pressed < 16; ++pressed) {
-            Vote v;
+            RingVote v;
             bool ok[4]{}, press[4]{};
-            int votes[4]{};
-            std::thread ranks[4];
-            for (int r = 0; r < 4; ++r) {
-                ranks[r] = std::thread([&, r]() {
-                    ok[r] = run_ring_probe(
-                        r != faulted, ((pressed >> r) & 1) != 0,
-                        [&](bool yes, bool* all) { ++votes[r]; return v.cast(yes, all); }, &press[r]);
-                });
-            }
-            for (auto& t : ranks) t.join();
+            v.on_all([&](int r) {
+                ok[r] = run_ring_probe(r != faulted, [&] { return ((pressed >> r) & 1) != 0; }, RingVote::Rank{v, r}, &press[r]);
+            });
             for (int r = 0; r < 4; ++r) {
                 REQ_CHECK(ok[r] == (faulted < 0));
-                REQ_CHECK(votes[r] == (faulted < 0 ? 2 : 1));
+                REQ_CHECK(v.votes[r] == (faulted < 0 ? 2 : 1));
                 REQ_CHECK(press[r] == (faulted < 0 && pressed != 0));
             }
         }
     }
     // A transport that fails in either vote fails the probe.
-    for (int bad = 1; bad <= 2; ++bad) {
-        int n = 0;
-        bool press = true;
-        REQ_CHECK(!run_ring_probe(true, true, [&](bool, bool* all) { *all = true; return ++n != bad; }, &press));
-        REQ_CHECK(n == bad && !press);
+    for (int step = 1; step <= 8; ++step) {
+        RingVote v;
+        v.fail_rank = 0;
+        v.fail_step = step;
+        bool ok[4]{}, press[4]{true, true, true, true};
+        v.on_all([&](int r) { ok[r] = run_ring_probe(true, [] { return true; }, RingVote::Rank{v, r}, &press[r]); });
+        REQ_CHECK(!ok[0] && !press[0]);
     }
 }
 
@@ -1831,7 +1936,7 @@ static void test_teardown_quarantine_and_transfer_buffer_preservation() {
         REQ_CHECK(!st.gpu_sync_lost());
     }
 
-    // 6. Exhaustive table-driven malformed-status tests (ok=2, ok=99) across EVERY binary receive phase!
+    // 6. Exhaustive table-driven malformed-status tests (ok=2, ok=99) in the ACK barrier!
     for (uint8_t bad_ok : {uint8_t{2}, uint8_t{99}}) {
         // 6a. Coordinator ACK barrier phase 1
         {
@@ -1857,141 +1962,104 @@ static void test_teardown_quarantine_and_transfer_buffer_preservation() {
                 });
             REQ_CHECK(!ok);
         }
-        // 6c. Coordinator grow phase 1
-        {
-            int rb = 0;
-            const auto res = run_coord_grow_transaction(
-                0x773u, 1, 0u,
-                []() noexcept { return MapResult::kOk; },
-                [&]() noexcept { ++rb; return true; },
-                [](int, const WireVmmMsg&) noexcept { return true; },
-                [bad_ok](int, WireVmmMsg& m) noexcept {
-                    m = WireVmmMsg{kVmmMsgMagic, 0x773u, 1u, bad_ok, 0u, 0u};
-                    return true;
-                });
-            REQ_CHECK(res == GrowVoteOutcome::kFatal);
-            REQ_CHECK(rb == 1);
+    }
+}
+
+static void test_map_diag_reasons() {
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kNone), "none") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kOk), "ok") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kFaulted), "faulted") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMeminfoUnreadable), "meminfo_unreadable") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kPreFloor), "pre_floor") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMapTimeout), "map_timeout") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMapRejected), "map_rejected") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMapFatal), "map_fatal") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kPostFloor), "post_floor") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kUnmapFatal), "unmap_fatal") == 0);
+
+    constexpr size_t kGran = size_t{2} << 20;
+    const size_t pbytes[1] = {size_t{2} << 20};
+    ElasticKvVmm vmm;
+    REQ_CHECK(vmm.init(8, 2, kGran, 1, pbytes)); // 4 slabs, 4 MiB each
+
+    struct SlowRollbackBackend final : FakeVmmBackend {
+        int unmap_sleep_ms = 0;
+        bool unmap_granule(int b, size_t g, size_t gran_bytes) override {
+            if (unmap_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(unmap_sleep_ms));
+            return FakeVmmBackend::unmap_granule(b, g, gran_bytes);
         }
-        // 6d. Coordinator grow phase 3 commit ACK
-        {
-            int step = 0;
-            const auto res = run_coord_grow_transaction(
-                0x774u, 1, 0u,
-                []() noexcept { return MapResult::kOk; },
-                []() noexcept { return true; },
-                [](int, const WireVmmMsg&) noexcept { return true; },
-                [&step, bad_ok](int, WireVmmMsg& m) noexcept {
-                    if (step++ == 0) m = WireVmmMsg{kVmmMsgMagic, 0x774u, 1u, 1u, 0u, 0u};
-                    else             m = WireVmmMsg{kVmmMsgMagic, 0x774u, 3u, bad_ok, 0u, 0u};
-                    return true;
-                });
-            REQ_CHECK(res == GrowVoteOutcome::kFatal);
-        }
-        // 6e. Coordinator grow phase 3 rollback ACK
-        {
-            int step = 0;
-            const auto res = run_coord_grow_transaction(
-                0x775u, 1, 0u,
-                []() noexcept { return MapResult::kRejectedClean; },
-                []() noexcept { return true; },
-                [](int, const WireVmmMsg&) noexcept { return true; },
-                [&step, bad_ok](int, WireVmmMsg& m) noexcept {
-                    if (step++ == 0) m = WireVmmMsg{kVmmMsgMagic, 0x775u, 1u, 1u, 0u, 0u};
-                    else             m = WireVmmMsg{kVmmMsgMagic, 0x775u, 3u, bad_ok, 0u, 0u};
-                    return true;
-                });
-            REQ_CHECK(res == GrowVoteOutcome::kFatal);
-        }
-        // 6f. Worker grow phase 2 decision (invalid ok MUST NOT authorize commit; MUST roll back!)
-        {
-            int rb = 0;
-            const auto res = run_worker_grow_transaction(
-                0x776u, false, 0u,
-                []() noexcept { return MapResult::kOk; },
-                [&]() noexcept { ++rb; return true; },
-                [](const WireVmmMsg&) noexcept { return true; },
-                [bad_ok](WireVmmMsg& m) noexcept {
-                    m = WireVmmMsg{kVmmMsgMagic, 0x776u, 2u, bad_ok, 0u, 0u};
-                    return true;
-                });
-            REQ_CHECK(res == GrowVoteOutcome::kFatal);
-            REQ_CHECK(rb == 1);
-        }
-        // 6g. Worker grow phase 4 rollback finality
-        {
-            int step = 0;
-            const auto res = run_worker_grow_transaction(
-                0x777u, false, 0u,
-                []() noexcept { return MapResult::kOk; },
-                []() noexcept { return true; },
-                [](const WireVmmMsg&) noexcept { return true; },
-                [&step, bad_ok](WireVmmMsg& m) noexcept {
-                    if (step++ == 0) m = WireVmmMsg{kVmmMsgMagic, 0x777u, 2u, 0u, 0u, 0u};
-                    else             m = WireVmmMsg{kVmmMsgMagic, 0x777u, 4u, bad_ok, 0u, 0u};
-                    return true;
-                });
-            REQ_CHECK(res == GrowVoteOutcome::kFatal);
-        }
-        // 6h. Coordinator shrink phase 3 clean-reject ACK
-        {
-            int step = 0;
-            const auto res = run_coord_shrink_transaction(
-                0x778u, 1, 0u,
-                []() noexcept { return ShrinkValResult::kRejectClean; },
-                []() noexcept { return true; },
-                [](int, const WireVmmMsg&) noexcept { return true; },
-                [&step, bad_ok](int, WireVmmMsg& m) noexcept {
-                    if (step++ == 0) m = WireVmmMsg{kVmmMsgMagic, 0x778u, 1u, 1u, 0u, 0u};
-                    else             m = WireVmmMsg{kVmmMsgMagic, 0x778u, 3u, bad_ok, 0u, 0u};
-                    return true;
-                });
-            REQ_CHECK(res == ShrinkVoteOutcome::kFatal);
-        }
-        // 6i. Coordinator shrink phase 3 unmap completion
-        {
-            int step = 0;
-            const auto res = run_coord_shrink_transaction(
-                0x779u, 1, 0u,
-                []() noexcept { return ShrinkValResult::kValid; },
-                []() noexcept { return true; },
-                [](int, const WireVmmMsg&) noexcept { return true; },
-                [&step, bad_ok](int, WireVmmMsg& m) noexcept {
-                    if (step++ == 0) m = WireVmmMsg{kVmmMsgMagic, 0x779u, 1u, 1u, 0u, 0u};
-                    else             m = WireVmmMsg{kVmmMsgMagic, 0x779u, 3u, bad_ok, 0u, 0u};
-                    return true;
-                });
-            REQ_CHECK(res == ShrinkVoteOutcome::kFatal);
-        }
-        // 6j. Worker shrink phase 2 invalid decision (MUST NOT invoke unmap!)
-        {
-            int unmaps = 0;
-            const auto res = run_worker_shrink_transaction(
-                0x77Au, false, 0u,
-                []() noexcept { return ShrinkValResult::kValid; },
-                [&]() noexcept { ++unmaps; return true; },
-                [](const WireVmmMsg&) noexcept { return true; },
-                [bad_ok](WireVmmMsg& m) noexcept {
-                    m = WireVmmMsg{kVmmMsgMagic, 0x77Au, 2u, static_cast<uint8_t>(bad_ok + 1u), 0u, 0u};
-                    return true;
-                });
-            REQ_CHECK(res == ShrinkVoteOutcome::kFatal);
-            REQ_CHECK(unmaps == 0);
-        }
-        // 6k. Worker shrink phase 4 finality
-        {
-            int step = 0;
-            const auto res = run_worker_shrink_transaction(
-                0x77Bu, false, 0u,
-                []() noexcept { return ShrinkValResult::kValid; },
-                []() noexcept { return true; },
-                [](const WireVmmMsg&) noexcept { return true; },
-                [&step, bad_ok](WireVmmMsg& m) noexcept {
-                    if (step++ == 0) m = WireVmmMsg{kVmmMsgMagic, 0x77Bu, 2u, 1u, 0u, 0u};
-                    else             m = WireVmmMsg{kVmmMsgMagic, 0x77Bu, 4u, bad_ok, 0u, 0u};
-                    return true;
-                });
-            REQ_CHECK(res == ShrinkVoteOutcome::kFatal);
-        }
+    };
+    SlowRollbackBackend be;
+    be.init_from(vmm);
+
+    MapDiag diag{};
+    int drops = 0;
+    const auto drop_ok = [&]() { ++drops; return true; };
+    const auto unmap_ok = [&](const std::vector<int32_t>& s) { return vmm.unmap_slabs(s, be); };
+    const auto far = std::chrono::steady_clock::time_point::max();
+
+    // 1. Pre-map meminfo unreadable
+    {
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [](uint64_t&) { return false; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kMeminfoUnreadable && !diag.has_before && !diag.has_after && diag.need_mib > 0u);
+    }
+    // 2. Pre-map below floor
+    {
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [](uint64_t& m) { m = 3586u; return true; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kPreFloor && diag.has_before && diag.avail_before_mib == 3586u && !diag.has_after);
+    }
+    // 3. CUDA rejects BEFORE deadline, rollback finishes AFTER deadline -> MUST report kMapRejected (not kMapTimeout!)
+    {
+        be.fail_map_clean_after = be.map_calls + 1;
+        be.unmap_sleep_ms = 25;
+        const auto tight = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+        const int drops_before = drops;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, tight,
+                                      [](uint64_t& m) { m = 10000u; return true; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        be.fail_map_clean_after = -1;
+        be.unmap_sleep_ms = 0;
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kMapRejected && drops == drops_before + 1);
+    }
+    // 4. Genuine deadline expiration -> reports kMapTimeout and keeps held pages (does not call drop_ok)
+    {
+        const auto expired = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+        const int drops_before = drops;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, expired,
+                                      [](uint64_t& m) { m = 10000u; return true; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kMapTimeout && drops == drops_before);
+    }
+    // 5. Post-map MemAvailable drops below floor -> rolls back cleanly and preserves low mapped avail_after_mib
+    {
+        int reads = 0;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [&](uint64_t& m) { m = (reads++ == 0) ? 10000u : 3200u; return true; },
+                                      drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean && vmm.mapped_slabs() == 0);
+        REQ_CHECK(diag.reason == MapRejectReason::kPostFloor && diag.has_before && diag.avail_before_mib == 10000u &&
+                  diag.has_after && diag.avail_after_mib == 3200u);
+    }
+    // 6. Consecutive successful mapping clears stale failure reason & updates avail_after_mib cleanly
+    {
+        int reads = 0;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [&](uint64_t& m) { m = (reads++ == 0) ? 9000u : 8995u; return true; },
+                                      drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kOk && vmm.mapped_slabs() == 1);
+        REQ_CHECK(diag.reason == MapRejectReason::kOk && diag.has_before && diag.avail_before_mib == 9000u &&
+                  diag.has_after && diag.avail_after_mib == 8995u);
+    }
+    // 7. Subsequent pre-floor failure clears stale has_after / avail_after_mib from prior success!
+    {
+        auto mr = map_slabs_with_diag(vmm, be, {1}, 0u, 3584u, far,
+                                      [](uint64_t& m) { m = 3000u; return true; }, drop_ok, [&] { return unmap_ok({1}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kPreFloor && !diag.has_after && diag.avail_after_mib == 0u);
     }
 }
 
@@ -2007,11 +2075,17 @@ int main() {
     test_slow_growth_ends_and_keeps_nothing();
     test_vmm_env_defaults_and_rollback();
     test_meminfo_engram_floor_and_startup_digest();
-    test_four_rank_protocol_real_threads_and_faults();
+    test_hot_cache_leaves_the_startup_buffers();
+    test_ring_grow_and_shrink();
+    test_ring_pressure_after_the_change();
+    test_ring_fault_between_two_messages();
+    test_ring_waits_for_a_slow_rank();
+    test_control_channel_and_nvme_faults();
     test_make_room_idle();
     test_ring_probe_votes();
     test_shrink_policy_pressure_and_active_reserve();
     test_teardown_quarantine_and_transfer_buffer_preservation();
+    test_map_diag_reasons();
     std::printf("PASS test_kv_vmm_host (%d checks)\n", g_checks);
     return 0;
 }

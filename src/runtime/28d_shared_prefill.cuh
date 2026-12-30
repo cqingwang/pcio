@@ -199,7 +199,7 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
     const bool alone  = parts.size() == 1u;
     const bool images = vision_enabled_ && (pending_vision_inject_.num_embeds > 0u || pending_vision_class_);
     if (images && !alone) return "image rows";
-    if (pending_force_prefill_class_ || pending_grammar_active_) return "forced class or grammar";
+    if (pending_force_prefill_class_) return "forced class";
     if (kv_pool_.has_active_fork()) return "fork";
     for (int l = 0; l < kNumLayers; ++l) {
         if (glp_post_layer_active(l) || glp_hc_fold_layer_active(l)) return "GLP";
@@ -312,9 +312,9 @@ struct Ds41Tp4Runtime::ShareOps {
         std::vector<uint8_t*> ptr(bytes.size(), nullptr);
         for (size_t i = 0u; i < bytes.size(); ++i) {
             if (bytes[i] == 0u) continue;
-            const auto l = static_cast<size_t>(at[i].layer);
-            const uint64_t slot = rt.tp2_cache_dir_.layer(static_cast<uint32_t>(at[i].layer)).base_cap(); // without the loan
-            ptr[i] = rt.tp2_resident_cuda_ptrs_[l] + slot * stride + at[i].offset;
+            const auto l = static_cast<uint32_t>(at[i].layer);
+            const uint32_t slot = rt.tp2_cache_dir_.layer(l).base_cap(); // without the loan
+            ptr[i] = rt.tp2_pool_backing_.fixed_slot_address(l, slot) + at[i].offset;
         }
         const size_t each = bytes.size() / parts.size(); // append_bytes() adds the same number of entries for every part
         for (size_t s = 0u; s < parts.size(); ++s) parts[s]->take(ptr.data() + s * each);
@@ -408,6 +408,15 @@ struct Ds41Tp4Runtime::ShareOps {
             return true;
         };
         (void)bind_part(0);
+        struct ClearCopies {
+            std::vector<uint8_t*>* refs = nullptr;
+            ~ClearCopies() { if (refs) refs->clear(); }
+        } clear;
+        if (rt.tp2_shared_copy_range_.begin && rt.tp2_join_on_ && rt.tp2_copy_refs_.empty()) {
+            clear.refs = &rt.tp2_copy_refs_;
+            ds41::tp2_prefill_tma::shared_copy_refs(l, rows, rt.tp2_ws_owner_, rt.tp2_shared_copy_range_,
+                rt.tp2_ws_slots_, rt.tp2_pf_slot_index_, rt.tp2_pool_backing_.resident_slot_stride(), rt.tp2_copy_slots_, *clear.refs);
+        }
         const bool ok = rt.run_tp2_prefill_wave_sweep(l, rt.tp2_prestream_after(l, rows), rt.tp2_bulk_cold(l, rows),
                                                       chunks.data(), static_cast<int>(chunks.size()), bind_part, err_out);
         bind(-1);
@@ -460,28 +469,26 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) mark_teardown_quarantined();
         }
         for (const auto& p : in) {
-            if (h_fault_sink_ != nullptr && p.slot_ids[0] < kMaxSlots) {
-                ++fault_seq_;
-                __atomic_store_n(h_fault_sink_->slot_fault + p.slot_ids[0], fault_seq_, __ATOMIC_RELEASE);
-            }
+            record_host_slot_fault(p.slot_ids[0]);
             (void)kv_pool_.reset_slot(p.slot_ids[0]);
         }
         return false;
     };
     const auto one_by_one = [&](const char* reason) {
+        // The command of a shared pass does not tell the other rank. Only a guard: today two ranks share a pass only between
+        // two requests, and then nobody is alone.
+        if (weights_->world_size() > 1) tp2_alone_ = false;
         const uint64_t n = ++share_fallbacks_;
         if (n <= 3ULL || (n & (n - 1ULL)) == 0ULL) {
             std::fprintf(stderr, "[ds41_share] %zu chunks run one after the other: %s (count=%llu)\n",
                          in.size(), reason, static_cast<unsigned long long>(n));
         }
-        for (size_t s = 0u; s < in.size(); ++s) {
-            const auto& p = in[s];
-            if (!forward_tokens(p.slot_ids, p.token_ids, p.positions, p.M, p.sample_params, p.out, nullptr, nullptr,
-                                err_out, p.prompt_total_len)) {
-                return s == 0u ? false : fail();
-            }
-        }
-        return true;
+        const auto drop_events = [&] { destroy_prefill_slice_events(); }; // every stream is idle here
+        return ds41::shared_prefill::one_by_one(prefill_slice_cuts_, static_cast<int>(in.size()), drop_events, [&](int s) {
+            const auto& p = in[static_cast<size_t>(s)];
+            return forward_tokens(p.slot_ids, p.token_ids, p.positions, p.M, p.sample_params, p.out, nullptr, nullptr,
+                                  err_out, p.prompt_total_len) || (s == 0 ? false : fail());
+        });
     };
 
     // The checks of forward_tokens() before the first launch.

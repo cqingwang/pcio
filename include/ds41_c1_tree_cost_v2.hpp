@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 namespace ds41::c1 {
 
@@ -61,6 +62,9 @@ struct TreeCostV2Config {
     bool   has_explicit_sibling_ms = false; // True when DS41_C1_TREE_V2_SIBLING_MS parsed
     bool   has_explicit_cont_ms    = false; // True when DS41_C1_TREE_V2_CONT_MS parsed
     bool   stream_prices           = false; // DS41_STREAM_PRICES: the measured offload prices of one stream
+    bool   sampled_stream          = false; // DS41_SAMPLED_STREAM_PLAN: the better plan of one sampled stream, with offload at those prices
+    bool   sampled_plan            = false; // this step has that plan: only for_step() sets it, so it is no part of the digest
+    bool   sampled_sibling         = false; // DS41_SAMPLED_SIBLING: that plan also estimates the second candidate better
     int    offload_world           = 0;     // 1 or 2 when the NVMe offload prices of that rank count are in use, else 0
     double step_ms[kMaxM + 1] = {
         0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
@@ -282,11 +286,20 @@ struct TreeCostV2Config {
         TreeCostV2Config cfg{};
         cfg.offload_world   = (ds41::tp::uses_nvme_offload(world) && scale.on()) ? world : 0;
         cfg.stream_prices   = cfg.offload_world != 0 && parse_bool("DS41_STREAM_PRICES", true);
+        // Four ranks keep their prices, and there it is off until it is measured. Three do not have it.
+        cfg.sampled_stream  = (cfg.stream_prices || world == 4) && parse_bool("DS41_SAMPLED_STREAM_PLAN", world != 4);
+        cfg.sampled_sibling = cfg.sampled_stream && parse_bool("DS41_SAMPLED_SIBLING", true);
         cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
         TreeCostV2Config estimated{};
         estimated.k8_unlocked = cfg.k8_unlocked;
         estimated.scale_defaults(scale);
         cfg.scale_defaults(cfg.stream_prices ? tp3_cost::scale_at(cfg.offload_prices(), cfg.offload_prices().init_p_cold) : scale);
+        if (world == 3) {
+            const auto& t = tp3_cost::kThreeRankStream;
+            std::copy(std::begin(t.step_ms), std::end(t.step_ms), cfg.step_ms);
+            cfg.sibling_ms = t.sibling_ms;
+            cfg.cont_ms    = t.cont_ms;
+        }
         cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);
@@ -351,13 +364,33 @@ struct TreeCostV2Config {
         return out;
     }
 
+    // Does this step correct the second candidate? On two nodes only below temperature 0.95. Up to about 0.9 the plan expects
+    // too much of it for every kind of text, at 1 for prose only: there the correction took good branches from code and tools.
+    bool corrects_sibling(float temperature) const noexcept {
+        return sampled_sibling && (offload_world != 2 || temperature < 0.95f);
+    }
+
+    // Temperatures at which four ranks use that plan, without thinking. Calculated from recorded drafts of fresh short prompts:
+    // 0.70, 0.80, 0.85 and 1.0 all gained. Nothing is known below 0.70 and above 1.0, so both ends stand there.
+    static constexpr float kFourPlanFrom = 0.70f, kFourPlanTo = 1.00f;
+
+    // Is a sampled request planned that way in this step? `thinking`: it is between <think> and </think>, where the plan gained
+    // nothing on four ranks. One and two ranks use it at every temperature above 0, for thinking too.
+    bool plans_sampled(float temperature, bool thinking) const noexcept {
+        if (!sampled_plan || !(temperature > 0.0f)) return false;
+        return offload_world != 0 || (!thinking && temperature >= kFourPlanFrom && temperature <= kFourPlanTo);
+    }
+
     // The prices of one step. The ones measured with one stream hold only while one request is live: with several, the
     // scheduler can still hand out a batch of one, so `before_split` counts the runnable requests before it split them.
     // They are for greedy requests: the planner of sampled ones estimates each draft differently, and there they gained
-    // nothing. `p_cold` < 0: no miss rate is measured, the assumed one stays.
+    // nothing by themselves. With DS41_SAMPLED_STREAM_PLAN a sampled request gets them together with the better estimate
+    // (profiled_budget::blend_tree_probs). `p_cold` < 0: no miss rate is measured, the assumed one stays.
     TreeCostV2Config for_step(double p_cold, int live, int before_split, bool greedy) const noexcept {
         TreeCostV2Config out = *this;
-        const bool former = stream_prices && !(live == 1 && before_split == 1 && greedy);
+        const bool alone  = live == 1 && before_split == 1;
+        const bool former = stream_prices && !(alone && (greedy || sampled_stream));
+        out.sampled_plan  = sampled_stream && alone && !greedy;
         if (former) {
             out.stream_prices = false;
             out.init_tps      = former_init_tps;
@@ -372,7 +405,12 @@ struct TreeCostV2Config {
     double primary_ms(int k, const double* plant_t_ms = nullptr) const noexcept {
         const int m = std::clamp(1 + k, 1, kMaxM);
         const double* tbl = plant_t_ms ? plant_t_ms : step_ms;
-        return tbl[m];
+        const int extra = std::max(0, 1 + k - m);
+        if (extra == 0) return tbl[m];
+        // step_ms[9] carries a conservative neural prior on 4 ranks (+3.63 ms over M=8);
+        // cap copy-tail extrapolation by the measured M=7..8 increment so long copies are not cut short.
+        const double tail_slope = std::max(0.25, std::min(tbl[kMaxM] - tbl[kMaxM - 1], tbl[kMaxM - 1] - tbl[kMaxM - 2]));
+        return tbl[m] + extra * tail_slope;
     }
 
     int64_t step_us(int k, int forks, int cont = 0, int64_t kv_delta_us = 0,
@@ -420,6 +458,8 @@ struct TreeCostV2Config {
             mix_u64(0x53545245414D5052ULL); // "STREAMPR": also decides about the dead-row limit
             mix_q4(c.former_init_tps);      // sampled requests start with it
         }
+        if (c.sampled_stream) mix_u64(0x53414D504C454450ULL); // "SAMPLEDP"
+        if (c.sampled_sibling) mix_u64(0x5349424C494E4746ULL); // "SIBLINGF"
         return h;
     }
 };

@@ -108,18 +108,55 @@ inline uint32_t count_slots(const std::vector<Region>& regions) noexcept {
     return n;
 }
 
+// DS41_TP2_SP_SCRATCH: the high 16 bits of the same vote. 1 drops the unused cyclic buffers.
+// 2 also offers the aligned pages of each SP output. An SP pass claims the whole workspace.
+using SpOutputs = std::array<Span, 2>;
+
+inline uint64_t sp_vote(const char* v, bool loan, const SpOutputs& outputs) noexcept {
+    if (!v || (*v != '1' && *v != '2') || v[1] != '\0') return 0u;
+    uint32_t pages = 0u;
+    if (*v == '2' && loan) {
+        pages = 65534u;
+        for (const Span& s : outputs) pages = std::min(pages, slots_in(s.begin, s.end, kSlotAlign).slots);
+    }
+    return uint64_t{1u + pages} << 48;
+}
+
+inline bool sp_agreed(int ranks, const uint64_t* votes, const SpOutputs& outputs, uint64_t stride,
+                      std::vector<Span>& tails, uint32_t& loan) {
+    if (ranks != 2 || !votes) return false;
+    const size_t n = std::min(votes[0], votes[1]) >> 48;
+    if (!n) return false;
+    const size_t bytes = (n - 1u) * kSlotAlign;
+    if (bytes >= stride && stride) {
+        for (const Span& s : outputs) {
+            const uintptr_t end = s.end & ~static_cast<uintptr_t>(kSlotAlign - 1u);
+            tails.push_back({end - bytes, end});
+            loan += static_cast<uint32_t>(bytes / stride);
+        }
+    }
+    return true;
+}
+
 // The start-up vote of a rank on its resident slots. Bit 0: they can be compact here (compact_slots_agreed). Bit 1: it
-// measures its slot budget (DS41_TP2_AVG_CAP=auto). Bit 2: it has room for the large prefill banks of two nodes. Then how
-// many loan slots the rank has if they are compact, and if they are raw.
+// measures its slot budget (DS41_TP2_AVG_CAP=auto). Bit 2: it has room for the large prefill banks. Bits 3..12:
+// tp2_wave_lm::early_w13_vote(). Bit 14: kVoteEngramWait. Bits 16..31 and 32..47: how many loan slots the rank has if they are
+// compact, and if they are raw. Bits 48..63: sp_vote(). Bits 13 and 15 are free.
 inline constexpr uint64_t kVoteAutoCap    = 2ULL;
 inline constexpr uint64_t kVoteLargeBanks = 4ULL;
+inline constexpr uint64_t kVoteEngramWait = 1ULL << 14;
+inline bool engram_wait_agreed(int world_size, const uint64_t* votes) noexcept {
+    return world_size == 2 && votes && (votes[0] & votes[1] & kVoteEngramWait) != 0ULL;
+}
+
 inline uint64_t slot_vote(bool compact, uint32_t loan_compact, uint32_t loan_raw, bool auto_cap = false, bool large_banks = false) noexcept {
     return (compact ? 1ULL : 0ULL) | (auto_cap ? kVoteAutoCap : 0ULL) | (large_banks ? kVoteLargeBanks : 0ULL) |
            uint64_t{std::min(loan_compact, 0xFFFFu)} << 16 | uint64_t{std::min(loan_raw, 0xFFFFu)} << 32;
 }
 
 // The ranks compare the size of their banks at the start, so the default is the large one only if all of them have room.
-inline bool large_banks_agreed(int world_size, const uint64_t* votes) noexcept {
+inline bool large_banks_agreed(int world_size, uint64_t own_vote, const uint64_t* votes) noexcept {
+    if (world_size == 1) return (own_vote & kVoteLargeBanks) != 0ULL;
     return votes != nullptr && std::all_of(votes, votes + world_size, [](uint64_t v) { return (v & kVoteLargeBanks) != 0ULL; });
 }
 

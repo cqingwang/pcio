@@ -8,11 +8,12 @@
 use crate::dsml_parser::MarkedText;
 use crate::encoding1214::{EncodedPrompt, DSML_TOKEN, EOS_TOKEN, THINK_END};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Minimum byte length before enabling multi-worker parallel tokenization.
 pub const PARALLEL_MIN_BYTES: usize = 4096;
@@ -23,23 +24,225 @@ const PARALLEL_DEFAULT_MAX_WORKERS: usize = 6;
 /// Hard safety cap for explicit numeric `DS41_TOK_THREADS`.
 const PARALLEL_HARD_MAX_WORKERS: usize = 32;
 
-/// Global concurrency guard (ported from kimi-fast v1.7.0 `parallel_tokenizer.rs`):
-/// prevents concurrent HTTP requests from multiplying worker threads and oversubscribing cores.
-static PARALLEL_TOK_BUSY: AtomicBool = AtomicBool::new(false);
+/// Persistent parked worker pool for parallel BPE tokenization.
+/// Eliminates per-request `pthread_create`/`pthread_join` overhead and avoids
+/// thread oversubscription under concurrent HTTP bursts without serializing
+/// concurrent callers behind a global busy lock.
+struct BatchSync {
+    next_idx: AtomicUsize,
+    active_tokens: Mutex<usize>,
+    done_cv: Condvar,
+    panicked: AtomicBool,
+}
 
-struct ParallelTokGuard;
-
-impl Drop for ParallelTokGuard {
+struct TokenFinish<'a>(&'a BatchSync);
+impl Drop for TokenFinish<'_> {
     fn drop(&mut self) {
-        PARALLEL_TOK_BUSY.store(false, Ordering::Release);
+        let mut active = self.0.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= 1;
+        if *active == 0 {
+            self.0.done_cv.notify_all();
+        }
     }
 }
 
-fn try_acquire_parallel_tok_guard() -> Option<ParallelTokGuard> {
-    PARALLEL_TOK_BUSY
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .ok()
-        .map(|_| ParallelTokGuard)
+struct ScopeJoinGuard {
+    pool: &'static ParkedTokPool,
+    batch: Arc<BatchSync>,
+}
+impl Drop for ScopeJoinGuard {
+    fn drop(&mut self) {
+        let withdrawn = {
+            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            let before = st.queue.len();
+            st.queue.retain(|t| !Arc::ptr_eq(&t.batch, &self.batch));
+            before - st.queue.len()
+        };
+        let mut active = self.batch.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= withdrawn;
+        while *active > 0 {
+            active = self.batch.done_cv.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct RawTokTask {
+    run: unsafe fn(*const (), usize, *const (), *const (), &BatchSync),
+    items_ptr: *const (),
+    items_len: usize,
+    fn_ptr: *const (),
+    slots_ptr: *const (),
+    batch: Arc<BatchSync>,
+}
+
+// SAFETY: RawTokTask is only constructed in ParkedTokPool::map with pointers to
+// T: Sync, F: Sync, and Mutex<Option<R>> where R: Send, and ScopeJoinGuard
+// ensures every worker finishes before the borrowed stack data is dropped.
+unsafe impl Send for RawTokTask {}
+
+struct TokPoolState {
+    queue: VecDeque<RawTokTask>,
+    spawned: usize,
+}
+
+struct ParkedTokPool {
+    state: Mutex<TokPoolState>,
+    cv: Condvar,
+}
+
+impl ParkedTokPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<ParkedTokPool> = OnceLock::new();
+        POOL.get_or_init(|| ParkedTokPool {
+            state: Mutex::new(TokPoolState {
+                queue: VecDeque::new(),
+                spawned: 0,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn ensure_workers(&'static self, want: usize) -> usize {
+        let target = want.min(PARALLEL_HARD_MAX_WORKERS.saturating_sub(1));
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.spawned < target {
+            let id = st.spawned;
+            match std::thread::Builder::new()
+                .name(format!("ds41-tok-{id}"))
+                .spawn(move || self.worker_loop())
+            {
+                Ok(_) => st.spawned += 1,
+                Err(_) => break,
+            }
+        }
+        st.spawned
+    }
+
+    fn worker_loop(&'static self) {
+        loop {
+            let task = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while st.queue.is_empty() {
+                    st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                st.queue.pop_front().unwrap()
+            };
+            let _finish = TokenFinish(&task.batch);
+            let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+                (task.run)(task.items_ptr, task.items_len, task.fn_ptr, task.slots_ptr, &task.batch);
+            }));
+            if res.is_err() {
+                task.batch.panicked.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Execute `f` over `items` using the caller thread plus up to `workers - 1` parked
+    /// pool threads. Caller steals remaining items so concurrent callers never deadlock
+    /// or stall behind a busy pool. `ScopeJoinGuard` guarantees all pool workers finish
+    /// reading borrowed stack data before this function returns or unwinds.
+    fn map<T, R, F>(&'static self, items: &[T], workers: usize, f: &F) -> Vec<R>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(&T) -> R + Sync,
+    {
+        let n = items.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 || workers <= 1 {
+            return items.iter().map(f).collect();
+        }
+        let avail = self.ensure_workers(workers - 1);
+        let helpers = avail.min(workers - 1).min(n - 1);
+        if helpers == 0 {
+            return items.iter().map(f).collect();
+        }
+
+        let slots: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        let batch = Arc::new(BatchSync {
+            next_idx: AtomicUsize::new(1),
+            active_tokens: Mutex::new(helpers),
+            done_cv: Condvar::new(),
+            panicked: AtomicBool::new(false),
+        });
+
+        unsafe fn run_slice<T, R, F>(
+            items_ptr: *const (),
+            items_len: usize,
+            fn_ptr: *const (),
+            slots_ptr: *const (),
+            batch: &BatchSync,
+        ) where
+            T: Sync,
+            R: Send,
+            F: Fn(&T) -> R + Sync,
+        {
+            // SAFETY: ScopeJoinGuard blocks caller return/unwind until every worker's
+            // TokenFinish drops, so `items`, `f`, and `slots` remain valid and immutable
+            // for the entire duration of this function.
+            let items = std::slice::from_raw_parts(items_ptr as *const T, items_len);
+            let f = &*(fn_ptr as *const F);
+            let slots = std::slice::from_raw_parts(slots_ptr as *const Mutex<Option<R>>, items_len);
+            loop {
+                if batch.panicked.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = batch.next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= items_len {
+                    break;
+                }
+                let val = f(&items[idx]);
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+            }
+        }
+
+        // ScopeJoinGuard is constructed AFTER `slots` so Drop waits for all workers BEFORE `slots` drops.
+        let join_guard = ScopeJoinGuard { pool: self, batch: Arc::clone(&batch) };
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..helpers {
+                st.queue.push_back(RawTokTask {
+                    run: run_slice::<T, R, F>,
+                    items_ptr: items.as_ptr() as *const (),
+                    items_len: n,
+                    fn_ptr: (f as *const F) as *const (),
+                    slots_ptr: slots.as_ptr() as *const (),
+                    batch: Arc::clone(&batch),
+                });
+            }
+            if helpers == 1 {
+                self.cv.notify_one();
+            } else {
+                self.cv.notify_all();
+            }
+        }
+
+        // Caller always executes item 0, then helps drain remaining items (work-stealing).
+        let first = f(&items[0]);
+        *slots[0].lock().unwrap_or_else(|e| e.into_inner()) = Some(first);
+        loop {
+            if batch.panicked.load(Ordering::Acquire) {
+                break;
+            }
+            let idx = batch.next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
+                break;
+            }
+            let val = f(&items[idx]);
+            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        }
+
+        drop(join_guard);
+        assert!(!batch.panicked.load(Ordering::Acquire), "parallel tokenizer worker panicked");
+
+        let mut out = Vec::with_capacity(n);
+        for slot in slots {
+            out.push(slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("missing parallel tokenizer slot"));
+        }
+        out
+    }
 }
 
 /// Parse `DS41_TOK_THREADS` value given available CPU count.
@@ -277,6 +480,7 @@ pub struct BpeTokenizer1214 {
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     grammar_vocab: OnceLock<Arc<crate::json_schema::VocabTrie>>,
+    char_parts: OnceLock<Arc<HashMap<i32, Vec<u8>>>>,
 }
 
 fn is_cjk_or_kana(c: char) -> bool {
@@ -588,6 +792,9 @@ fn pretokenize_stage2<'a>(seg: &'a str, has_non_ascii: bool, out: &mut Vec<&'a s
     }
 }
 
+const HUGE_WORD_BYTES: usize = 1 << 20;
+static HUGE_WORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Exact 3-stage DeepSeek-V4.1-Flash-1214 pre-tokenizer (streaming, zero intermediate Vecs):
 ///   1. Split `\p{N}{1,3}` (digits in chunks of 1..3)
 ///   2. Split `[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`
@@ -856,6 +1063,7 @@ impl BpeTokenizer1214 {
             byte_to_char,
             char_to_byte,
             grammar_vocab: OnceLock::new(),
+            char_parts: OnceLock::new(),
         }
     }
 
@@ -871,8 +1079,8 @@ impl BpeTokenizer1214 {
         special.insert("<｜end▁of▁sentence｜>".to_string(), 1);
         special.insert("<｜User｜>".to_string(), 128803);
         special.insert("<｜Assistant｜>".to_string(), 128804);
-        special.insert("<think>".to_string(), 128798);
-        special.insert("</think>".to_string(), 128799);
+        special.insert("<think>".to_string(), crate::THINK_TOKEN_IDS.0);
+        special.insert("</think>".to_string(), crate::THINK_TOKEN_IDS.1);
         special.insert("<｜deepseek_image｜>".to_string(), 128815);
         special.insert("｜DSML｜".to_string(), 128816);
         special.insert("<｜point｜>".to_string(), 129269);
@@ -979,6 +1187,10 @@ impl BpeTokenizer1214 {
         if vocab.is_empty() {
             return Err("tokenizer.json contained empty vocab".to_string());
         }
+        // Tables with a place for every ID up to the highest one would take any amount of memory.
+        if let Some(id) = vocab.values().chain(special.values()).find(|&id| !(0..crate::VOCAB_SIZE).contains(id)) {
+            return Err(format!("tokenizer.json has token ID {id}, the model has 0 to {}", crate::VOCAB_SIZE - 1));
+        }
         Ok(Self::from_parts(vocab, special, merges))
     }
 
@@ -1036,6 +1248,8 @@ impl BpeTokenizer1214 {
     }
 
     fn encode_chunk_heap(&self, bytes: &[u8], out: &mut Vec<i32>) {
+        // The lists below take about 37 bytes for each byte of the word, 1.1 GB at 30 MiB. So only one huge word at a time.
+        let _alone = (bytes.len() >= HUGE_WORD_BYTES).then(|| HUGE_WORD.lock().unwrap_or_else(|e| e.into_inner()));
         // General O(L log L) doubly-linked list + min-heap for arbitrarily long chunks
         let n = bytes.len();
         const NONE: usize = usize::MAX;
@@ -1139,85 +1353,49 @@ impl BpeTokenizer1214 {
         ids
     }
 
-    fn encode_pieces_scoped(&self, pieces: &[&str]) -> Vec<i32> {
-        let Some((&first, rest)) = pieces.split_first() else {
+    fn encode_pieces_scoped(&self, pieces: &[&str], workers: usize) -> Vec<i32> {
+        if pieces.is_empty() {
             return Vec::new();
-        };
-        if rest.is_empty() {
-            return self.encode_literal_bpe_serial(first);
         }
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(rest.len());
-            for &piece in rest {
-                match std::thread::Builder::new()
-                    .spawn_scoped(scope, move || self.encode_literal_bpe_serial(piece))
-                {
-                    Ok(h) => handles.push(Ok(h)),
-                    Err(_) => handles.push(Err(piece)),
-                }
-            }
-            let mut out = self.encode_literal_bpe_serial(first);
-            let mut partials = Vec::with_capacity(handles.len());
-            let mut extra_len = 0usize;
-            for item in handles {
-                let v = match item {
-                    Ok(h) => h.join().expect("parallel tokenizer worker panicked"),
-                    Err(piece) => self.encode_literal_bpe_serial(piece),
-                };
-                extra_len += v.len();
-                partials.push(v);
-            }
-            out.reserve(extra_len);
-            for v in partials {
-                out.extend_from_slice(&v);
-            }
-            out
-        })
+        if pieces.len() == 1 {
+            return self.encode_literal_bpe_serial(pieces[0]);
+        }
+        let partials = ParkedTokPool::global().map(pieces, workers, &|piece: &&str| {
+            self.encode_literal_bpe_serial(piece)
+        });
+        let total: usize = partials.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for v in partials {
+            out.extend_from_slice(&v);
+        }
+        out
     }
 
-    fn encode_chunk_groups_scoped(&self, groups: &[&[&str]]) -> Vec<i32> {
-        let Some((&first, rest)) = groups.split_first() else {
+    fn encode_chunk_groups_scoped(&self, groups: &[&[&str]], workers: usize) -> Vec<i32> {
+        if groups.is_empty() {
             return Vec::new();
-        };
-        let encode_group = |grp: &[&str]| -> Vec<i32> {
+        }
+        let encode_group = |grp: &&[&str]| -> Vec<i32> {
             let mut ids = Vec::with_capacity(grp.len() * 2);
             self.encode_chunks_slice(grp, &mut ids);
             ids
         };
-        if rest.is_empty() {
-            return encode_group(first);
+        if groups.len() == 1 {
+            return encode_group(&groups[0]);
         }
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(rest.len());
-            for &grp in rest {
-                match std::thread::Builder::new().spawn_scoped(scope, move || encode_group(grp)) {
-                    Ok(h) => handles.push(Ok(h)),
-                    Err(_) => handles.push(Err(grp)),
-                }
-            }
-            let mut out = encode_group(first);
-            let mut partials = Vec::with_capacity(handles.len());
-            let mut extra_len = 0usize;
-            for item in handles {
-                let v = match item {
-                    Ok(h) => h.join().expect("parallel tokenizer chunk worker panicked"),
-                    Err(grp) => encode_group(grp),
-                };
-                extra_len += v.len();
-                partials.push(v);
-            }
-            out.reserve(extra_len);
-            for v in partials {
-                out.extend_from_slice(&v);
-            }
-            out
-        })
+        let partials = ParkedTokPool::global().map(groups, workers, &encode_group);
+        let total: usize = partials.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for v in partials {
+            out.extend_from_slice(&v);
+        }
+        out
     }
 
     fn encode_literal_bpe_parallel_inner(&self, text: &str, workers: usize) -> Vec<i32> {
         let pieces = find_safe_cuts(text, workers);
         if pieces.len() >= 2 {
-            return self.encode_pieces_scoped(&pieces);
+            return self.encode_pieces_scoped(&pieces, workers);
         }
         // No safe text boundary found (e.g., long contiguous digit run `\p{N}{1,3}`):
         // pre-tokenize once, then parallelize independent BPE chunk encoding if worthwhile.
@@ -1230,7 +1408,7 @@ impl BpeTokenizer1214 {
         }
         let stride = (chunks.len() + workers - 1) / workers;
         let groups: Vec<&[&str]> = chunks.chunks(stride).collect();
-        self.encode_chunk_groups_scoped(&groups)
+        self.encode_chunk_groups_scoped(&groups, workers)
     }
 
     /// Encode plain untrusted text strictly via pre-tokenized byte-level BPE (NEVER emits special tokens!),
@@ -1241,9 +1419,6 @@ impl BpeTokenizer1214 {
         if workers <= 1 {
             return self.encode_literal_bpe_serial(text);
         }
-        let Some(_guard) = try_acquire_parallel_tok_guard() else {
-            return self.encode_literal_bpe_serial(text);
-        };
         self.encode_literal_bpe_parallel_inner(text, workers)
     }
 
@@ -1365,7 +1540,7 @@ impl BpeTokenizer1214 {
             buckets[best].push((slot, piece));
         }
 
-        let encode_bucket = |items: &[(usize, &str)]| -> Vec<(usize, Vec<i32>)> {
+        let encode_bucket = |items: &Vec<(usize, &str)>| -> Vec<(usize, Vec<i32>)> {
             let mut res = Vec::with_capacity(items.len());
             for &(slot, piece) in items {
                 res.push((slot, self.encode_literal_bpe_serial(piece)));
@@ -1376,34 +1551,13 @@ impl BpeTokenizer1214 {
         let mut encoded_slots: Vec<Vec<i32>> = vec![Vec::new(); literal_pieces.len()];
         let mut total_ids = plan.len();
 
-        std::thread::scope(|scope| {
-            let (first_bucket, rest_buckets) = buckets.split_first().unwrap();
-            let mut handles = Vec::with_capacity(rest_buckets.len());
-            for bucket in rest_buckets {
-                let b_slice = bucket.as_slice();
-                match std::thread::Builder::new()
-                    .spawn_scoped(scope, move || encode_bucket(b_slice))
-                {
-                    Ok(h) => handles.push(Ok(h)),
-                    Err(_) => handles.push(Err(b_slice)),
-                }
-            }
-
-            for (slot, ids) in encode_bucket(first_bucket) {
+        let batches = ParkedTokPool::global().map(&buckets, workers, &encode_bucket);
+        for batch in batches {
+            for (slot, ids) in batch {
                 total_ids += ids.len();
                 encoded_slots[slot] = ids;
             }
-            for item in handles {
-                let batch = match item {
-                    Ok(h) => h.join().expect("parallel prompt tokenizer worker panicked"),
-                    Err(b_slice) => encode_bucket(b_slice),
-                };
-                for (slot, ids) in batch {
-                    total_ids += ids.len();
-                    encoded_slots[slot] = ids;
-                }
-            }
-        });
+        }
 
         let mut out = Vec::with_capacity(total_ids);
         for item in plan {
@@ -1432,9 +1586,6 @@ impl BpeTokenizer1214 {
         if workers <= 1 {
             return self.encode_prompt_serial(prompt);
         }
-        let Some(_guard) = try_acquire_parallel_tok_guard() else {
-            return self.encode_prompt_serial(prompt);
-        };
         self.encode_prompt_parallel_inner(&segments, total_literal_bytes, workers)
     }
 
@@ -1496,11 +1647,11 @@ impl BpeTokenizer1214 {
     pub fn decode(&self, ids: &[i32]) -> String {
         let mut bytes = Vec::new();
         let mut out = String::new();
-        self.decode_step(ids, &mut bytes, true, &mut out, |_| {});
+        self.decode_step(ids, &mut bytes, true, &mut out, &mut false, |_| {});
         out
     }
 
-    /// Pass 16J: O(delta_tokens) incremental streaming UTF-8 decoder.
+    /// O(delta_tokens) incremental streaming UTF-8 decoder.
     /// Produces the 100% byte-identical final string as `self.decode(&all_ids)` while
     /// holding at most 3 trailing incomplete UTF-8 bytes across step boundaries and
     /// avoiding O(N^2) full-history re-decoding on every SSE chunk!
@@ -1512,25 +1663,27 @@ impl BpeTokenizer1214 {
         is_done: bool,
         out_delta: &mut String,
     ) {
-        self.decode_step(ids, pending_bytes, is_done, out_delta, |_| {});
+        self.decode_step(ids, pending_bytes, is_done, out_delta, &mut false, |_| {});
     }
 
     /// `decode_incremental_step` that also marks where `｜DSML｜` and `</think>` came from their
-    /// own token IDs. The text is identical.
+    /// own token IDs. The text is identical, unless `forced`: a budget ends the thinking with the
+    /// next `</think>`, see `Budget::ended`. False behind that.
     pub fn decode_marked_step(
         &self,
         ids: &[i32],
         pending_bytes: &mut Vec<u8>,
         is_done: bool,
         out_delta: &mut MarkedText,
+        forced: &mut bool,
     ) {
         let (text, marks) = out_delta.parts_mut();
-        self.decode_step(ids, pending_bytes, is_done, text, |at| marks.push(at));
+        self.decode_step(ids, pending_bytes, is_done, text, forced, |at| marks.push(at));
     }
 
-    pub fn decode_marked(&self, ids: &[i32]) -> MarkedText {
+    pub fn decode_marked(&self, ids: &[i32], mut forced: bool) -> MarkedText {
         let mut out = MarkedText::default();
-        self.decode_marked_step(ids, &mut Vec::new(), true, &mut out);
+        self.decode_marked_step(ids, &mut Vec::new(), true, &mut out, &mut forced);
         out
     }
 
@@ -1547,7 +1700,7 @@ impl BpeTokenizer1214 {
         for (i, &id) in ids.iter().enumerate() {
             let mut piece = String::new();
             let is_last = flush_final && (i + 1 == ids.len());
-            self.decode_step(&[id], pending_bytes, is_last, &mut piece, |_| {});
+            self.decode_step(&[id], pending_bytes, is_last, &mut piece, &mut false, |_| {});
             out.push(piece);
         }
         out
@@ -1569,11 +1722,17 @@ impl BpeTokenizer1214 {
         pending_bytes: &mut Vec<u8>,
         is_done: bool,
         out_delta: &mut String,
+        forced: &mut bool,
         mut on_control: impl FnMut(usize),
     ) {
         for &id in ids {
             if let Some(tok) = self.id_to_tok.get(&id) {
                 if self.special_vocab.get(tok) == Some(&id) {
+                    if tok == THINK_END && std::mem::take(forced) {
+                        // The budget ended the thinking inside a character: what is there of it is not shown.
+                        flush_utf8_streaming(pending_bytes, false, out_delta);
+                        pending_bytes.clear();
+                    }
                     flush_utf8_streaming(pending_bytes, true, out_delta);
                     if MarkedText::is_control_token(tok) {
                         on_control(out_delta.len());
@@ -1618,6 +1777,40 @@ impl BpeTokenizer1214 {
         self.special_vocab.get(name).copied()
     }
 
+    /// The text a vocabulary entry stands for.
+    fn bytes_of(&self, tok: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(tok.len());
+        for ch in tok.chars() {
+            if let Some(&b) = self.char_to_byte.get(&ch) {
+                bytes.push(b);
+            } else {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        bytes
+    }
+
+    /// Text of every token by ID, empty for special tokens and unused IDs.
+    pub fn token_texts(&self) -> Vec<Box<[u8]>> {
+        let len = self.id_to_tok.keys().max().map_or(0, |&id| usize::try_from(id).map_or(0, |i| i + 1));
+        let mut texts = vec![Box::<[u8]>::default(); len];
+        for (&id, tok) in &self.id_to_tok {
+            if id >= 0 && self.special_vocab.get(tok) != Some(&id) {
+                texts[id as usize] = self.bytes_of(tok).into_boxed_slice();
+            }
+        }
+        texts
+    }
+
+    /// The bytes of the tokens that begin or end inside a character.
+    pub fn char_parts(&self) -> Arc<HashMap<i32, Vec<u8>>> {
+        Arc::clone(self.char_parts.get_or_init(|| {
+            let tokens = self.id_to_tok.iter().filter(|(id, tok)| self.special_vocab.get(*tok) != Some(*id));
+            Arc::new(tokens.map(|(&id, tok)| (id, self.bytes_of(tok))).filter(|(_, b)| std::str::from_utf8(b).is_err()).collect())
+        }))
+    }
+
     /// Lazily build and cache the byte-level vocabulary trie for constrained JSON-schema decoding.
     /// Excludes all special tokens (BOS/EOS/DSML/think/image/grounding) from regular byte matches
     /// and passes the EOS token ID separately so documents terminate cleanly.
@@ -1633,15 +1826,7 @@ impl BpeTokenizer1214 {
                 if self.special_vocab.get(tok) == Some(&id) || id == crate::EOS_TOKEN_ID {
                     continue;
                 }
-                let mut bytes = Vec::with_capacity(tok.len());
-                for ch in tok.chars() {
-                    if let Some(&b) = self.char_to_byte.get(&ch) {
-                        bytes.push(b);
-                    } else {
-                        let mut buf = [0u8; 4];
-                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    }
-                }
+                let bytes = self.bytes_of(tok);
                 if !bytes.is_empty() {
                     entries.push((id as u32, bytes));
                 }
@@ -1804,6 +1989,20 @@ mod tests {
     use crate::dsml_parser::{ToolCall, ToolParam};
     use crate::encoding1214::{encode_messages_1214, ChatMessage, ContentBlock};
 
+    /// `ds41_engine_set_tokenizer`: the texts of the tokens are the text again, and special tokens have none.
+    #[test]
+    fn token_texts_give_back_the_text() {
+        let tok = rich_test_tokenizer();
+        let texts = tok.token_texts();
+        for text in ["{\"city\": \"Łódź\", \"n\": 120}\n", "    return a_b[0]  # done\r\n", "日本 and 🙂"] {
+            let back: Vec<u8> =
+                tok.encode_literal_bpe_serial(text).iter().flat_map(|&id| texts[id as usize].to_vec()).collect();
+            assert_eq!(back, text.as_bytes());
+        }
+        let think_end = tok.special_token_id(crate::encoding1214::THINK_END).unwrap();
+        assert!(texts[think_end as usize].is_empty());
+    }
+
     /// Build a rich multi-level BPE tokenizer covering all 256 byte tokens, realistic
     /// multi-pass merges (English words, code/JSON punctuation, whitespace, UTF-8 multi-byte
     /// prefixes, digits), and all DeepSeek-V4.1-Flash-1214 special/control/grounding tokens.
@@ -1888,8 +2087,8 @@ mod tests {
         special.insert("<｜System｜>".to_string(), 128802);
         special.insert("<｜User｜>".to_string(), 128803);
         special.insert("<｜Assistant｜>".to_string(), 128804);
-        special.insert("<think>".to_string(), 128798);
-        special.insert("</think>".to_string(), 128799);
+        special.insert("<think>".to_string(), crate::THINK_TOKEN_IDS.0);
+        special.insert("</think>".to_string(), crate::THINK_TOKEN_IDS.1);
         special.insert("<｜deepseek_image｜>".to_string(), 128815);
         special.insert("｜DSML｜".to_string(), 128816);
         special.insert("<｜point｜>".to_string(), 129269);
@@ -1932,6 +2131,45 @@ mod tests {
                 assert_eq!(got, expected, "piece {:?}", &text[..n]);
             }
         }
+    }
+
+    /// Only the character that no token finished any more is left out, and only where a budget forced the end.
+    #[test]
+    fn half_a_character_before_a_forced_end_of_the_thinking_is_not_shown() {
+        let tok = rich_test_tokenizer();
+        let byte = |b: u8| 10 + i32::from(b); // see rich_test_tokenizer
+        let end = tok.special_token_id(THINK_END).unwrap();
+        for (bytes, shown) in [(&b"a\xe2"[..], "a"), (b"a\xe2\x82", "a"), (b"a\xff\xf0\x9f", "a\u{fffd}"), ("a\u{20ac}".as_bytes(), "a\u{20ac}")] {
+            let ids: Vec<i32> = bytes.iter().map(|&b| byte(b)).chain([end, byte(b'b')]).collect();
+            let want = format!("{shown}{THINK_END}b");
+            assert_eq!(tok.decode_marked(&ids, true).as_str(), want);
+            assert_eq!(tok.decode_marked(&ids, false).as_str(), tok.decode(&ids));
+        }
+    }
+
+    #[test]
+    fn one_huge_word_at_a_time() {
+        let tok = rich_test_tokenizer();
+        let encode = |bytes: usize| {
+            let mut out = Vec::new();
+            tok.encode_chunk_heap(&vec![b'0'; bytes], &mut out);
+            out.len()
+        };
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let other = HUGE_WORD.lock().unwrap_or_else(|e| e.into_inner());
+            let huge = s.spawn(|| {
+                let tokens = encode(HUGE_WORD_BYTES);
+                done.store(true, Ordering::Release);
+                tokens
+            });
+            assert!(encode(HUGE_WORD_BYTES - 1) > 0, "a smaller one does not wait");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let too_early = done.load(Ordering::Acquire);
+            drop(other);
+            assert!(huge.join().unwrap() > 0);
+            assert!(!too_early, "two at once");
+        });
     }
 
     #[test]
@@ -2090,9 +2328,9 @@ mod tests {
         ];
         let enc_single = encode_messages_1214(&msgs_single, true, 80).unwrap();
         let gold_single = tok.encode_prompt_serial(&enc_single);
-        // Anti-injection check: only ONE real <｜Assistant｜> (128804) and ONE real <think> (128798)
+        // Anti-injection check: only ONE real <｜Assistant｜> (128804) and ONE real <think>
         assert_eq!(gold_single.iter().filter(|&&id| id == 128804).count(), 1);
-        assert_eq!(gold_single.iter().filter(|&&id| id == 128798).count(), 1);
+        assert_eq!(gold_single.iter().filter(|&&id| id == crate::THINK_TOKEN_IDS.0).count(), 1);
         assert_eq!(gold_single.iter().filter(|&&id| id == 128816).count(), 0);
         assert_eq!(gold_single.iter().filter(|&&id| id == 129269).count(), 0);
         for w in [1usize, 2, 3, 4, 6, 8] {
@@ -2548,5 +2786,127 @@ mod tests {
         let ids = tok.encode_literal_bpe_serial(" a");
         assert_eq!(ids, vec![b' ' as i32, b'a' as i32]);
         assert_eq!(tok.decode(&ids), " a");
+    }
+
+    #[test]
+    fn test_parked_pool_concurrent_burst_exact_parity() {
+        let tok = Arc::new(rich_test_tokenizer());
+        let body = "def compute(items):\n    return sum(x * 2 for x in items) # 123456 漢字\n".repeat(400);
+        let prompt = EncodedPrompt {
+            text: format!("<｜begin▁of▁sentence｜>{body}<｜Assistant｜><think>"),
+            special_spans: vec![
+                (0, "<｜begin▁of▁sentence｜>".len()),
+                (
+                    "<｜begin▁of▁sentence｜>".len() + body.len(),
+                    "<｜begin▁of▁sentence｜>".len() + body.len() + "<｜Assistant｜>".len(),
+                ),
+            ],
+        };
+        let expected_prompt = Arc::new(tok.encode_prompt_serial(&prompt));
+        let expected_lit = Arc::new(tok.encode_literal_bpe_serial(&body));
+        let digits = "9876543210".repeat(2500);
+        let expected_digits = Arc::new(tok.encode_literal_bpe_serial(&digits));
+
+        // 64 simultaneous callers contending on the shared parked pool must all return bit-exact IDs
+        // without deadlocking or stalling.
+        let mut handles = Vec::new();
+        for tid in 0..64 {
+            let t = Arc::clone(&tok);
+            let p_text = prompt.text.clone();
+            let p_spans = prompt.special_spans.clone();
+            let b = body.clone();
+            let d = digits.clone();
+            let ep = Arc::clone(&expected_prompt);
+            let el = Arc::clone(&expected_lit);
+            let ed = Arc::clone(&expected_digits);
+            handles.push(std::thread::spawn(move || {
+                let p = EncodedPrompt { text: p_text, special_spans: p_spans };
+                let workers = 2 + (tid % 5);
+                assert_eq!(t.encode_prompt_with_threads(&p, workers), *ep);
+                assert_eq!(t.encode_literal_bpe_with_threads(&b, workers), *el);
+                assert_eq!(t.encode_literal_bpe_with_threads(&d, workers), *ed);
+            }));
+        }
+        for h in handles {
+            h.join().expect("concurrent tokenizer caller panicked");
+        }
+    }
+
+    #[test]
+    fn test_parked_pool_withdraw_while_workers_blocked_and_panic_recovery() {
+        // Test on a dedicated local pool leaked as 'static so global pool tests are never perturbed.
+        let pool: &'static ParkedTokPool = Box::leak(Box::new(ParkedTokPool {
+            state: Mutex::new(TokPoolState {
+                queue: VecDeque::new(),
+                spawned: 0,
+            }),
+            cv: Condvar::new(),
+        }));
+        assert_eq!(pool.ensure_workers(2), 2);
+
+        // 1. Block both pool workers inside a map() call; a second caller must steal all its own items,
+        // withdraw its unstarted tasks, and return immediately without waiting for the blocked workers!
+        let entered = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let blocker = std::thread::spawn(move || {
+            let items = [0usize, 1, 2];
+            let res = pool.map(&items, 3, &|&x| {
+                if x > 0 {
+                    let (m, cv) = &*entered_w;
+                    let mut n = m.lock().unwrap();
+                    *n += 1;
+                    cv.notify_all();
+                    drop(n);
+                    let (rm, rcv) = &*release_w;
+                    let mut go = rm.lock().unwrap();
+                    while !*go {
+                        go = rcv.wait(go).unwrap();
+                    }
+                }
+                x * 10
+            });
+            assert_eq!(res, vec![0, 10, 20]);
+        });
+        {
+            let (m, cv) = &*entered;
+            let mut n = m.lock().unwrap();
+            while *n < 2 {
+                n = cv.wait(n).unwrap();
+            }
+        }
+        // Both workers are now blocked! Run a small map() with workers=2 and verify fast return.
+        let fast = pool.map(&[1usize, 2, 3, 4], 2, &|&x| x + 1);
+        assert_eq!(fast, vec![2, 3, 4, 5]);
+        // Release blocked workers and join.
+        {
+            let (rm, rcv) = &*release;
+            *rm.lock().unwrap() = true;
+            rcv.notify_all();
+        }
+        blocker.join().expect("blocker panicked");
+
+        // 2. Panic in caller (idx 0) and panic in worker (idx > 0): pool must recover cleanly.
+        let r_caller = catch_unwind(AssertUnwindSafe(|| {
+            pool.map(&[0usize, 1, 2, 3], 3, &|&x| {
+                if x == 0 {
+                    panic!("injected caller panic");
+                }
+                x
+            })
+        }));
+        assert!(r_caller.is_err());
+        let r_worker = catch_unwind(AssertUnwindSafe(|| {
+            pool.map(&[0usize, 1, 2, 3, 4, 5], 3, &|&x| {
+                if x == 3 {
+                    panic!("injected worker panic");
+                }
+                x
+            })
+        }));
+        assert!(r_worker.is_err());
+        // Pool remains fully usable after both panics!
+        assert_eq!(pool.map(&[10usize, 20, 30], 3, &|&x| x * 2), vec![20, 40, 60]);
     }
 }

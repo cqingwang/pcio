@@ -154,7 +154,8 @@ inline constexpr uint32_t kBurstMaxSlotsInUse = ds41::ctrl::kRdmaCtrlRingSlots -
 // The longest CMD_FORWARD has 32,768 rows of 36 bytes, 16,384 lookahead tokens and small trailers.
 inline constexpr size_t kBurstMaxBytes = 2u * 1024u * 1024u;
 
-// Sender and receiver give up on a burst after this time. Far above what 60 small RDMA writes need.
+// Sender and receiver give up on a burst after this time. Far above what 60 small RDMA writes need. The commands behind which
+// all ranks vote have more time (ClusterMesh::burst_limit_ms).
 inline constexpr int kBurstTimeoutMs = 5000;
 
 inline constexpr size_t burst_frame_capacity(size_t slot_payload) noexcept {
@@ -218,6 +219,8 @@ inline bool is_burst_frame(const uint8_t* pkt, size_t len) noexcept {
 class BurstAssembler {
 public:
     enum class Status { More, Done, Bad };
+
+    void reserve(size_t bytes) { buf_.reserve(bytes); }
 
     void reset() noexcept {
         next_ = 0u;

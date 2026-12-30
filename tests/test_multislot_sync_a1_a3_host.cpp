@@ -173,7 +173,7 @@ struct MockA1Runtime {
     std::array<int32_t, kSwaWindow> pos{};
     std::array<int32_t, kMaxSlots> win_last_pos{};
     std::array<int32_t, kMaxSlots> win_valid_count{};
-    uint64_t inflight_mask = 0ULL;
+    std::array<uint64_t, 2> inflight_mask{};
     bool win_kv_enabled = true;
     std::vector<int> flush_order; // 1=prefill_seed, 2=batch_prefill_seed, 3=batch_win_commit
     MultislotSyncStats stats{};
@@ -197,27 +197,31 @@ struct MockA1Runtime {
             if (s[i] >= 0 && s[i] < kMaxSlots) {
                 win_last_pos[static_cast<size_t>(s[i])] = -1;
                 win_valid_count[static_cast<size_t>(s[i])] = 0;
-                inflight_mask &= ~(1ULL << s[i]);
+                inflight_mask[static_cast<size_t>(s[i] >> 6)] &= ~(1ULL << (s[i] & 63));
             }
         }
     }
 
     void mark_inflight(const int32_t* s, int cnt) {
         for (int i = 0; i < cnt; ++i) {
-            if (s[i] >= 0 && s[i] < kMaxSlots) inflight_mask |= (1ULL << s[i]);
+            if (s[i] >= 0 && s[i] < kMaxSlots) {
+                inflight_mask[static_cast<size_t>(s[i] >> 6)] |= (1ULL << (s[i] & 63));
+            }
         }
     }
 
     void invalidate_inflight() {
-        uint64_t m = inflight_mask;
-        inflight_mask = 0ULL;
         bool any = false;
-        while (m) {
-            const int s = __builtin_ctzll(m);
-            m &= (m - 1ULL);
-            win_last_pos[static_cast<size_t>(s)] = -1;
-            win_valid_count[static_cast<size_t>(s)] = 0;
-            any = true;
+        for (size_t w = 0u; w < inflight_mask.size(); ++w) {
+            uint64_t m = inflight_mask[w];
+            inflight_mask[w] = 0ULL;
+            while (m) {
+                const int s = static_cast<int>(w * 64u) + __builtin_ctzll(m);
+                m &= (m - 1ULL);
+                win_last_pos[static_cast<size_t>(s)] = -1;
+                win_valid_count[static_cast<size_t>(s)] = 0;
+                any = true;
+            }
         }
         if (any) ++stats.a1_inflight_invalidated_on_err;
     }
@@ -244,7 +248,7 @@ struct MockA1Runtime {
 
     void reset_slot(int slot_id) {
         if (slot_id >= 0 && slot_id < kMaxSlots) {
-            inflight_mask &= ~(1ULL << slot_id);
+            inflight_mask[static_cast<size_t>(slot_id >> 6)] &= ~(1ULL << (slot_id & 63));
         }
         if (pending_batch_win_commit && pending_batch_win_count > 0) {
             int remaining = 0;
@@ -392,7 +396,7 @@ struct MockA1Runtime {
             MockA1Runtime* rt = nullptr;
             bool active = true;
             void retire() {
-                if (active && rt) rt->inflight_mask = 0ULL;
+                if (active && rt) rt->inflight_mask.fill(0ULL);
                 active = false;
             }
             ~InflightGuard() {
@@ -596,16 +600,16 @@ void test_a1_lifecycle_and_conservation() {
         long_slots[kSwaWindow + 3] = 19;
         rt.win_last_pos[19] = 42;
         rt.win_valid_count[19] = 10;
-        rt.inflight_mask |= (1ULL << 19);
+        rt.inflight_mask[0] |= (1ULL << 19);
         rt.invalidate_slots(long_slots.data(), static_cast<int>(long_slots.size()));
         assert(rt.win_last_pos[19] == -1 && rt.win_valid_count[19] == 0);
-        assert((rt.inflight_mask & (1ULL << 19)) == 0ULL);
+        assert((rt.inflight_mask[0] & (1ULL << 19)) == 0ULL);
     }
 
     // 12c. Partial and full truncation of deferred rows + reset clearing inflight bit.
     {
         rt.defer_verify_commit({8, 8, 9}, {0, 1, 2}, {50, 51, 70});
-        rt.inflight_mask |= (1ULL << 8);
+        rt.inflight_mask[0] |= (1ULL << 8);
         rt.truncate_slot(8, 51); // drops pos 51, keeps pos 50 and slot 9 pos 70
         assert(rt.pending_batch_win_commit);
         assert(rt.slots[0] == 8 && rt.slots[1] == -1 && rt.slots[2] == 9);
@@ -616,11 +620,11 @@ void test_a1_lifecycle_and_conservation() {
 
         // Full truncation of the only pending slot retires deferred commit cleanly.
         rt.defer_verify_commit({10, 10}, {0, 1}, {100, 101});
-        rt.inflight_mask |= (1ULL << 10);
+        rt.inflight_mask[0] |= (1ULL << 10);
         rt.truncate_slot(10, 100); // drops both 100 and 101
         assert(!rt.pending_batch_win_commit);
         rt.reset_slot(10);
-        assert((rt.inflight_mask & (1ULL << 10)) == 0ULL);
+        assert((rt.inflight_mask[0] & (1ULL << 10)) == 0ULL);
     }
 
     // 13. Exact conservation invariant across every deferred commit request.
@@ -851,7 +855,7 @@ struct SimKvSnapshotBuffers {
         for (int b = 0; b < count; ++b) {
             const int slot_id = slot_ids[b];
             const int max_draft_k = ks[b];
-            if (slot_id < 0 || slot_id >= max_slots || max_draft_k < 0 || max_draft_k > kv_layout::kMaxSpecK) {
+            if (slot_id < 0 || slot_id >= max_slots || max_draft_k < 0 || max_draft_k > kv_layout::kMaxCopyK) {
                 return false;
             }
             const int base_pos = slot_seq_len[static_cast<size_t>(slot_id)];
@@ -993,6 +997,75 @@ struct SimKvSnapshotBuffers {
     }
 };
 
+void test_solo_prep() {
+    unsetenv("DS41_KV_SOLO_PREP");
+    assert(!env_kv_solo_prep());
+    for (const char* v : {"", "0", "1", "2", "1x"}) {
+        setenv("DS41_KV_SOLO_PREP", v, 1);
+        for (size_t n : {0u, 1u, 2u}) for (bool batch : {false, true}) for (int world : {1, 2, 3, 4}) for (bool one : {false, true}) {
+            assert(solo_prep(env_kv_solo_prep(), world, batch, n, one) ==
+                   (std::strcmp(v, "1") == 0 && world == 4 && batch && n == 1u && one));
+        }
+    }
+    unsetenv("DS41_KV_SOLO_PREP");
+    const std::vector<int32_t> rows{5, 5, 5, 9, 7}; // slot 5 with the forks 9 and 7
+    const int32_t forks[] = {9, 7};
+    assert(rows_of_one_chat(rows.data(), 5, 5, forks, 2) && rows_of_one_chat(rows.data(), 3, 5, forks, 0));
+    assert(!rows_of_one_chat(rows.data(), 5, 5, forks, 1)); // slot 7 is another chat
+    assert(!rows_of_one_chat(rows.data(), 4, 5, forks, 0) && !rows_of_one_chat(rows.data(), 1, 6, forks, 2));
+
+    const int32_t slot = 1;
+    for (int32_t k = 1; k <= kv_layout::kMaxCopyK; ++k) {
+        SimKvSnapshotBuffers ref{};
+        ref.init(3, 2);
+        ref.slot_seq_len[slot] = 262143;
+        auto got = ref;
+        assert(ref.run_legacy_loop(&slot, &k, 1));
+        assert(got.run_batched_a3(&slot, &k, 1));
+        assert(ref.equals(got));
+        auto& last = got.snap_ring[((slot + 1) * 2 * kv_layout::kMaxSpecSnapRing -
+                                   kv_layout::kMaxSpecSnapRing + k + 1) * kHeadDim - 1];
+        last ^= 1;
+        assert(!ref.equals(got));
+        last ^= 1;
+        got.spec_even_pos[(slot + 1) * 3 * kv_layout::kMaxSpecEvenSlots - 1] = 0;
+        assert(!ref.equals(got));
+    }
+
+    int pages = 0;
+    for (int ratio : kKvCompressRatios) {
+        const auto p = kv_layout::kv_fork_pages(127, 135, ratio, kv_layout::kv_pages_for_entries(127 / ratio));
+        assert(p.copy_tail);
+        pages += p.needed - p.shared;
+    }
+    assert(pages == 8);
+    for (bool packed : {false, true}) {
+        constexpr int n = 2 * kNumKvSources;
+        std::vector<uint16_t> kv(n * 64 * kHeadDim), idx(n * 64 * kIndexHeadDim);
+        std::vector<uint8_t> fp4(n * 64 * kKvEntryBytes);
+        std::vector<longctx::PackedIndexPage> keys(n);
+        uint32_t carry[6]{};
+        ForkCopies plan;
+        auto add = [&](void* dst, const void* src, size_t bytes) { return plan.add(dst, src, bytes); };
+        assert(!add(carry, carry + 3, 3));
+        for (int i = 0; i < 3; ++i) assert(add(carry + i, carry + 3 + i, 4));
+        for (int s = 0; s < kNumKvSources; ++s) {
+            assert(kv_layout::kv_copy_page(packed ? nullptr : kv.data(), fp4.data(),
+                packed ? nullptr : idx.data(), keys.data(), s + kNumKvSources, s, add));
+        }
+        assert(plan.count == (packed ? 11 : 19));
+        if (!packed) assert(!add(carry, carry + 3, 4));
+        auto valid = [&]() {
+            size_t bytes = 0;
+            for (int i = 3; i < plan.count; ++i) bytes += 4 * plan.spans[i].words;
+            return bytes == kNumKvSources * 64u * (288 + 68 + (packed ? 0 : 2 * (512 + 128)));
+        };
+        assert(valid());
+        --plan.spans[plan.count - 1].words;
+        assert(!valid());
+    }
+}
+
 void test_a3_bit_exact_equivalence_and_edge_cases() {
     // 1. Test C = 1, 2, 4, 8, 16, 32, 64 against legacy per-slot loop.
     const int batches[] = {1, 2, 4, 8, 16, 32, 64};
@@ -1005,7 +1078,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         std::vector<int32_t> ks(static_cast<size_t>(B));
         for (int i = 0; i < B; ++i) {
             slots[static_cast<size_t>(i)] = (i * 7) % 64;
-            ks[static_cast<size_t>(i)] = i % (kv_layout::kMaxSpecK + 1); // covers K = 0..8
+            ks[static_cast<size_t>(i)] = i % (kv_layout::kMaxCopyK + 1); // covers every K
         }
         assert(legacy.run_legacy_loop(slots.data(), ks.data(), B));
         assert(batched.run_batched_a3(slots.data(), ks.data(), B));
@@ -1039,7 +1112,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         std::vector<int32_t> ks(100);
         for (int i = 0; i < 100; ++i) {
             slots[static_cast<size_t>(i)] = i + 20;
-            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxSpecK + 1);
+            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxCopyK + 1);
         }
         assert(legacy.run_legacy_loop(slots.data(), ks.data(), 100));
         assert(batched.run_batched_a3(slots.data(), ks.data(), 100));
@@ -1060,7 +1133,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         assert(attempt.equals(before));
 
         const int32_t ok_slot_ids[3] = {0, 1, 2};
-        const int32_t bad_ks[3]      = {4, 4, kv_layout::kMaxSpecK + 1};
+        const int32_t bad_ks[3]      = {4, 4, kv_layout::kMaxCopyK + 1};
         assert(!attempt.run_batched_a3(ok_slot_ids, bad_ks, 3));
         assert(attempt.equals(before));
 
@@ -1089,7 +1162,7 @@ void test_a3_bit_exact_equivalence_and_edge_cases() {
         std::vector<int32_t> ks(100);
         for (int i = 0; i < 100; ++i) {
             slots[static_cast<size_t>(i)] = i + 20;
-            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxSpecK + 1);
+            ks[static_cast<size_t>(i)] = (i * 3) % (kv_layout::kMaxCopyK + 1);
         }
         assert(legacy_first64.run_legacy_loop(slots.data(), ks.data(), kMaxBatchSnapSlots));
         assert(!partial.run_batched_a3(slots.data(), ks.data(), 100, /*fail_at_chunk=*/1));
@@ -1106,6 +1179,7 @@ int main() {
     test_a1_lifecycle_and_conservation();
     test_a1_startup_agreement_digest();
     test_p1_graph_key_prologue_shard_main();
+    test_solo_prep();
     test_a3_bit_exact_equivalence_and_edge_cases();
     std::printf("PASS: test_multislot_sync_a1_a3_host (A1 flags/lifecycle/startup-agree + A3 batch-snapshot 0-ULP)\n");
     return 0;

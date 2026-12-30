@@ -539,12 +539,14 @@ public:
     }
 
     // Call before a prefill chunk. The counts go on while the chunks continue one prompt and start again
-    // with any other chunk.
-    void begin_chunk(int32_t first_slot, int32_t first_pos, int32_t last_slot, int32_t last_pos, uint64_t rows) noexcept {
-        if (first_slot != next_slot_ || first_pos != next_pos_) reset();
+    // with any other chunk. Returns true if they start again.
+    bool begin_chunk(int32_t first_slot, int32_t first_pos, int32_t last_slot, int32_t last_pos, uint64_t rows) noexcept {
+        const bool fresh = first_slot != next_slot_ || first_pos != next_pos_;
+        if (fresh) reset();
         next_slot_ = last_slot;
         next_pos_  = last_pos + 1;
         add_tokens(rows);
+        return fresh;
     }
 
     void add_tokens(uint64_t tokens) noexcept { total_tokens_ += tokens; }
@@ -579,6 +581,50 @@ struct PrefillSweepOrder {
     const int16_t* wave_of_eid = nullptr; // the wave that computes the expert
 };
 
+// DS41_TP2_NEW_CHAT (default 1, one node only): which experts leave RAM for those that the prompt of a new conversation brings.
+// The scores still hold what the last answer used, and that belongs to another text. With 1 the rule forgets these recent
+// uses, once per layer, and scores the residents by how often they were used next to the missing experts that the prompt
+// uses most. A prompt that continues a cached one, or that runs beside another request, keeps the rule of 0. Residency
+// decides where the bytes of an expert are read from, never what they are.
+inline bool parse_tp2_new_chat_env(const char* raw, int world_size) noexcept {
+    if (world_size != 1) return false;
+    return !raw || !raw[0] || (raw[0] == '1' && raw[1] == '\0');
+}
+
+class NewChatRule {
+public:
+    void init(bool on) noexcept { on_ = on; end(); }
+    bool on() const noexcept { return on_; }
+
+    // Before every prefill chunk. `fresh`: the chunk does not continue the last one. `alone`: no other request exists,
+    // and `id` is this one, never used twice. A second question can go on exactly where the first prompt ended.
+    void begin_chunk(bool fresh, int32_t first_pos, bool alone, uint64_t id) noexcept {
+        if (fresh || id != id_) {
+            active_ = on_ && first_pos == 0;
+            first_  = ~0ULL;
+            id_     = id;
+        }
+        active_ = active_ && alone;
+    }
+    // Before every decode pass.
+    void end() noexcept { active_ = false; }
+
+    bool active() const noexcept { return active_; }
+    // True once per layer and prompt.
+    bool take_first(uint32_t layer) noexcept {
+        const uint64_t bit = 1ULL << (layer & 63u);
+        const bool     was = active_ && (first_ & bit) != 0ULL;
+        first_ &= ~bit;
+        return was;
+    }
+
+private:
+    bool     on_     = false;
+    bool     active_ = false;
+    uint64_t id_     = 0ULL;
+    uint64_t first_  = 0ULL; // layers without a plan for this prompt
+};
+
 struct PrefillAdmitEntry {
     uint32_t layer          = 0u;
     uint16_t expert_id      = 0u;
@@ -600,6 +646,9 @@ struct PendingAdmission {
     uint16_t expert_id  = 0u;
     int32_t  victim_eid = -1;           // -1 if filling a free slot
     int32_t  ram_slot   = kNotResident; // -1 if staging-only (no dynamic victim available)
+    // DS41_TP1_ROTATE_SLOTS, if `ram_slot` is not drive-writable: the resident of this drive-writable slot moves to `ram_slot`,
+    // and the new expert takes its place. kNotResident: there is none, the new expert is copied to `ram_slot`.
+    int32_t  mover_slot = kNotResident;
 };
 
 struct LayerReservation {
@@ -721,6 +770,9 @@ public:
 
     // An expert that a prefill has made resident counts as used just now.
     void record_seed(uint16_t eid) noexcept { recent_[eid] = std::max(recent_[eid], kRecentUnit); }
+
+    // A new conversation starts: what the last answer used just now says little about it. The slow counts stay.
+    void forget_recent() noexcept { recent_.fill(0u); }
 
     // Every use of e adds at most two to a pair count. keep_scores() relies on it.
     bool verify_invariants() const noexcept {
@@ -915,7 +967,13 @@ public:
         LayerReservation& res,
         bool admit_cold = true
     ) {
-        res = LayerReservation{};
+        // The proxy keeps these four lists for the next layer.
+        res.hot_eids.clear();
+        res.hot_slots.clear();
+        res.cold_eids.clear();
+        res.admissions.clear();
+        res.generation = 0ULL;
+        res.active = res.needs_scratch_subpass = false;
         res.layer = layer_idx_;
         if (has_pending_) return false;
         settle_step();
@@ -977,6 +1035,7 @@ public:
                     res.admissions.push_back({cold_eid, -1, kNotResident});
                 }
             }
+            if (writable_ != 0u) pick_movers(protected_slot, claimed_slot, keep, res.admissions);
         } else {
             for (uint16_t cold_eid : res.cold_eids) {
                 res.admissions.push_back({cold_eid, -1, kNotResident});
@@ -1074,6 +1133,23 @@ public:
         return true;
     }
 
+    // DS41_TP1_ROTATE_SLOTS: the residents of two slots change places, with all that is known about them. The caller moves the bytes.
+    void exchange_slots(uint32_t a, uint32_t b) noexcept {
+        if (a == b || a >= effective_cap() || b >= effective_cap()) return;
+        std::swap(eid_of_slot_[a], eid_of_slot_[b]);
+        std::swap(last_used_[a], last_used_[b]);
+        std::swap(last_step_[a], last_step_[b]);
+        std::swap(lfu_score_[a], lfu_score_[b]);
+        if (eid_of_slot_[a] != kInvalidExpert) slot_of_[eid_of_slot_[a]] = static_cast<int32_t>(a);
+        if (eid_of_slot_[b] != kInvalidExpert) slot_of_[eid_of_slot_[b]] = static_cast<int32_t>(b);
+    }
+
+    // Slots 0 .. n - 1 are drive-writable. Every admission into another slot then names a mover (PendingAdmission).
+    // Only the drive writes them, never the GPU: no document says that a read of the drive may land on lines which the L2 of
+    // the GPU still holds as changed. So nothing is copied into them: seeds, idle load and the end of a loan take other slots.
+    void set_writable_slots(uint32_t n) noexcept { writable_ = n; }
+    uint32_t first_copy_slot() const noexcept { return std::max(pin_count_, writable_); }
+
     // CoRouted: counts the last committed step. The proxy calls it after it has released the GPU, so that no layer
     // waits for the counting. Without that call the next reservation of the layer does it, with the same result.
     void settle_step() noexcept {
@@ -1164,23 +1240,23 @@ public:
 
     // Ends the loan and keeps the experts that decode needs most: the coldest residents leave the cache, in the order of
     // the decode eviction and whatever slot they have, and those in loan slots move into the free base slots. Adds at
-    // most loaned_cap() entries to each list.
+    // most loaned_cap() entries to each list. Drive-writable slots keep what they have, the GPU must not write them.
     bool reclaim_loan_keep_hot(std::vector<LoanMove>& moves, std::vector<EvictedLoanSlot>& out_evicted) {
         if (has_pending_ || lent_cap_ != 0u) return false;
         if (loaned_cap_ == 0u) return true;
-        const uint32_t cap = effective_cap(), new_cap = base_cap_;
+        const uint32_t cap = effective_cap(), new_cap = base_cap_, first = first_copy_slot();
         uint32_t residents = 0u;
-        for (uint32_t s = pin_count_; s < cap; ++s) residents += eid_of_slot_[s] != kInvalidExpert;
-        const std::array<uint8_t, kNumExperts> none{};
-        std::array<uint8_t, kNumExperts> evict{};
+        for (uint32_t s = first; s < cap; ++s) residents += eid_of_slot_[s] != kInvalidExpert;
+        std::array<uint8_t, kNumExperts> stays{}, evict{};
+        std::fill_n(stays.begin(), first, uint8_t{1});
         std::array<int64_t, kNumExperts> keep{};
         if (is_co_routed(policy_)) {
             settle_step();
             const uint64_t no_rows[kBitmapWords]{};
             co_routing_.keep_scores(no_rows, keep);
         }
-        for (uint32_t n = new_cap - pin_count_; n < residents; ++n) {
-            const int32_t victim = pick_victim_slot_const(none, evict, keep);
+        for (uint32_t n = new_cap - first; n < residents; ++n) {
+            const int32_t victim = pick_victim_slot_const(stays, evict, keep);
             if (victim == kNotResident) return false;
             evict[static_cast<uint32_t>(victim)] = 1u;
         }
@@ -1190,14 +1266,14 @@ public:
             last_step_[s]   = 0ULL;
             lfu_score_[s]   = 0u;
         };
-        for (uint32_t s = pin_count_; s < cap; ++s) {
+        for (uint32_t s = first; s < cap; ++s) {
             if (!evict[s]) continue;
             const uint16_t eid = eid_of_slot_[s];
             out_evicted.push_back({layer_idx_, static_cast<int32_t>(eid), static_cast<int32_t>(s)});
             slot_of_[eid] = kNotResident;
             clear(s);
         }
-        uint32_t to = pin_count_;
+        uint32_t to = first;
         for (uint32_t s = new_cap; s < cap; ++s) {
             const uint16_t eid = eid_of_slot_[s];
             if (eid == kInvalidExpert) continue;
@@ -1255,13 +1331,17 @@ public:
     //
     // With `sweep` the experts come from the scratch banks of that sweep while it runs, so only experts that
     // it reads qualify, and a resident that a later wave still computes with cannot be replaced.
+    //
+    // With `new_chat` (DS41_TP2_NEW_CHAT) the first `max_admit` of those experts, whether or not each finds a place, count
+    // as active when CoRouted scores the residents: the ones that are often used next to them stay longer.
     bool plan_post_prefill_admit(
         const PrefillRoutingHistogram& hist,
         uint32_t max_admit,
         std::vector<PrefillAdmitEntry>& out_entries,
-        const PrefillSweepOrder* sweep = nullptr
+        const PrefillSweepOrder* sweep = nullptr,
+        bool new_chat = false
     ) const {
-        if (has_pending_ || max_admit == 0u || effective_cap() <= pin_count_) return true;
+        if (has_pending_ || max_admit == 0u || effective_cap() <= first_copy_slot()) return true;
 
         struct Cand {
             uint16_t eid;
@@ -1286,15 +1366,18 @@ public:
         std::array<uint8_t, kNumExperts> claimed_slot{};
         std::array<int64_t, kNumExperts> keep{};
         if (is_co_routed(policy_)) {
-            const uint64_t none[kBitmapWords]{};
-            settled_stats().keep_scores(none, keep);
+            uint64_t context[kBitmapWords]{};
+            for (size_t i = 0u; new_chat && i < cands.size() && i < max_admit; ++i) {
+                context[cands[i].eid >> 6u] |= 1ULL << (cands[i].eid & 63u);
+            }
+            settled_stats().keep_scores(context, keep);
         }
         uint32_t admitted = 0u;
 
         for (size_t i = 0u; i < cands.size() && admitted < max_admit; ++i) {
             int32_t chosen = kNotResident;
             int32_t victim = -1;
-            for (uint32_t s = pin_count_; s < base_cap_; ++s) {
+            for (uint32_t s = first_copy_slot(); s < base_cap_; ++s) {
                 if (!claimed_slot[s] && eid_of_slot_[s] == kInvalidExpert) {
                     chosen = static_cast<int32_t>(s);
                     break;
@@ -1314,7 +1397,7 @@ public:
                     const uint16_t r = eid_of_slot_[s];
                     if (r == kInvalidExpert) continue;
                     protected_slot[s] =
-                        hist.count(layer_idx_, r) >= cands[i].count ||
+                        s < first_copy_slot() || hist.count(layer_idx_, r) >= cands[i].count ||
                         (sweep && sweep->active[r] && sweep->wave_of_eid[r] > sweep->wave_of_eid[cands[i].eid]);
                 }
                 chosen = pick_victim_slot_const(protected_slot, claimed_slot, keep, /*allow_probation=*/false);
@@ -1328,6 +1411,14 @@ public:
         return true;
     }
 
+    // DS41_TP2_NEW_CHAT: before the first plan for a new conversation. Residents, slots and the window that protects the
+    // experts of the last steps stay as they are.
+    void begin_new_chat() noexcept {
+        if (!is_co_routed(policy_)) return;
+        settle_step();
+        co_routing_.forget_recent();
+    }
+
     // Plans which experts come in while no request runs (ds41_tp2_idle_load.hpp): the missing ones with the highest
     // `value`, up to `max_admit`. Each takes a free slot or replaces the resident with the lowest value among the `worst`
     // that the next decode steps would evict first, if that value is lower. Loan slots stay as they are.
@@ -1339,7 +1430,7 @@ public:
         for (uint16_t e = 0u; e < kNumExperts; ++e) {
             if (slot_of_[e] == kNotResident && value[e] > 0u) want.push_back(e);
         }
-        for (uint32_t s = pin_count_; s < base_cap_; ++s) {
+        for (uint32_t s = first_copy_slot(); s < base_cap_; ++s) {
             (eid_of_slot_[s] == kInvalidExpert ? free : go).push_back(static_cast<int32_t>(s));
         }
         std::array<int64_t, kNumExperts> keep{};
@@ -1369,7 +1460,7 @@ public:
     bool apply_post_prefill_entry(const PrefillAdmitEntry& entry, bool used = true) noexcept {
         if (has_pending_ || entry.layer != layer_idx_ || entry.expert_id >= kNumExperts) return false;
         const uint32_t cap = effective_cap();
-        if (entry.ram_slot < static_cast<int32_t>(pin_count_) ||
+        if (entry.ram_slot < static_cast<int32_t>(first_copy_slot()) ||
             static_cast<uint32_t>(entry.ram_slot) >= cap) {
             return false;
         }
@@ -1489,6 +1580,32 @@ private:
                step_count_ < last_step_[slot] + static_cast<uint64_t>(mru_protect_steps_);
     }
 
+    // Of two residents, does the one in slot `s` go before the one in slot `t`? The slot number decides nothing, unless a slot is
+    // compared with itself.
+    bool leaves_first(uint32_t s, uint32_t t, const std::array<int64_t, kNumExperts>& keep) const noexcept {
+        const uint16_t se = eid_of_slot_[s], te = eid_of_slot_[t];
+        if (is_co_routed(policy_) && keep[se] != keep[te]) return keep[se] < keep[te];
+        if (policy_ == EvictionPolicy::DecayingLfu && lfu_score_[s] != lfu_score_[t]) return lfu_score_[s] < lfu_score_[t];
+        if (last_used_[s] != last_used_[t]) return last_used_[s] < last_used_[t];
+        return se < te;
+    }
+
+    // Finds the expert that moves out of a drive-writable slot for every admission into another slot: one that this step does
+    // not use, and of those the one that would leave last. Free slots and victims are claimed already.
+    void pick_movers(const std::array<uint8_t, kNumExperts>& protected_slot, std::array<uint8_t, kNumExperts>& claimed_slot,
+                     const std::array<int64_t, kNumExperts>& keep, std::vector<PendingAdmission>& admissions) const noexcept {
+        for (PendingAdmission& adm : admissions) {
+            if (adm.ram_slot < static_cast<int32_t>(writable_)) continue; // also those that do not stay
+            for (uint32_t s = 0u; s < writable_; ++s) {
+                if (protected_slot[s] || claimed_slot[s] || eid_of_slot_[s] == kInvalidExpert) continue;
+                if (adm.mover_slot == kNotResident || leaves_first(static_cast<uint32_t>(adm.mover_slot), s, keep)) {
+                    adm.mover_slot = static_cast<int32_t>(s);
+                }
+            }
+            if (adm.mover_slot != kNotResident) claimed_slot[static_cast<uint32_t>(adm.mover_slot)] = 1u;
+        }
+    }
+
     // `keep` holds the CoRouted scores per expert id. The other policies ignore it.
     int32_t pick_victim_slot_const(
         const std::array<uint8_t, kNumExperts>& protected_slot,
@@ -1497,7 +1614,7 @@ private:
         bool allow_probation = true
     ) const noexcept {
         const uint32_t cap = effective_cap();
-        // Pass 0: honor MRU probation window (never evict a slot touched within the last
+        // honor MRU probation window (never evict a slot touched within the last
         // `mru_protect_steps_` steps unless all unpinned unprotected slots are in probation).
         // Pass 1: deterministic fallback when all unpinned candidates are within probation.
         // CoRouted needs no window in decode: its score knows which recent experts belong to the present text.
@@ -1517,31 +1634,7 @@ private:
                     best = static_cast<int32_t>(s);
                     continue;
                 }
-                const uint32_t bs = static_cast<uint32_t>(best);
-                const uint16_t be = eid_of_slot_[bs];
-                bool better = false;
-                if (is_co_routed(policy_) && keep[ce] != keep[be]) {
-                    better = keep[ce] < keep[be];
-                } else if (policy_ == EvictionPolicy::DecayingLfu) {
-                    if (lfu_score_[s] != lfu_score_[bs]) {
-                        better = lfu_score_[s] < lfu_score_[bs];
-                    } else if (last_used_[s] != last_used_[bs]) {
-                        better = last_used_[s] < last_used_[bs];
-                    } else if (ce != be) {
-                        better = ce < be;
-                    } else {
-                        better = s < bs;
-                    }
-                } else {
-                    if (last_used_[s] != last_used_[bs]) {
-                        better = last_used_[s] < last_used_[bs];
-                    } else if (ce != be) {
-                        better = ce < be;
-                    } else {
-                        better = s < bs;
-                    }
-                }
-                if (better) best = static_cast<int32_t>(s);
+                if (leaves_first(s, static_cast<uint32_t>(best), keep)) best = static_cast<int32_t>(s);
             }
             if (best != kNotResident) return best;
         }
@@ -1552,6 +1645,7 @@ private:
     uint32_t       base_cap_          = 0u;
     uint32_t       loaned_cap_        = 0u;
     uint32_t       lent_cap_          = 0u; // slots behind base_cap_ that are lent out
+    uint32_t       writable_          = 0u; // DS41_TP1_ROTATE_SLOTS
     uint32_t       pin_count_         = 0u;
     EvictionPolicy policy_            = EvictionPolicy::DecayingLfu;
     uint32_t       lfu_admit_score_   = kDefaultLfuAdmitScore;
@@ -1575,6 +1669,16 @@ private:
 // Multi-Layer Lockstep Expert Cache Directory (40 Layers)
 // ============================================================================
 
+// The boot order of a layer lists its experts from hot to cold. The `writable` slots that lie in cells get its last experts: a
+// prompt reads them slower, and few prompts need them. The others follow in order, so the slots at the end, which a long
+// prompt borrows, have the coldest of the rest.
+inline constexpr uint32_t boot_rank_of_slot(uint32_t slot, uint32_t cap, uint32_t writable) noexcept {
+    return slot < writable ? cap - writable + slot : slot - writable;
+}
+inline constexpr uint32_t boot_slot_of_rank(uint32_t rank, uint32_t cap, uint32_t writable) noexcept {
+    return rank >= cap - writable ? rank - (cap - writable) : rank + writable;
+}
+
 struct Tp2ExpertCacheConfig {
     uint32_t        avg_cap           = kCalibratedBaseAvgCap; // Default 265 / 384
     bool            nonuniform_caps   = true;
@@ -1595,6 +1699,7 @@ struct Tp2ExpertCacheConfig {
     uint32_t        prefill_bank_slots = 0u;
     uint64_t        expert_slot_bytes = kExpertSlotBytes;
     uint64_t        boot_meta_digest  = 0ULL;
+    uint32_t        writable_slots    = 0u; // DS41_TP1_ROTATE_SLOTS, see boot_rank_of_slot()
     // Optional explicit per-layer overrides (if has_explicit_layer_caps is true).
     bool            has_explicit_layer_caps = false;
     std::array<uint32_t, kNumLayers> explicit_layer_caps{};
@@ -2341,25 +2446,29 @@ public:
 
         compute_layer_pins(base_caps_, cfg.explicit_pin, cfg.pin_ratio_pct,
                            cfg.min_dyn_headroom, layer_pins_, min_pin_, max_pin_);
+        // Pinned slots keep their experts, and they are the first ones as well.
+        if (cfg.writable_slots > min_base_cap_ || (cfg.writable_slots != 0u && max_pin_ != 0u)) return false;
 
         // Compute deterministic order digest over initial resident sets [0 .. base_caps_[L] - 1]
         uint64_t oh = detail::kFnvOffset;
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             for (uint32_t s = 0u; s < base_caps_[l]; ++s) {
-                oh = detail::fnv_mix_u16(oh, order[l][s]);
+                oh = detail::fnv_mix_u16(oh, order[l][boot_rank_of_slot(s, base_caps_[l], cfg.writable_slots)]);
             }
         }
 
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             layers_[l].init(l, base_caps_[l], layer_pins_[l], cfg.policy,
                             cfg.lfu_admit_score, cfg.mru_protect_steps);
-            for (uint32_t s = 0u; s < base_caps_[l]; ++s) {
+            layers_[l].set_writable_slots(cfg.writable_slots);
+            // By rank, whatever slot an expert gets: the last use and the score decide who leaves first.
+            for (uint32_t r = 0u; r < base_caps_[l]; ++r) {
                 // Tiny deterministic boot tie-breaker score so early evictions follow hotset rank
                 const uint32_t boot_score =
                     (cfg.policy == EvictionPolicy::DecayingLfu)
-                        ? (Tp2LayerDirectory::kLfuScoreUnit + (base_caps_[l] - s))
+                        ? (Tp2LayerDirectory::kLfuScoreUnit + (base_caps_[l] - r))
                         : Tp2LayerDirectory::kLfuScoreUnit;
-                if (!layers_[l].assign_initial(s, order[l][s], boot_score)) {
+                if (!layers_[l].assign_initial(boot_slot_of_rank(r, base_caps_[l], cfg.writable_slots), order[l][r], boot_score)) {
                     return false;
                 }
             }

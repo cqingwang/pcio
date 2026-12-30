@@ -176,7 +176,9 @@ void test_names_of_mixed_codes() {
             CHECK((name.rfind("mixed: ", 0) == 0) == ((first | code) > kRingStatusTimeout), "%u|%u: %s", first, code, name.c_str());
         }
     }
-    CHECK(std::string(ring_status_name(8u)) == "unknown", "8 is no code");
+    CHECK(std::string(ring_status_name(kRingStatusBadRow)).find("damaged expert numbers") == 0u, "the code of a damaged row");
+    CHECK(std::string(ring_status_name(kRingStatusBadRow | kRingStatusTimeout)).rfind("mixed: ", 0) == 0u, "a damaged row and a timeout");
+    CHECK(std::string(ring_status_name(16u)) == "unknown", "16 is no code");
 }
 
 // The background Engram thread finds SparkNet down: it latches the fault, and leaves the proxy to the engine thread.

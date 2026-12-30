@@ -393,6 +393,7 @@ struct ReaderOptions {
     uint32_t     cqe_wait_timeout_ms        = kDefaultCqeWaitTimeoutMs; // Audit P1-9: 0 = unlimited, >0 bounded wait (default 15s)
     uint32_t     pad_probe_timeout_ms       = 200u; // Limit per probe batch at open(); on timeout the reader runs without padding
     UringPadMode pad_mod8_mode              = UringPadMode::Auto;       // Overridden by DS41_ENGRAM_URING_PAD if set
+    bool         never_pad                  = false;                    // No padding reads, whatever DS41_ENGRAM_URING_PAD says
     uint32_t     submit_retry_ms            = kFlushSqTimeoutMs; // How long submit_async() tries while the kernel is busy
 };
 
@@ -703,8 +704,7 @@ public:
             std::memset(mem, 0, aligned_slab_sz);
             try {
                 slab_owner_ = std::shared_ptr<void>(mem, [](void* p) noexcept { std::free(p); });
-            } catch (...) {
-                std::free(mem);
+            } catch (...) { // shared_ptr has already called the deleter
                 close_locked();
                 return false;
             }
@@ -723,8 +723,7 @@ public:
             std::memset(pad_mem, 0, kPageBytes);
             try {
                 pad_scratch_owner_ = std::shared_ptr<void>(pad_mem, [](void* p) noexcept { std::free(p); });
-            } catch (...) {
-                std::free(pad_mem);
+            } catch (...) { // shared_ptr has already called the deleter
                 close_locked();
                 return false;
             }
@@ -774,7 +773,7 @@ public:
             };
             setup_ring();
 
-            const UringPadMode pad_mode = resolve_engram_uring_pad_mode(opts.pad_mod8_mode);
+            const UringPadMode pad_mode = opts.never_pad ? UringPadMode::Off : resolve_engram_uring_pad_mode(opts.pad_mod8_mode);
             if (uring_ready_ && pad_scratch_ && sq_entries_ >= kUringPadModulus &&
                 file_size_ >= kPageBytes) {
                 if (pad_mode == UringPadMode::On) {
@@ -918,7 +917,7 @@ public:
     //   ALL submitted CQEs (retrying on EINTR/EAGAIN) before returning, verifies
     //   exact byte counts & absence of duplicates, and emits ARM64 `dmb osh`.
     // - On macOS or fallback: executes split segments via ::pread + DMA fence.
-    // - Pass 18B: Optional `on_first_submit` callback fires immediately after the
+    // - Optional `on_first_submit` callback fires immediately after the
     //   first io_uring SQE batch is submitted to the kernel (before CQE wait),
     //   allowing L14 NVMe submission to pipeline cleanly behind L1!
     using SubmitNotifyFn = void (*)(void*);
@@ -1014,6 +1013,15 @@ public:
 #else
         return false;
 #endif
+    }
+
+    // After open(): room for the lists of every batch that submit_async() takes, so that it and poll_async() need no heap.
+    // read_batch() still may.
+    void reserve_async() {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        const uint32_t n = std::max(sq_entries_, kDefaultRingDepth);
+        segments_scratch_.reserve(n);
+        for (AsyncBatch& b : async_) if (b.state == AsyncState::Idle) b.tracker.reset(0u, n);
     }
 
     // False: nothing was submitted and the destinations are untouched.
@@ -1674,7 +1682,7 @@ private:
                 uint32_t want_complete = 0u;
                 uint32_t enter_flags   = 0u;
                 if (to_submit > 0u) {
-                    // Pass 18B: If caller requested submit-pipelined notification and it has not
+                    // If caller requested submit-pipelined notification and it has not
                     // fired yet, issue submit-only FIRST so L1 SQEs queue ahead of L14, fire callback,
                     // then enter GETEVENTS on the next iteration!
                     const bool split_for_cb = (on_first_submit != nullptr && !submit_cb_fired && submitted_total == 0u);
@@ -2356,7 +2364,7 @@ private:
 };
 
 // ============================================================================
-// Pass 12E: Cold 4K/8K Engram Physical-Offset Sorting, Contiguous Run
+// Cold 4K/8K Engram Physical-Offset Sorting, Contiguous Run
 //           Coalescing & Deadline-Ordered Scatter (100% Lossless / 0-ULP)
 // ============================================================================
 inline constexpr uint32_t kDefaultCoalesceMaxRunBytes = 256u * 1024u;
@@ -2550,7 +2558,7 @@ public:
             dst_row_capacity, on_first_submit, on_first_submit_ctx, nullptr);
     }
 
-    // Pass 18E: Zero-copy pointer-table scatter (`dst_row_ptrs[task.raw_idx]`), eliminating
+    // Zero-copy pointer-table scatter (`dst_row_ptrs[task.raw_idx]`), eliminating
     // intermediate `raw_rows` buffer + pack copy on Sparse A2A with GPU dequant!
     bool execute_and_scatter_ptrs(RawUringEngramReader& reader,
                                   SlabLease& lease,

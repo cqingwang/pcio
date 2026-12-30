@@ -7,7 +7,7 @@
 // ============================================================================
 // Fused RMSNorm + Block-32 MXFP8 Quantizer for small/medium D (e.g. d_qr_ [M, 1280], D <= 2048, D%32==0)!
 // Single pass over DRAM (holds normalized row in 2.5 KB SMEM -> eliminates 2nd DRAM read + 1 launch/layer!).
-// Pass 24C: WRITE_BF16=false skips dead BF16 writeback when caller only consumes MXFP8+scale (e.g., SP `qr_sp`).
+// WRITE_BF16=false skips dead BF16 writeback when caller only consumes MXFP8+scale (e.g., SP `qr_sp`).
 template <bool WRITE_BF16 = true>
 __global__ void rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel(
     __nv_bfloat16* __restrict__ x,  // [M, D] in-place
@@ -209,6 +209,7 @@ __global__ void rt_kv_win_norm_rope_fp8qdq_kernel(
     }
 }
 
+template <int kFaultCap = kMaxActiveRequests>
 __global__ void rt_rmsnorm_bf16_inplace_kernel(
     __nv_bfloat16* __restrict__ x, // [M, D]
     const void* __restrict__ w,    // [D]
@@ -247,7 +248,7 @@ __global__ void rt_rmsnorm_bf16_inplace_kernel(
     if (slot_fault != nullptr && tid == 0 && !isfinite(sm[0]) &&
         (pair_positions == nullptr || (pair_positions[m] & 1) != 0)) {
         const int slot = (fault_rows != nullptr) ? fault_rows[m] : fault_slot;
-        if (slot >= 0 && slot < kMaxSlots) {
+        if (slot >= 0 && slot < kFaultCap) {
             if (slot_fault_pos != nullptr) {
                 const uint32_t fpos = (fault_positions != nullptr && fault_positions[m] >= 0)
                     ? static_cast<uint32_t>(fault_positions[m])

@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <limits>
+#include <vector>
 
 #undef NDEBUG
 #include <cassert>
@@ -95,7 +96,23 @@ static void test_sparse_fork_residual_lost() {
         assert(!ot_fork::resolve_sparse_ot_fork_r2_f64(1, 60, bonus, sup, m, seed, 5).residual_lost());
 }
 
+static void test_all_in_vocab() {
+    using numeric_guard::all_in_vocab;
+    for (int n = 0; n <= 200; ++n) {
+        std::vector<int32_t> rows(static_cast<size_t>(n), 129279);
+        assert(all_in_vocab(rows.data(), n, 129280));
+        for (int at = 0; at < n; ++at) {
+            for (int32_t bad : {129280, std::numeric_limits<int32_t>::max(), -1, -2013235812, std::numeric_limits<int32_t>::min()}) {
+                rows[static_cast<size_t>(at)] = bad;
+                assert(!all_in_vocab(rows.data(), n, 129280) && all_in_vocab(rows.data(), at, 129280));
+            }
+            rows[static_cast<size_t>(at)] = 0;
+        }
+    }
+}
+
 int main() {
+    test_all_in_vocab();
     test_scores();
     test_reductions();
     test_c1_packet();

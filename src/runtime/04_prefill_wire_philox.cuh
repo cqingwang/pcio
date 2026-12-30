@@ -3,7 +3,7 @@
 #error "src/runtime/04_prefill_wire_philox.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
 
-// Pass 7B: 0-ULP exact prefill compute kernels (M >= 129 only)
+// 0-ULP exact prefill compute kernels (M >= 129 only)
 #include "ds41_prefill_opt.cuh"
 
 // DS41_PREFILL_CUBLASLT, minus the chunks that must not depend on it (PrefillCublasLtBlockGuard).
@@ -73,7 +73,7 @@ inline bool launch_ffn_mhc_p21b(
 #include "ds41_prefill_ldmatrix_moe.cuh"
 #include "ds41_prefill_w1w3_warp_tma.cuh"
 
-// Pass 15Q: Zero-overhead stream-scoped Persisting L2 AccessPolicyWindow guard
+// Zero-overhead stream-scoped Persisting L2 AccessPolicyWindow guard
 // (Device limit is managed once per prefill on Ds41Tp4Runtime and reset after prefill sync
 //  so decode is 100% untouched and no mid-prefill host/GPU stalls ever occur!)
 struct StreamL2PolicyGuard {
@@ -111,35 +111,7 @@ struct StreamL2PolicyGuard {
     StreamL2PolicyGuard& operator=(const StreamL2PolicyGuard&) = delete;
 };
 
-// Preserve canonical ascending ei for ticket-ordered W2. P24B also
-// clears the persistent counters here after hybrid W1W3 has retired.
-__global__ void rt_moe_build_tiles_seq_kernel(
-    const int32_t* __restrict__ expert_offs,
-    const int32_t* __restrict__ d_num_active,
-    int32_t m_tile_sz,
-    int32_t max_tiles,
-    int32_t* __restrict__ out_tile_ei,
-    int32_t* __restrict__ out_tile_moff,
-    int32_t* __restrict__ out_num_tiles,
-    uint32_t* __restrict__ w2_counters = nullptr,
-    const int32_t* __restrict__ expert_ends = nullptr
-) {
-    __shared__ int sums[12];
-    const int ei = threadIdx.x;
-    if (w2_counters && ei < 32) w2_counters[ei] = 0;
-    // A uses [offs,mid), B uses [mid,offs+1), unified uses [offs,offs+1).
-    const int32_t* ends = expert_ends ? expert_ends : expert_offs + 1;
-    const int count = ei < *d_num_active ? ends[ei] - expert_offs[ei] : 0;
-    const int n = (count + m_tile_sz - 1) / m_tile_sz;
-    const auto tiles = ds41_expert_prefix(n, sums);
-    for (int j = 0; j < n && tiles.begin + j < max_tiles; ++j) {
-        out_tile_ei[tiles.begin + j] = ei;
-        out_tile_moff[tiles.begin + j] = j * m_tile_sz;
-    }
-    if (ei == 0) *out_num_tiles = min(max_tiles, tiles.total);
-}
-
-// Pass 15Q: Coalesced 16-byte (`uint4`) Strided Causal Encoder Indexer A2A pack/unpack helpers
+// Coalesced 16-byte (`uint4`) Strided Causal Encoder Indexer A2A pack/unpack helpers
 // Row format Q: PackedIndexQuery (2176 B = 136 uint4) + iw[32] (128 B = 8 uint4) = 2304 B (144 uint4)
 // Row format TopK (CQSP-64 reverse A2A): topk[512] (2048 B = 128 uint4) + topk_n (4 B + 12 B pad = 1 uint4) = 2064 B (129 uint4)
 static constexpr size_t kP15qIdxQRowBytes    = 2304u;
@@ -242,7 +214,7 @@ __global__ void rt_p15q_idx_a2a_unpack_topk_kernel(
     }
 }
 
-// Pass 16E: Fused 1-kernel unperm of packed [4, m_sp_stride, 2064 B] AllGather topk+topk_n
+// Fused 1-kernel unperm of packed [4, m_sp_stride, 2064 B] AllGather topk+topk_n
 // into global row-major `topk_out[M, 512]` and `topk_n_out[M]` (replaces 2 AGs + 2 unperms with 1+1!).
 __global__ void rt_p15q_idx_ag_unperm_packed_topk_kernel(
     const uint8_t* __restrict__ ag_packed_all, // [4, m_sp_stride, 2064]
@@ -348,10 +320,10 @@ __device__ __forceinline__ void dev_philox_gumbel_f64_update_warp_pruned(
         }
         bits52 = ((static_cast<uint64_t>(c0) << 20) ^ (c1 & 0xFFFFFu)) & ((1ULL << 52) - 1ULL);
         hi24 = static_cast<uint32_t>(bits52 >> 28);
-        if (isfinite(logit_f) && hi24 < 0xFF0000u) {
+        if (hi24 < 0xFF0000u) {
+            const float term = logit_f * inv_t_f;
             const float u_hi = static_cast<float>(hi24 + 1u) * (1.0f / 16777216.0f);
             const float g_ub = -__logf(-__logf(u_hi)) + 0.05f;
-            const float term = logit_f * inv_t_f;
             const float g_term = gcouple_f * g_ub;
             ub_f = term + g_term + 1e-4f * (fabsf(term) + fabsf(g_term)) + 0.05f;
             can_prune = true;

@@ -26,7 +26,10 @@
 
 // The n-th allocation of at least 32 KiB from now on fails, -1: none.
 std::atomic<long> g_fail_large_alloc{-1};
+// The same for an allocation of any size in this thread.
+thread_local int t_fail_any_alloc = -1;
 void* operator new(std::size_t n) {
+    if (t_fail_any_alloc >= 0 && t_fail_any_alloc-- == 0) throw std::bad_alloc();
     if (n >= 32768u && g_fail_large_alloc.load() >= 0 && g_fail_large_alloc.fetch_sub(1) == 0) throw std::bad_alloc();
     if (void* p = std::malloc(n ? n : 1u)) return p;
     throw std::bad_alloc();
@@ -166,6 +169,15 @@ void test_zero_ulp_bit_exactness() {
     ropts.allow_o_direct_fallback = true;
     ropts.enable_io_uring         = true;
     ropts.slab_bytes              = 2u * 1024u * 1024u;
+    // No memory for the owner of the slab, then of the spare page: each is given back once.
+    for (int i = 0; i < 2; ++i) {
+        RawUringEngramReader failed;
+        t_fail_any_alloc = i;
+        const bool ok = failed.open(contig_path, ropts);
+        CHECK(t_fail_any_alloc < 0, "the allocation was reached");
+        t_fail_any_alloc = -1;
+        CHECK(!ok && !failed.is_open() && failed.slab_data() == nullptr, "a reader that failed keeps no slab");
+    }
     CHECK(reader.open(contig_path, ropts), "open contiguous shard with RawUringEngramReader");
 
     HotCacheConfig cfg;
@@ -837,7 +849,7 @@ void test_corrupted_tag_rejection_and_recovery() {
 }
 
 // ============================================================================
-// Test 7: Pass 9D 4 GiB / 8 GiB Capacity Math (64-bit, zero 32-bit overflow)
+// Test 7: 4 GiB / 8 GiB Capacity Math (64-bit, zero 32-bit overflow)
 //         + /proc/meminfo MemAvailable Safety Clamping
 // ============================================================================
 void test_4gib_capacity_math_and_meminfo_clamp() {

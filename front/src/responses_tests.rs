@@ -1,11 +1,53 @@
 use super::*;
 use crate::{StepBatch, StepRecv, StepResult};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::{mpsc, Mutex};
+
+/// Counts the heap bytes that a thread has allocated and not freed.
+struct CountingAllocator;
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+thread_local!(static HELD: Cell<isize> = const { Cell::new(0) });
+
+pub fn held() -> isize {
+    HELD.with(Cell::get)
+}
+
+fn count(old: usize, new: usize, ok: bool) {
+    if ok {
+        let _ = HELD.try_with(|h| h.set(h.get() + new as isize - old as isize));
+    }
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = System.alloc(l);
+        count(0, l.size(), !p.is_null());
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let p = System.alloc_zeroed(l);
+        count(0, l.size(), !p.is_null());
+        p
+    }
+    unsafe fn realloc(&self, old: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+        let p = System.realloc(old, l, new_size);
+        count(l.size(), new_size, !p.is_null());
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        System.dealloc(p, l);
+        count(l.size(), 0, true);
+    }
+}
 
 /// Replays scripted generations and records every prompt it was given.
 struct Backend {
     runs: Mutex<Vec<Vec<StepResult>>>,
     prompts: Mutex<Vec<Vec<i32>>>,
+    /// `held()` at the place where a request waits for the engine.
+    held: Mutex<Vec<isize>>,
     images: Mutex<Vec<usize>>,
     cached: u32,
 }
@@ -29,7 +71,7 @@ impl Backend {
                 tokens.chunks(3).map(|c| Ok(StepBatch::from_slice(c))).collect()
             })
             .collect();
-        Self { runs: Mutex::new(runs), prompts: Mutex::default(), images: Mutex::default(), cached: 0 }
+        Self { runs: Mutex::new(runs), prompts: Mutex::default(), held: Mutex::default(), images: Mutex::default(), cached: 0 }
     }
 
     fn prompt(&self, i: usize) -> Vec<i32> {
@@ -44,7 +86,21 @@ impl EngineBackend for Backend {
     fn vision_enabled(&self) -> bool {
         true
     }
+    fn budget_enabled(&self) -> bool {
+        true
+    }
+    /// The script says what comes, whatever would be allowed.
+    fn submit_request_with_grammar<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt: Vec<i32>,
+        _: Vec<vision::PreparedImage>,
+        _: Option<Constraint>,
+    ) -> Result<StepRecv<'a>, i32> {
+        self.submit_request(params, prompt)
+    }
     fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, prompt: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+        self.held.lock().unwrap().push(held());
         let batches = self.runs.lock().unwrap().remove(0);
         let reused_tokens = self.cached;
         let prefix = ffi::Ds41PrefixInfo { kind: 1, reused_tokens, prompt_tokens: prompt.len() as u32, reserved: 0 };
@@ -327,11 +383,12 @@ fn effort_changes_rerender_the_whole_history() {
 
 #[test]
 fn unknown_expired_and_uncancellable_ids_return_errors() {
-    let b = Backend::new(&[("x</think>y", 1)]);
-    let st = ResponseStore::new(StoreLimits { max_responses: 16, max_bytes: 1 << 20, ttl: Some(Duration::from_millis(200)) });
+    let b = Backend::new(&[("x</think>y", 1), ("x</think>y", 1)]);
+    let store = |ttl| ResponseStore::new(StoreLimits { max_responses: 16, max_bytes: 1 << 20, ttl });
+    let (st, short) = (store(None), store(Some(Duration::from_millis(1))));
     let code = |v: &JsonVal| text(v.get("error").unwrap(), "code").to_string();
-    let chain = |id: &str| call(&b, &st, "POST", ROUTE, &format!(r#"{{"input":"x","previous_response_id":"{id}"}}"#));
-    let (status, v) = chain("resp_nope");
+    let chain = |st: &ResponseStore, id: &str| call(&b, st, "POST", ROUTE, &format!(r#"{{"input":"x","previous_response_id":"{id}"}}"#));
+    let (status, v) = chain(&st, "resp_nope");
     assert!(status.contains("400"));
     assert_eq!(code(&v), "previous_response_not_found");
     for (method, path) in [("GET", "resp_nope"), ("DELETE", "resp_nope"), ("POST", "resp_nope/cancel")] {
@@ -342,8 +399,9 @@ fn unknown_expired_and_uncancellable_ids_return_errors() {
     let id = text(&post(&b, &st, r#"{"input":"x"}"#), "id").to_string();
     assert!(call(&b, &st, "POST", &format!("{ROUTE}/{id}/cancel"), "").0.contains("400"));
     assert!(call(&b, &st, "GET", &format!("{ROUTE}/{id}?stream=true"), "").0.contains("400"));
-    std::thread::sleep(Duration::from_millis(250));
-    assert_eq!(code(&chain(&id).1), "previous_response_not_found");
+    let expired = text(&post(&b, &short, r#"{"input":"x"}"#), "id").to_string();
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(code(&chain(&short, &expired).1), "previous_response_not_found");
 
     // Reading by ID needs a local Host header, like POST.
     let req = format!("GET {ROUTE}/{id} HTTP/1.1\r\nHost: evil.example\r\n\r\n");
@@ -394,6 +452,7 @@ fn unsupported_parameters_are_rejected_by_name() {
         (r#""reasoning":{"effort":"extreme"}"#, "reasoning.effort"),
         (r#""max_output_tokens":0"#, "max_output_tokens"),
         (r#""temperature":0.7,"top_p":0.9"#, "top_p"),
+        (r#""temperature":1e-60,"top_p":0.9"#, "top_p"),
         (r#""metadata":{"a":1}"#, "metadata"),
         (r#""stop":"x""#, "stop"),
         (r#""tools":[{"type":"web_search"}]"#, "tools[0].type"),
@@ -439,38 +498,6 @@ fn ignored_parameters_are_stated_and_not_echoed() {
 }
 
 #[test]
-fn text_verbosity_is_accepted_and_reported_ignored() {
-    let b = Backend::new(&[("a", 1), ("b", 1), ("c", 1)]);
-    let st = new_store();
-    for verbosity in ["low", "high", "spark"] {
-        let v = post(
-            &b,
-            &st,
-            &format!(r#"{{"input":"x","text":{{"verbosity":"{verbosity}"}}}}"#),
-        );
-        let ignored = v
-            .get("ds41")
-            .unwrap()
-            .get("ignored_parameters")
-            .unwrap()
-            .to_json_string();
-        assert!(
-            ignored.contains("\"text.verbosity\""),
-            "verbosity={verbosity} ignored={ignored}"
-        );
-    }
-    let (status, v) = call(
-        &b,
-        &st,
-        "POST",
-        ROUTE,
-        r#"{"input":"x","text":{"verbosity":1}}"#,
-    );
-    assert!(status.contains("400"), "{status}: {}", v.to_json_string());
-    assert_eq!(text(v.get("error").unwrap(), "param"), "text.verbosity");
-}
-
-#[test]
 fn truncated_calls_never_complete() {
     let cut = &CALLS[..CALLS.find("</｜DSML｜ parameter>\n</｜DSML｜ invoke>").unwrap()];
     for (finish, status) in [(2, "incomplete"), (1, "failed")] {
@@ -509,14 +536,48 @@ fn parallel_tool_calls_false_stops_after_one_call() {
 
 #[test]
 fn engine_failure_mid_stream_ends_with_response_failed() {
-    let b = Backend::new(&[("a</think>b", 1)]);
+    let b = Backend::new(&[("some words</think>and more", 1)]);
     b.runs.lock().unwrap()[0].insert(1, Err(-6));
     let st = new_store();
     let ev = events(&b, &st, r#"{"input":"hi","stream":true}"#);
     let (name, data) = ev.last().unwrap();
     assert_eq!(name, "response.failed");
+    // Every item that was opened is closed and listed.
+    let count = |name: &str| ev.iter().filter(|(n, _)| n == name).count();
+    assert!(count("response.output_item.added") > 0);
+    assert_eq!(count("response.output_item.added"), count("response.output_item.done"));
+    assert_eq!(count("response.content_part.added"), count("response.content_part.done"));
+    let items = output(data.get("response").unwrap());
+    assert_eq!(items.len(), count("response.output_item.done"));
+    assert_eq!(text(items.last().unwrap(), "status"), "incomplete");
     assert_eq!(text(data.get("response").unwrap().get("error").unwrap(), "code"), "server_error");
     assert!(st.history(text(data.get("response").unwrap(), "id")).is_none());
+}
+
+#[test]
+fn a_client_can_go_on_after_an_engine_failure_in_a_call() {
+    let cut = |end: &str| &CALLS[..CALLS.find(end).unwrap()];
+    // In a function call, and in the custom call after a complete one.
+    for (sent, done) in [(cut("</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"lines"), 2), (cut("\n\\tż"), 3)] {
+        let b = Backend::new(&[(sent, 1), ("k</think>fine", 1)]);
+        *b.runs.lock().unwrap()[0].last_mut().unwrap() = Err(-6);
+        let st = new_store();
+        let ev = events(&b, &st, &format!(r#"{{"input":"hi","stream":true,{TOOLS}}}"#));
+        let (name, data) = ev.last().unwrap();
+        assert_eq!(name, "response.failed");
+        // The open call was announced, but is neither done nor listed.
+        let items: Vec<_> = ev.iter().filter(|(n, _)| n == "response.output_item.done").map(|(_, d)| d.get("item").unwrap().clone()).collect();
+        assert_eq!(ev.iter().filter(|(n, _)| n == "response.output_item.added").count(), done + 1);
+        assert_eq!(items.len(), done);
+        assert_eq!(raw_items(&items), raw_items(output(data.get("response").unwrap())));
+        // The client keeps every item that was done and sends it again.
+        let mut again = raw_items(&items);
+        if done == 3 {
+            again += &format!(r#",{{"type":"function_call_output","call_id":"{}","output":"x"}}"#, text(&items[2], "call_id"));
+        }
+        let v = post(&b, &st, &format!(r#"{{"input":[{{"role":"user","content":"hi"}},{again},{{"role":"user","content":"go on"}}],{TOOLS}}}"#));
+        assert_eq!(text(&v, "status"), "completed");
+    }
 }
 
 #[test]
@@ -599,12 +660,32 @@ fn images_follow_their_reordered_outputs() {
     let call = |id: &str| parse_json(&format!(r#"{{"type":"function_call","call_id":"{id}","name":"f","arguments":"{{}}"}}"#)).unwrap();
     let r = parse_request(parse_json(r#"{"input":"x"}"#).unwrap(), true).unwrap();
     let spans = |items: &[JsonVal]| {
-        let c = build_conversation(items.iter().collect(), 0, &r, true).unwrap();
+        let preparing = vision::Preparing::new(&|| false, 0);
+        let c = build_conversation(items.iter().collect(), 0, &r, true, &preparing).unwrap();
         c.images.iter().map(|i| i.span_tokens).collect::<Vec<_>>()
     };
     let sorted = spans(&[call("a"), call("b"), out("a", SMALL), out("b", &big)]);
     assert_ne!(sorted[0], sorted[1]);
     assert_eq!(sorted, spans(&[call("a"), call("b"), out("b", &big), out("a", SMALL)]));
+    // A new image that comes first but stands behind 27 old ones of full HD in the prompt keeps its pixels.
+    let cache = crate::vision_cache::global();
+    cache.activate(b"test-weights");
+    let grid = crate::vision_cache::Grid { n_vit_h: 69, n_vit_w: 122, n_llm_h: 23, n_llm_w: 41, span_tokens: 968 };
+    let old: Vec<_> = (0..27).map(|i| {
+        let raw = format!("an old output {i}").into_bytes();
+        cache.admit(cache.source_id(&raw), grid, None);
+        out("a", &format!("data:image/png;base64,{}", crate::tests::to_base64(&raw)))
+    }).collect();
+    let items: Vec<_> = [call("a"), call("b"), out("b", SMALL)].into_iter().chain(old).collect();
+    let preparing = vision::Preparing::new(&|| false, 0);
+    let c = build_conversation(items.iter().collect(), 0, &r, true, &preparing).unwrap();
+    assert_eq!(c.images.iter().map(|i| i.held_bytes() > 0).collect::<Vec<_>>(), [vec![false], vec![true; 27]].concat());
+    let bad = [call("a"), out("a", SMALL), call("b"), out("b", "data:image/png;base64,AAAA")];
+    let err = build_conversation(bad.iter().collect(), 0, &r, true, &preparing).err().unwrap();
+    assert!(err.starts_with("HTTP/1.1 400 ") && err.contains("input[3].output[0]"), "{err}");
+    let items = [call("a"), out("a", SMALL)];
+    let gone = build_conversation(items.iter().collect(), 0, &r, true, &vision::Preparing::new(&|| true, 0)).err().unwrap();
+    assert!(gone.contains("client disconnected"), "{gone}");
 }
 
 #[test]
@@ -644,6 +725,25 @@ fn tool_output_with_system_reminder_preserves_interleaved_thinking() {
     assert!(rendered.ends_with(
         "<｜User｜><tool_result>a.py</tool_result>\n\n<system-reminder>Keep going.</system-reminder><｜Assistant｜><think>"
     ));
+}
+
+#[test]
+fn an_engine_without_grammar_masks_refuses_a_schema_and_names_the_settings() {
+    let _on_guard = crate::json_schema::TestJsonSchemaGuard::set(true);
+    let (backend, tok) = (Backend::new(&[("fine", 1)]), BpeTokenizer1214::builtin_fallback());
+    let chat = r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":8,"response_format":{"type":"json_object"}}"#;
+    let body = r#"{"input":"x","max_output_tokens":8,"text":{"format":{"type":"json_object"}}}"#;
+    let req = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let mut raw = Vec::new();
+    assert!(serve(&backend, &tok, &new_store(), true, req, &mut raw, &|| false).is_none());
+    for resp in [crate::handle_chat_completions(&backend, &tok, chat, &|| false), String::from_utf8(raw).unwrap()] {
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+        assert!(resp.contains("If DS41_BATCH_INVARIANT_EXACT and DS41_TC_DECODE_GEMV are both 0"), "{resp}");
+    }
+    assert!(backend.prompts.lock().unwrap().is_empty(), "nothing may reach the engine");
+    let plain = r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":8}"#;
+    let resp = crate::handle_chat_completions(&backend, &tok, plain, &|| false);
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "no schema, no refusal: {resp}");
 }
 
 #[test]
@@ -849,6 +949,7 @@ fn malformed_tool_call_at_token_limit_is_always_failed() {
             let b = Backend {
                 runs: Mutex::new(vec![batches]),
                 prompts: Mutex::default(),
+                held: Mutex::default(),
                 images: Mutex::default(),
                 cached: 0,
             };
@@ -863,4 +964,130 @@ fn malformed_tool_call_at_token_limit_is_always_failed() {
             assert!(st.history(text(&v, "id")).is_none(), "failed response must not be stored");
         }
     }
+}
+
+/// While it waits, and while the answer runs, a request holds its long tools once, as the answer shows them, and its input
+/// only if that is going to be stored.
+#[test]
+fn a_waiting_request_holds_its_tools_once() {
+    const MIB: usize = 1 << 20;
+    /// The length of every write, and `held()` meanwhile.
+    struct Writes(Vec<u8>, Vec<(usize, isize)>);
+    impl Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.1.push((bytes.len(), held()));
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (long, st) = ("d".repeat(8 * MIB), ResponseStore::new(StoreLimits { max_responses: 4, max_bytes: 64 * MIB, ttl: None }));
+    for (stream, stored) in [(false, false), (false, true), (true, false), (true, true)] {
+        let b = Backend::new(&[("Hm.</think>One and two and three and four.", 1)]);
+        // `note` does not get into the prompt, so the short context of the test is enough.
+        let req = format!(
+            "POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{{\"stream\":{stream},\"store\":{stored},\"tool_choice\":\"none\",\
+             \"tools\":[{{\"type\":\"function\",\"name\":\"f\",\"description\":\"{long}\"}}],\
+             \"input\":[{{\"role\":\"user\",\"content\":\"Hi\",\"note\":\"{}\"}}]}}",
+            &long[..4 * MIB]
+        );
+        let mut out = Writes(Vec::with_capacity(64 * MIB), Vec::with_capacity(1000));
+        let before = held() - req.capacity() as isize; // `serve` takes the request
+        assert!(serve(&b, tokenizer(), &st, false, req, &mut out, &|| false).is_none());
+        let mib = |held: isize| (held - before) as f64 / MIB as f64;
+        let kept = if stored { 12.0 } else { 8.0 };
+        let waiting = mib(b.held.lock().unwrap()[0]);
+        assert!((kept..kept + 0.5).contains(&waiting), "stream={stream} store={stored}: {waiting} MiB");
+        let tokens: Vec<f64> = out.1.iter().filter(|w| w.0 < MIB).map(|w| mib(w.1)).collect();
+        assert_eq!(tokens.is_empty(), !stream);
+        assert!(tokens.iter().all(|m| (kept..kept + 0.5).contains(m)), "stream={stream} store={stored}: {tokens:?} MiB");
+        // The first events have them once more, in a buffer that may have room for twice as much.
+        let first: Vec<f64> = out.1.iter().take(2).filter(|w| stream && w.0 > MIB).map(|w| mib(w.1)).collect();
+        assert!(first.len() == if stream { 2 } else { 0 } && first.iter().all(|m| *m < kept + 16.5), "{first:?} MiB");
+        // The client gets the same answer as before, with the tools.
+        let answer = String::from_utf8(out.0).unwrap();
+        assert_eq!(answer.matches(&long).count(), if stream { 3 } else { 1 });
+        assert!(answer.contains("One and two and three and four.") && answer.contains(&format!("\"store\":{stored},")));
+        let id = answer.split("\"resp_").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let items = st.history(&format!("resp_{id}")).map(|h| h.items().len());
+        assert_eq!(items, stored.then_some(3)); // the input, the reasoning, the message
+        if stored {
+            // A client that reads the stored response gets it from the store, not from a copy.
+            let mut out = Writes(Vec::with_capacity(16 * MIB), Vec::with_capacity(10));
+            let before = held();
+            let req = format!("GET {ROUTE}/resp_{id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert!(serve(&b, tokenizer(), &st, false, req, &mut out, &|| false).is_none());
+            assert!(out.1.iter().all(|w| w.1 - before < MIB as isize / 2), "{:?}", out.1);
+            let (head, body) = std::str::from_utf8(&out.0).unwrap().split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())), "{head}");
+            assert!(body.len() > 8 * MIB && parse_json(body).is_ok());
+        }
+    }
+}
+
+#[test]
+fn a_waiting_request_counts_its_input_for_the_store() {
+    let parts = vec![r#"{"type":"input_text","text":"ab"}"#; 1000].join(",");
+    let held = |store: bool| {
+        crate::waitlist::set_client(Default::default());
+        let b = Backend::new(&[("a", 1)]);
+        post(&b, &new_store(), &format!(r#"{{"store":{store},"input":[{{"role":"user","content":[{parts}]}}]}}"#));
+        crate::waitlist::client().bytes
+    };
+    // Two fields and their names for each part.
+    assert!(held(true) > held(false) + 1000 * 2 * size_of::<(String, JsonVal)>());
+}
+
+/// Half a character, an ignored end token, `</think>`: where the budget ended the thinking, the half is not shown.
+#[test]
+fn half_a_character_before_the_end_by_a_budget() {
+    let half = &tokenizer().encode_literal_bpe("🚀")[..2];
+    // The second </think> ends nothing: the half before it is a part of the answer.
+    let ids = [half, &[crate::EOS_TOKEN_ID], &encode("</think>ok"), half, &encode("</think>")].concat();
+    for (budget, want) in [("null", "\u{FFFD}"), ("4", "\u{FFFD}"), ("3", ""), ("2", "")] {
+        let b = Backend::new(&[("", 1)]);
+        let mut runs = b.runs.lock().unwrap();
+        let steps: Vec<_> = ids.iter().map(|&token_id| ffi::Ds41StepToken { token_id, ..Default::default() }).collect();
+        runs[0].insert(0, Ok(StepBatch::from_slice(&steps)));
+        drop(runs);
+        let ev = events(&b, &new_store(), &format!(r#"{{"input":"x","stream":true,"thinking_token_budget":{budget}}}"#));
+        assert_eq!(joined(&ev, "response.reasoning_text.delta"), want, "{budget}");
+        assert!(joined(&ev, "response.output_text.delta").starts_with("ok\u{FFFD}"), "{budget}");
+    }
+}
+
+#[test]
+fn json_in_the_arguments_of_a_large_request_is_counted() {
+    let call = format!(r#"{{"type":"function_call","call_id":"c","name":"f","arguments":"{{\"a\":[{}0]}}"}},{{"type":"function_call_output","call_id":"c","output":"x"}}"#, "0,".repeat(300_000));
+    let body = format!(r#"{{"input":[{call},{}]}}"#, call.replace(r#""c""#, r#""d""#));
+    let _alone = crate::limits::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for large in [false, true] {
+        assert!(!large || crate::limits::reserve_large(33 << 20).is_ok());
+        let answer = http(&Backend::new(&[("a", 1)]), &new_store(), "POST", ROUTE, &body);
+        crate::limits::release_large();
+        assert_eq!(large, answer.contains(" 400 ") && answer.contains("more than 500000 values"), "{}", &answer[..answer.len().min(300)]);
+    }
+    // But not those of the conversation behind it: this request brings as many as it may.
+    let (b, st) = (Backend::new(&[("a", 1), ("b", 1)]), new_store());
+    let first = post(&b, &st, r#"{"input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{\"a\":1}"},{"type":"function_call_output","call_id":"c","output":"x"}]}"#);
+    let zeros = "0,".repeat(crate::limits::MAX_VALUES - 5);
+    assert!(crate::limits::reserve_large(33 << 20).is_ok());
+    let answer = http(&b, &st, "POST", ROUTE, &format!(r#"{{"previous_response_id":"{}","input":"b","client_metadata":[{zeros}0]}}"#, text(&first, "id")));
+    crate::limits::release_large();
+    assert!(answer.contains(" 200 "), "{:.300}", answer);
+}
+
+#[test]
+fn submit_error_retry_after_distinguishes_oom_floor_from_busy() {
+    let oom = super::submit_error(crate::ffi::DS41_ERR_OOM_FLOOR);
+    assert!(oom.starts_with("HTTP/1.1 503 Service Unavailable"), "{oom}");
+    assert!(oom.contains("\r\nRetry-After: 60\r\n"), "{oom}");
+    assert!(oom.contains("try again in a minute"), "{oom}");
+
+    let busy = super::submit_error(crate::ffi::DS41_ERR_ADMISSION);
+    assert!(busy.starts_with("HTTP/1.1 503 Service Unavailable"), "{busy}");
+    assert!(busy.contains("\r\nRetry-After: 5\r\n"), "{busy}");
+    assert!(!busy.contains("try again in a minute"), "{busy}");
 }

@@ -2,6 +2,7 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/12_moe_router_csr.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+#include "ds41_prefill_expert_scan.cuh" // for programs that include only this file, the library has it already
 // ============================================================================
 // 7. Exact-1214 MoE Kernels:
 //    - Router (sqrtsoftplus + bias + canonical ascending-ID top-6)
@@ -39,7 +40,7 @@ __global__ void rt_router_scores_kernel(
     }
 }
 
-// Pass 27A: Tiny CUDA-Graph-safe kernel packing router top-6 expert IDs [M, 6] -> uint16_t
+// Tiny CUDA-Graph-safe kernel packing router top-6 expert IDs [M, 6] -> uint16_t
 // for representative tap layers `{8, 16, 24, 36}` (< 0.5 us, L2-hot, zero sync!).
 __global__ void rt_tetris_pack_eids_kernel(
     const int32_t* __restrict__ d_router_eids,
@@ -278,7 +279,7 @@ __global__ void rt_router_topk6_canonical_kernel(
     }
 }
 
-// Pass 9C: Fused Single-CTA Top-6 Router + Canonical CSR Packer for M <= 64 (`!sp_active`).
+// Fused Single-CTA Top-6 Router + Canonical CSR Packer for M <= 64 (`!sp_active`).
 // Eliminates the kernel launch gap and global eids/rw round-trip between topk6 and CSR pack (0-ULP bit-exact!).
 __global__ void rt_router_topk6_pack_csr_fused_kernel(
     const float* __restrict__ raw_scores, // [M, 384]
@@ -309,8 +310,8 @@ __global__ void rt_router_topk6_pack_csr_fused_kernel(
 
     __shared__ int32_t sm_counts[kNumRoutedExperts];
     __shared__ int32_t sm_cursor[kNumRoutedExperts];
-    __shared__ int16_t sm_eids[128 * kTopK]; // Pass 15M: M <= 128 -> 768 entries = 1.5 KB
-    __shared__ float   sm_rw[128 * kTopK];   // Pass 15M: M <= 128 -> 768 entries = 3.0 KB
+    __shared__ int16_t sm_eids[128 * kTopK]; // M <= 128 -> 768 entries = 1.5 KB
+    __shared__ float   sm_rw[128 * kTopK];   // M <= 128 -> 768 entries = 3.0 KB
     __shared__ int32_t sm_w_act[12];
     __shared__ int32_t sm_w_off[12];
     __shared__ int32_t sm_w_til[12];
@@ -498,7 +499,7 @@ __global__ void rt_router_topk6_pack_csr_fused_kernel(
     }
 }
 
-// Pass 9C: Single-Launch Fused Router BF16 GEMV + Last-CTA Canonical Top-6 + CSR Packer for M <= 7!
+// Single-Launch Fused Router BF16 GEMV + Last-CTA Canonical Top-6 + CSR Packer for M <= 7!
 // Eliminates BOTH intermediate kernel launches (3 launches -> 1 launch/layer = -80 launches/step, 0-ULP bit-exact!).
 template <int M_MAX, bool EXACT_M>
 __global__ __launch_bounds__(256, 2) void rt_router_gemv_topk6_csr_fused_kernel(
@@ -800,7 +801,8 @@ __global__ void rt_moe_pack_csr_kernel(
     int32_t* __restrict__ out_tile_moff,      // [2048] (nullable)
     int32_t* __restrict__ out_num_tiles,      // [1]    (nullable)
     uint32_t* __restrict__ out_work_ctr = nullptr, // optional [2] zeroed for dynamic W1W3/W2 work-stealing
-    const uint8_t* __restrict__ row_dead_mask = nullptr // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
+    const uint8_t* __restrict__ row_dead_mask = nullptr, // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
+    bool from_ring = false // `eids` is a receive buffer: check its rows (384 threads and M <= 128 only)
 ) {
     if (blockIdx.x != 0) return;
     const int tid = static_cast<int>(threadIdx.x);
@@ -825,7 +827,15 @@ __global__ void rt_moe_pack_csr_kernel(
 
         for (int i = tid; i < n_pairs; i += kNumRoutedExperts) {
             const bool dead = (row_dead_mask != nullptr && row_dead_mask[i / kTopK] != 0u);
-            const int e = dead ? -1 : eids[i];
+            int e = dead ? -1 : eids[i];
+            if (from_ring) {
+                const int row = i / kTopK;
+                const int32_t* const r = eids + row * kTopK;
+                if (!ds41::router_guard::ring_row_ok(r[0], r[1], r[2], r[3], r[4], r[5])) {
+                    e = ds41::router_guard::ring_row_stand_in(row, i - row * kTopK);
+                    if (i == row * kTopK) ds41::router_guard::report_ring_row();
+                }
+            }
             sm_eids[i] = static_cast<int16_t>(e);
             if (dead) tok_to_pairs[i] = -1;
             if (e >= 0 && e < kNumRoutedExperts) atomicAdd(&sm_counts[e], 1);
@@ -1194,7 +1204,35 @@ __global__ void rt_moe_pack_csr_scatter_kernel(
     }
 }
 
-// Pass 16H: 1-CTA (< 0.5 us) Expert-Adaptive CSR Split for Hybrid W1W3 (0-ULP, zero host sync!).
+// Preserve canonical ascending ei for ticket-ordered W2. P24B also
+// clears the persistent counters here after hybrid W1W3 has retired.
+__global__ void rt_moe_build_tiles_seq_kernel(
+    const int32_t* __restrict__ expert_offs,
+    const int32_t* __restrict__ d_num_active,
+    int32_t m_tile_sz,
+    int32_t max_tiles,
+    int32_t* __restrict__ out_tile_ei,
+    int32_t* __restrict__ out_tile_moff,
+    int32_t* __restrict__ out_num_tiles,
+    uint32_t* __restrict__ w2_counters = nullptr,
+    const int32_t* __restrict__ expert_ends = nullptr
+) {
+    __shared__ int sums[12];
+    const int ei = threadIdx.x;
+    if (w2_counters && ei < 32) w2_counters[ei] = 0;
+    // A uses [offs,mid), B uses [mid,offs+1), unified uses [offs,offs+1).
+    const int32_t* ends = expert_ends ? expert_ends : expert_offs + 1;
+    const int count = ei < *d_num_active ? ends[ei] - expert_offs[ei] : 0;
+    const int n = (count + m_tile_sz - 1) / m_tile_sz;
+    const auto tiles = ds41_expert_prefix(n, sums);
+    for (int j = 0; j < n && tiles.begin + j < max_tiles; ++j) {
+        out_tile_ei[tiles.begin + j] = ei;
+        out_tile_moff[tiles.begin + j] = j * m_tile_sz;
+    }
+    if (ei == 0) *out_num_tiles = min(max_tiles, tiles.total);
+}
+
+// 1-CTA (< 0.5 us) Expert-Adaptive CSR Split for Hybrid W1W3 (0-ULP, zero host sync!).
 // Partitions active experts [0..n_act) WITHOUT altering canonical `active_exp`/`expert_offs`:
 //   - m_cnt <= sparse_max_cnt (16) -> `out_sparse_ei[0..n_sparse)` for `p13c<16>` (245 GB/s!)
 //   - m_cnt >  sparse_max_cnt (16) -> `out_dense_ei/moff[0..n_dtiles)` for `a4_opt<128>` (1x weight read!)

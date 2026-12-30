@@ -35,9 +35,28 @@ template <int MT> using RowMask = std::conditional_t<(MT <= 16), int32_t, uint64
 
 // Rows of the head shard, V in the kernels: also the stride of y1, ub1 and y2. N... is the last argument pack of a
 // kernel. Empty: the constant of four ranks, without an argument. int: the argument.
+// RowOrder: the rows of both planes are in another order, row p of them is row ids[p] of the shard. bound1, bound2, y1,
+// ub1, y2 and ids1 follow the planes. The noise, the seeds and ids2 count rows of the shard, so nothing behind them sees
+// the order. The drafter reads the coarse plane too and writes its scores by row of the shard.
+struct RowOrder { int n; const int32_t* ids; };
 template <class... N> struct ShardRows;
-template <> struct ShardRows<> { __device__ constexpr operator int() const { return g16::kVocabLocal; } };
-template <> struct ShardRows<int> { int n; __device__ constexpr operator int() const { return n; } };
+template <> struct ShardRows<> {
+    __device__ constexpr operator int() const { return g16::kVocabLocal; }
+    __device__ constexpr int row(int p) const { return p; }
+    __device__ __forceinline__ int2 pair(int p) const { return make_int2(p, p + 1); } // rows of the shard behind p and p + 1, p even
+};
+template <> struct ShardRows<int> {
+    int n;
+    __device__ constexpr operator int() const { return n; }
+    __device__ constexpr int row(int p) const { return p; }
+    __device__ __forceinline__ int2 pair(int p) const { return make_int2(p, p + 1); }
+};
+template <> struct ShardRows<RowOrder> {
+    RowOrder order;
+    __device__ constexpr operator int() const { return order.n; }
+    __device__ __forceinline__ int row(int p) const { return order.ids[p]; }
+    __device__ __forceinline__ int2 pair(int p) const { return __ldg(reinterpret_cast<const int2*>(order.ids + p)); }
+};
 
 struct Rows { // sampling inputs of the M rows of X
     const float* x_norms;
@@ -229,6 +248,8 @@ __global__ __launch_bounds__(WARPS * 32, 1) void g16_stage1_kernel(
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     uint64_t best[MT / 8] = {};
     scan_groups<MT, DEPTH, true>(CoarsePlane{coarse}, X, M, V / g16::kTileRows, [&](int tile, const float (&d)[kTiles<MT>][4]) {
+        const int p = tile * g16::kTileRows + 2 * t;
+        const int2 pair = V.pair(p);
         #pragma unroll
         for (int h = 0; h < MT / 8; ++h) {
             const int m = g + 8 * h;
@@ -236,12 +257,12 @@ __global__ __launch_bounds__(WARPS * 32, 1) void g16_stage1_kernel(
             const Row row(rows, m);
             #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                const int v = tile * g16::kTileRows + 2 * t + e;
+                const int v = e == 0 ? pair.x : pair.y;
                 float lb, ub, mid;
                 const float y = d[h >> 1][2 * (h & 1) + e];
-                row.bounds(y, bound1[v], rows.vocab_off + v, lb, ub, mid);
-                y1[m * V + v]  = y;
-                ub1[m * V + v] = ub;
+                row.bounds(y, bound1[p + e], rows.vocab_off + v, lb, ub, mid);
+                y1[m * V + p + e]  = y;
+                ub1[m * V + p + e] = ub;
                 const uint64_t key = (static_cast<uint64_t>(cert::cuda::p17c_f32_to_ordered_u32(mid)) << 32) | static_cast<uint32_t>(v);
                 best[h] = max(best[h], key);
             }
@@ -297,12 +318,12 @@ __global__ __launch_bounds__(512, 1) void g16_stage2_kernel(
             for (int e = 0; e < 2; ++e) {
                 const int i = group * 8 + 2 * t + e;
                 if (i >= n || ((masks1[i] >> m) & 1) == 0) continue;
-                const int v = ids1[i];
-                const float y = y1[m * V + v] + d[h >> 1][2 * (h & 1) + e];
+                const int p = ids1[i];
+                const float y = y1[m * V + p] + d[h >> 1][2 * (h & 1) + e];
                 float lb, ub, mid;
-                row.bounds(y, bound2[v], rows.vocab_off + v, lb, ub, mid);
+                row.bounds(y, bound2[p], rows.vocab_off + V.row(p), lb, ub, mid);
                 if (ub >= threshold) keep.add(m, e);
-                if (y2_out) y2_out[m * V + v] = y;
+                if (y2_out) y2_out[m * V + p] = y;
             }
         }
         #pragma unroll
@@ -312,7 +333,7 @@ __global__ __launch_bounds__(512, 1) void g16_stage2_kernel(
             const auto mask = keep.get(e);
             if (g != 0 || mask == 0u) continue;
             const int slot = atomicAdd(n_surv + 1, 1);
-            ids2[slot]   = ids1[group * 8 + 2 * t + e];
+            ids2[slot]   = V.row(ids1[group * 8 + 2 * t + e]);
             masks2[slot] = static_cast<RowMask<MT>>(mask);
         }
     });
@@ -770,16 +791,115 @@ __global__ __launch_bounds__(256) void g16_final_kernel(
     prim::pdl_launch_dependents<true>();
 }
 
+// The best tokens of the wanted rows of a finished pass (ds41_token_list.hpp), one CTA for each. Runs behind the pass and what
+// reduces its winners over the ranks: `winners` holds the score and token of the whole cluster. ub1 is still the one of stage 1:
+// in a wide pass the scores of the survivors lie on y1, and reach ub1 only with more than half of the vocabulary left.
+struct ListSmem {
+    ExactSmem<1> exact;
+    int32_t ids[token_list::kMaxRead];
+    float   logit[token_list::kMaxRead];
+    float   more_ub[256];  // one token behind the winner from each thread, the one with the best bound
+    int32_t more_id[256];
+    int     ahead, bad;
+};
+static_assert(sizeof(ListSmem) <= 99 * 1024);
+
+template <class... N>
+__global__ __launch_bounds__(256) void g16_token_list_kernel(
+    const uint4* __restrict__ X, const uint4* __restrict__ head, const float* __restrict__ ub1, Rows rows,
+    const DistributedArgmaxCandidate* __restrict__ winners, const int32_t* __restrict__ n_exact, uint64_t wanted,
+    token_list::List* __restrict__ out, N... vocab_rows
+) {
+    using namespace token_list;
+    const ShardRows<N...> V{vocab_rows...};
+    extern __shared__ __align__(16) uint8_t list_smem[];
+    ListSmem& sm = *reinterpret_cast<ListSmem*>(list_smem);
+    const int tid = threadIdx.x;
+    for (int i = blockIdx.x; i > 0; --i) wanted &= wanted - 1u;
+    const int m = __ffsll(static_cast<long long>(wanted)) - 1;
+    List& list = out[blockIdx.x];
+    const Row row(rows, m);
+    const double s = winners[m].score;
+    const int n_scores = *n_exact;
+    if (row.greedy || ds41::numeric_guard::score_faulted(s) || n_scores < 0 || n_scores > V / 2) {
+        if (tid == 0) list.n = list.ok = 0;
+        return;
+    }
+    // Not above the winner's logit / T: the score is one rounded sum of that and the noise, and so is this difference.
+    const double g = dev_philox_gumbel_f64(row.seed, row.pos, static_cast<uint32_t>(winners[m].token_id));
+    const float least = cert::d2f_rd((s - g) - (fabs(s) + fabs(g)) * 0x1p-50);
+    if (tid == 0) sm.ahead = sm.bad = 0;
+    __syncthreads();
+    float best_ub = -CUDART_INF_F;
+    int32_t best_id = -1;
+    for (int p = tid; p < V; p += 256) {
+        const int v = V.row(p);
+        float glb = 0.0f, gub = 0.0f;
+        cert::gumbel_bounds_from_bits52(cert::philox_bits52(row.seed, row.pos, static_cast<uint32_t>(rows.vocab_off + v)), glb, gub);
+        const float ub = cert::f32_add_ru(ub1[static_cast<size_t>(m) * V + p], -gub); // not below logit / T
+        if (!(ub < least)) {
+            const int at = atomicAdd(&sm.ahead, 1);
+            if (at < kMaxAhead) sm.ids[at] = v;
+        } else if (ub > best_ub) {
+            best_ub = ub;
+            best_id = v;
+        }
+    }
+    sm.more_ub[tid] = best_ub;
+    sm.more_id[tid] = best_id;
+    __syncthreads();
+    const int ahead = sm.ahead;
+    if (ahead > kMaxAhead) {
+        if (tid == 0) list.n = list.ok = 0;
+        return;
+    }
+    // Fill up to a multiple of 8, with the best of the others.
+    const int n = (ahead + kMinMore + 7) & ~7;
+    int place = 0;
+    for (int j = 0; j < 256; ++j) if (sm.more_ub[j] > best_ub || (sm.more_ub[j] == best_ub && j < tid)) ++place;
+    if (ahead + tid < n) sm.ids[ahead + tid] = -1;
+    __syncthreads();
+    if (best_id >= 0 && ahead + place < n) sm.ids[ahead + place] = best_id;
+    __syncthreads();
+    for (int first = 0; first < n; first += 8) {
+        if (tid < 8) sm.exact.id[tid] = sm.ids[first + tid];
+        __syncthreads();
+        float d[4];
+        exact_rows(X + static_cast<size_t>(m) * kXRow, 1, head, sm.exact, d);
+        if (tid < 4) {
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) sm.logit[first + 2 * tid + e] = d[e];
+        }
+        __syncthreads();
+    }
+    // Each token counts the ones in front of it. The ids are all different.
+    if (tid < n && sm.ids[tid] >= 0) {
+        const float z = sm.logit[tid];
+        const int32_t id = sm.ids[tid];
+        int rank = 0;
+        for (int j = 0; j < n; ++j) if (sm.ids[j] >= 0 && (sm.logit[j] > z || (sm.logit[j] == z && sm.ids[j] < id))) ++rank;
+        if (!isfinite(z)) sm.bad = 1;
+        else if (rank < kSize) { list.logit[rank] = z; list.id[rank] = rows.vocab_off + id; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int all = 0;
+        for (int j = 0; j < n; ++j) all += sm.ids[j] >= 0;
+        list.n  = min(all, kSize);
+        list.ok = sm.bad == 0;
+    }
+}
+
 // -------------------------------------------------------------------------------------- encoder
-// One thread per 32 columns, so no two threads write the same word.
+// One thread per 32 columns, so no two threads write the same word. row_ids: see RowOrder.
 __global__ void g16_build_kernel(
     const __nv_bfloat16* __restrict__ head, uint8_t* __restrict__ coarse, uint8_t* __restrict__ residual,
-    float* __restrict__ bound1, float* __restrict__ bound2
+    float* __restrict__ bound1, float* __restrict__ bound2, const int32_t* __restrict__ row_ids = nullptr
 ) {
     __shared__ double sm[g16::kBlocks][3];
     const int v = blockIdx.x, b = threadIdx.x, s = b >> 3, j = (b >> 2) & 1, word = b & 3, c = v & 7;
     float w[32], r1[32], r2[32];
-    for (int i = 0; i < 32; ++i) w[i] = __bfloat162float(head[static_cast<size_t>(v) * K + b * 32 + i]);
+    for (int i = 0; i < 32; ++i) w[i] = __bfloat162float(head[static_cast<size_t>(row_ids ? row_ids[v] : v) * K + b * 32 + i]);
     const g16::BlockCode c1 = g16::encode_block(w, r1), c2 = g16::encode_block(r1, r2);
     uint8_t* tile = coarse + static_cast<size_t>(v >> 3) * g16::kTileBytes;
     uint8_t* row  = residual + static_cast<size_t>(v) * g16::kRowBytes;
@@ -822,7 +942,7 @@ struct Pass { // everything one pass reads and writes, all on the device
 
     float* x_norms = nullptr;             // [M]
     unsigned long long *best_lb = nullptr, *seed_v = nullptr; // [M]
-    int32_t* n_surv = nullptr;            // [3]
+    int32_t* n_surv = nullptr;            // [M], at least 3
     float *y1 = nullptr, *ub1 = nullptr;  // [M, V]
     uint64_t* cand = nullptr;             // [M, scan warps]
     double* scores = nullptr;             // [V, kScoreRow]
@@ -889,10 +1009,16 @@ inline cudaError_t configure_shard(int max_rows) {
         const cudaError_t st = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
         if (first == cudaSuccess) first = st;
     };
-    for (int warps : {8, 16, 24}) { set(scan_kernel<8, N...>(warps), kXSmem<8>); set(scan_kernel<16, N...>(warps), kXSmem<16>); }
+    for (int warps : {8, 16, 24}) {
+        set(scan_kernel<8, N...>(warps), kXSmem<8>); set(scan_kernel<16, N...>(warps), kXSmem<16>);
+        if constexpr (sizeof...(N) != 0) { set(scan_kernel<8, RowOrder>(warps), kXSmem<8>); set(scan_kernel<16, RowOrder>(warps), kXSmem<16>); }
+    }
     set(g16_stage2_kernel<8, N...>, kXSmem<8>);
     set(g16_stage2_kernel<16, N...>, kXSmem<16>);
+    if constexpr (sizeof...(N) != 0) { set(g16_stage2_kernel<8, RowOrder>, kXSmem<8>); set(g16_stage2_kernel<16, RowOrder>, kXSmem<16>); }
     set(g16_seed_kernel, sizeof(ExactSmem<1>));
+    set(g16_token_list_kernel<N...>, sizeof(ListSmem));
+    if constexpr (sizeof...(N) != 0) set(g16_token_list_kernel<RowOrder>, sizeof(ListSmem));
     set(g16_exact_kernel<16>, sizeof(ExactSmem<1>));
 #if defined(DS41_PACKED_BF16_HPP_INCLUDED)
     set(g16_seed_packed12_kernel, sizeof(ExactSmem<1>));
@@ -902,6 +1028,7 @@ inline cudaError_t configure_shard(int max_rows) {
         constexpr int MT = decltype(rows)::value;
         set(scan_kernel<MT, N...>(16), kXSmem<MT>);
         set(g16_stage2_kernel<MT, N...>, kXSmem<MT>);
+        if constexpr (sizeof...(N) != 0) { set(scan_kernel<MT, RowOrder>(16), kXSmem<MT>); set(g16_stage2_kernel<MT, RowOrder>, kXSmem<MT>); }
         set(g16_exact_kernel<MT>, sizeof(ExactSmem<kTiles<MT>>));
 #if defined(DS41_PACKED_BF16_HPP_INCLUDED)
         set(g16_exact_packed12_kernel<MT>, sizeof(ExactSmem<kTiles<MT>>));
@@ -934,8 +1061,15 @@ inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchan
     auto *masks1 = static_cast<Mask*>(p.masks1), *masks2 = static_cast<Mask*>(p.masks2);
     const int warps = scan_warps_for<MT>(p.scan_warps);
     DS41_G16_TRY(pdl(p.stream, M, 256, 0, rt_cert_int8_xnorm_init_kernel<true>, p.x, p.x_norms, p.best_lb, p.seed_v, p.n_surv, M, K));
-    DS41_G16_TRY(pdl(p.stream, p.sms, warps * 32, kXSmem<MT>, scan_kernel<MT, N...>(warps), p.x4(), p.planes.coarse, p.planes.bound1,
-                     p.rows(), p.y1, p.ub1, p.cand, M, vocab_rows...));
+    const auto scan = [&](auto... rows_of_planes) {
+        return pdl(p.stream, p.sms, warps * 32, kXSmem<MT>, scan_kernel<MT, decltype(rows_of_planes)...>(warps), p.x4(), p.planes.coarse,
+                   p.planes.bound1, p.rows(), p.y1, p.ub1, p.cand, M, rows_of_planes...);
+    };
+    const auto by_order = [&](const auto& kernel) { // with the rows of the planes in their own or in the given order
+        if constexpr (sizeof...(N) != 0) if (p.planes.row_ids) return kernel(RowOrder{V, p.planes.row_ids});
+        return kernel(vocab_rows...);
+    };
+    DS41_G16_TRY(by_order(scan));
     if (upto == Upto::kScan) return cudaSuccess;
 #if defined(DS41_PACKED_BF16_HPP_INCLUDED)
     if (p.head_packed12.valid()) {
@@ -961,8 +1095,10 @@ inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchan
         DS41_G16_TRY(pdl(p.stream, (V + 255) / 256, 256, 0, cert::cuda::p17c_cert_filter_f32_m16_kernel<true>, p.ub1, p.best_lb, p.ids1,
                          masks1, p.n_surv, M, V, V));
     }
-    DS41_G16_TRY(pdl(p.stream, p.sms, 512, kXSmem<MT>, g16_stage2_kernel<MT, N...>, p.x4(), p.planes.residual, p.planes.bound2, p.rows(),
-                     p.y1, p.best_lb, p.ids1, masks1, p.n_surv, p.ids2, masks2, p.y2, M, vocab_rows...));
+    DS41_G16_TRY(by_order([&](auto... rows_of_planes) {
+        return pdl(p.stream, p.sms, 512, kXSmem<MT>, g16_stage2_kernel<MT, decltype(rows_of_planes)...>, p.x4(), p.planes.residual,
+                   p.planes.bound2, p.rows(), p.y1, p.best_lb, p.ids1, masks1, p.n_surv, p.ids2, masks2, p.y2, M, rows_of_planes...);
+    }));
     if (upto == Upto::kStage2) return cudaSuccess;
     // Exact scores of the survivors, then the best topk of them.
     constexpr int ET = WIDE ? MT : 16;
@@ -990,6 +1126,20 @@ inline cudaError_t launch_shard(const Pass& p, int M, int topk, Exchange&& excha
     return launch_rows<64>(p, M, topk, exchange, upto, vocab_rows...);
 }
 
+// The lists of the wanted rows of the pass `p`, which is over: its M <= 64 rows were one launch. `out`: one per wanted row.
+inline cudaError_t launch_lists(const Pass& p, uint64_t wanted, const DistributedArgmaxCandidate* winners, token_list::List* out) {
+    const int V = p.planes.vocab_local, n = __builtin_popcountll(wanted);
+    if (n == 0 || !p.planes.valid() || !p.head || (V == g16::kVocabLocal && p.planes.row_ids)) return cudaErrorInvalidValue;
+    const auto run = [&](auto... rows_of_planes) {
+        // Not a member of the PDL chain: the winners must be final.
+        return ds41::pdl_epilogue::launch_pdl_kernel<false>(dim3(n), dim3(256), sizeof(ListSmem), p.stream,
+                   g16_token_list_kernel<decltype(rows_of_planes)...>, p.x4(), p.head4(), static_cast<const float*>(p.ub1), p.rows(),
+                   winners, static_cast<const int32_t*>(p.n_surv + 1), wanted, out, rows_of_planes...);
+    };
+    if (V == g16::kVocabLocal) return run();
+    return p.planes.row_ids ? run(RowOrder{V, p.planes.row_ids}) : run(V);
+}
+
 // exchange(own, all_ranks, bytes_per_rank) -> bool gathers the thresholds of p.ranks ranks in the stream, nullptr
 // keeps the own ones. A failed exchange returns cudaErrorUnknown; the caller knows its own transport.
 template <class Exchange>
@@ -997,6 +1147,7 @@ inline cudaError_t launch(const Pass& p, int M, int topk, Exchange&& exchange, U
     if (M < 1 || M > g16::kMaxWideRows || topk < 0 || topk > g16::kMaxTopK || !p.planes.valid()) return cudaErrorInvalidValue;
     if (!std::is_same_v<std::decay_t<Exchange>, std::nullptr_t> && p.ranks != 4 && p.ranks != 3 && p.ranks != 2) return cudaErrorInvalidValue;
     const int V = p.planes.vocab_local;
+    if (V == g16::kVocabLocal && p.planes.row_ids != nullptr) return cudaErrorInvalidValue; // its kernels do not know the order
     return V == g16::kVocabLocal ? launch_shard(p, M, topk, exchange, upto) : launch_shard(p, M, topk, exchange, upto, V);
 }
 #undef DS41_G16_TRY

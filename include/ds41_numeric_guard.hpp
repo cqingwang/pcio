@@ -56,6 +56,13 @@ DS41_NG_HD bool row_norm_ok(float x_norm) noexcept {
     return finite_f32(x_norm) && x_norm > 1e-30f;
 }
 
+// Are all rows of a step tokens that exist? A negative one is a large one here.
+inline bool all_in_vocab(const int32_t* tokens, int n, int vocab) noexcept {
+    uint32_t bad = 0u;
+    for (int i = 0; i < n; ++i) bad |= static_cast<uint32_t>(static_cast<uint32_t>(tokens[i]) >= static_cast<uint32_t>(vocab));
+    return bad == 0u;
+}
+
 // Healthy best scores are finite and far above the -1e300 "no finite logit" start value.
 DS41_NG_HD bool score_faulted(double s) noexcept {
     return !(s > -1e299 && s < 1e300);

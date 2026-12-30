@@ -128,9 +128,72 @@ void test_plan() {
 
     // The large prefill banks need the vote of every rank, and that bit does not change the rest either.
     const uint64_t big = ws::slot_vote(true, 377u, 361u, true, true);
-    CHECK(ws::large_banks_agreed(2, both(big, big).data()) && !ws::large_banks_agreed(2, both(big, v).data()) &&
-          !ws::large_banks_agreed(2, both(v, big).data()) && !ws::large_banks_agreed(2, both(v, v).data()) && !ws::large_banks_agreed(2, nullptr));
+    CHECK(ws::large_banks_agreed(2, big, both(big, big).data()) && !ws::large_banks_agreed(2, big, both(big, v).data()) &&
+          !ws::large_banks_agreed(2, v, both(v, big).data()) && !ws::large_banks_agreed(2, v, both(v, v).data()) && !ws::large_banks_agreed(2, big, nullptr));
+    CHECK(ws::large_banks_agreed(1, big, nullptr) && !ws::large_banks_agreed(1, v, nullptr)); // one node has only its own vote
     CHECK(ws::auto_cap_agreed(big, 2, both(big, v).data()) && ws::loan_slots_agreed(true, big, 2, both(big, v).data()) == 377u && (big & 1ULL) == 1ULL);
+
+    const uint64_t yes = big | ws::kVoteEngramWait;
+    CHECK(ws::engram_wait_agreed(2, both(yes, yes).data()) && !ws::engram_wait_agreed(2, nullptr));
+    CHECK(!ws::engram_wait_agreed(2, both(big, yes).data()) && !ws::engram_wait_agreed(2, both(yes, big).data()));
+    CHECK(ws::loan_slots_agreed(true, yes, 2, both(yes, yes).data()) == 377u && ws::large_banks_agreed(2, yes, both(yes, yes).data()));
+}
+
+void test_sp_scratch() {
+    const auto outputs = [](int rows, uintptr_t offset) {
+        const auto n = ds41::tp::sp_stride(ds41::tp::sp_alloc_rows(rows, 2), 2);
+        const size_t bytes = n * ds41::kHiddenSize * 2u;
+        const uintptr_t a = (1u << 28) + offset, b = 1u << 29;
+        return ws::SpOutputs{{{a, a + bytes}, {b, b + bytes}}};
+    };
+    const auto a = outputs(18432, 0), b = outputs(18432, 256);
+    const uint64_t base = ws::slot_vote(true, 446, 420, true, true);
+    const auto both = base | ws::sp_vote("2", true, a);
+    const auto trim = base | ws::sp_vote("1", true, b);
+    CHECK(trim != base && trim == (base | ws::sp_vote("2", false, a)));
+    CHECK(ws::sp_vote(nullptr, true, a) == 0u);
+    for (const char* v : {"", "0", "3", "21", "on"}) CHECK(!ws::sp_vote(v, true, a));
+    const auto run = [&](int ranks, const uint64_t* votes, const ws::SpOutputs& out, bool compact, int expected) {
+        const auto stride = compact ? kLayoutW2.stride_bytes : kLayoutW2.raw.slot_bytes;
+        std::vector<ws::Span> tails;
+        uint32_t loan = 0u;
+        CHECK(ws::sp_agreed(ranks, votes, out, stride, tails, loan) == (expected >= 0));
+        if (expected <= 0) { CHECK(!loan && tails.empty()); return; }
+        const auto regions = ws::cut_slots(tails, stride);
+        CHECK(loan == uint32_t(expected) && regions.size() == 2 && ws::count_slots(regions) == loan);
+        for (size_t i = 0; i < regions.size(); ++i) {
+            const auto fits = [&](const ws::Region& r) {
+                return r.first >= out[i].begin && r.first % ws::kSlotAlign == 0 &&
+                       r.first + r.slots * stride <= out[i].end;
+            };
+            const auto& r = regions[i];
+            CHECK(fits(r));
+            CHECK(!fits({r.first + 1, r.slots}) && !fits({r.first, r.slots + 1}));
+            CHECK(!fits(regions[1 - i]));
+        }
+    };
+    uint64_t votes[] = {both, base | ws::sp_vote("2", true, b)};
+    for (int w : {1, 3, 4}) run(w, votes, a, true, -1);
+    run(2, nullptr, a, true, -1);
+    for (bool compact : {false, true}) {
+        CHECK(ws::loan_slots_agreed(compact, both, 2, votes) == (compact ? 446u : 420u));
+        run(2, votes, a, compact, 20);
+        run(2, votes, b, compact, 20);
+    }
+    votes[1] = base | ws::sp_vote("2", true, outputs(16384, 0));
+    run(2, votes, a, true, 18);
+    votes[1] = trim;
+    run(2, votes, a, true, 0);
+    votes[1] = base;
+    run(2, votes, a, true, -1);
+    std::swap(votes[0], votes[1]);
+    run(2, votes, b, true, -1);
+
+    ws::Owner owner;
+    CHECK(owner.next(1, false) == ws::Step::Keep && owner.next(1, false) == ws::Step::Lend);
+    auto faulty = owner;
+    CHECK(faulty.next(ws::claim_rows(640, false, false), false) == ws::Step::Keep && faulty.lent);
+    CHECK(owner.next(ws::claim_rows(640, true, false), false) == ws::Step::TakeBack && !owner.lent);
 }
 
 void test_arena() {
@@ -174,15 +237,17 @@ void test_arena() {
 
 // What every slot of a rank really holds. A move copies it.
 struct Rank {
+    uint32_t          writable; // the first slots, which the GPU must not write (DS41_TP1_ROTATE_SLOTS)
     Tp2ExpertCacheDir dir;
     std::vector<std::array<uint16_t, kNumExperts>> mem{kNumLayers};
 
-    explicit Rank(const std::array<uint32_t, kNumLayers>& caps) {
+    explicit Rank(const std::array<uint32_t, kNumLayers>& caps, uint32_t w = 0u) : writable(w) {
         Tp2ExpertCacheConfig cfg{};
         cfg.world_size = 2u;
         cfg.expert_slot_bytes = 9437184ULL;
         cfg.has_explicit_layer_caps = true;
         cfg.explicit_layer_caps = caps;
+        cfg.writable_slots = w;
         CHECK(dir.init(cfg));
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             for (uint32_t s = 0u; s < kNumExperts; ++s) mem[l][s] = dir.layer(l).eid_of_slot(s);
@@ -192,10 +257,18 @@ struct Rank {
         LayerReservation res{};
         CHECK(dir.reserve_decode_batch(l, route.data(), route.size(), res, true));
         for (const auto& adm : res.admissions) {
-            if (adm.ram_slot != kNotResident) mem[l][static_cast<uint32_t>(adm.ram_slot)] = adm.expert_id;
+            if (adm.ram_slot == kNotResident) continue;
+            uint32_t at = static_cast<uint32_t>(adm.ram_slot);
+            if (adm.mover_slot != kNotResident) mem[l][at] = std::exchange(mem[l][static_cast<uint32_t>(adm.mover_slot)], kInvalidExpert);
+            if (adm.mover_slot != kNotResident) at = static_cast<uint32_t>(adm.mover_slot);
+            mem[l][at] = adm.expert_id;
         }
         const uint32_t misses = static_cast<uint32_t>(res.admissions.size());
+        const auto     asked  = res.admissions;
         CHECK(dir.commit_reservation(res));
+        for (const auto& adm : asked) {
+            if (adm.mover_slot != kNotResident) dir.layer_mut(l).exchange_slots(static_cast<uint32_t>(adm.ram_slot), static_cast<uint32_t>(adm.mover_slot));
+        }
         return misses;
     }
     uint32_t residents(uint32_t l) const {
@@ -221,11 +294,11 @@ struct Rank {
         const uint64_t loaned = dir.total_loaned_slots();
         CHECK(dir.reclaim_loans_keep_hot(moves, gone));
         CHECK(moves.size() <= loaned && gone.size() <= loaned); // what it reserves before it changes anything
-        for (const auto& ev : gone) CHECK(!dir.is_expert_resident(ev.layer, static_cast<uint16_t>(ev.expert_id)));
+        for (const auto& ev : gone) CHECK(!dir.is_expert_resident(ev.layer, static_cast<uint16_t>(ev.expert_id)) && ev.ram_slot >= static_cast<int32_t>(writable));
         for (const auto& mv : moves) {
             CHECK(mem[mv.layer][static_cast<uint32_t>(mv.from)] == mv.expert_id);
             const auto cap = static_cast<int32_t>(dir.layer(mv.layer).effective_cap());
-            CHECK(mv.from >= cap && mv.to < cap);
+            CHECK(mv.from >= cap && mv.to < cap && mv.to >= static_cast<int32_t>(writable));
             mem[mv.layer][static_cast<uint32_t>(mv.to)] = mv.expert_id;
         }
         for (uint32_t l = 0u; l < kNumLayers; ++l) { // what is behind the caps now belongs to somebody else
@@ -236,13 +309,13 @@ struct Rank {
     }
 };
 
-void test_directory() {
+void test_directory(uint32_t writable) {
     std::array<uint32_t, kNumLayers> caps{}, loan{};
     for (uint32_t l = 0u; l < kNumLayers; ++l) {
         caps[l] = 40u + l;
         loan[l] = l % 7u; // some layers get nothing
     }
-    Rank a(caps), b(caps);
+    Rank a(caps, writable), b(caps, writable);
     std::mt19937 rng(7u);
     size_t moved = 0u, evicted = 0u;
     uint64_t misses_with = 0ULL, misses_without = 0ULL;
@@ -322,11 +395,25 @@ void test_proxy(bool compact, bool compact_file) {
     db.reset();
     Tp2NvmeProxyConfig cfg{};
     cfg.pin_cpu = -1;
+    cfg.engram_wait_two = true;
     Tp2NvmeProxy proxy;
     CHECK(proxy.init(cfg, &cache, &pool.engine, &pool.arbiter, &db, nullptr, pool.backing, table.get()));
     CHECK(proxy.start());
 
     uint64_t seq = 0ULL;
+    // Both ranks see the same lookups. One polls only after L13. An old hint, a missed notification or an
+    // all-hot lookup mistaken for a wait would give different starts.
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        const uint64_t before = seq;
+        const uint32_t start = pass == 0 ? 3u : 11u;
+        for (uint32_t l = 1; l <= 13; ++l) {
+            const uint16_t e = l == 3 ? 100 : 0;
+            CHECK(proxy.submit_and_wait_layer(l, &e, 1, ++seq, DOORBELL_FLAG_ROLE_MAJOR_SPLIT));
+            const auto o = proxy.opened_layer();
+            if (l < start) CHECK(o.seq <= before);
+            else CHECK(o.seq == before + start && o.layer == start && o.missing == 1u - pass);
+        }
+    }
     const auto read = [&](std::vector<uint16_t> eids) {
         ++seq;
         CHECK(proxy.submit_and_wait_layer(L, eids.data(), static_cast<uint32_t>(eids.size()), seq, DOORBELL_FLAG_ROLE_MAJOR_SPLIT));
@@ -394,8 +481,10 @@ void test_proxy(bool compact, bool compact_file) {
 
 int main() {
     test_plan();
+    test_sp_scratch();
     test_arena();
-    test_directory();
+    test_directory(0u);
+    test_directory(8u);
     test_proxy(false, false);
     test_proxy(true, false);
     test_proxy(true, true);

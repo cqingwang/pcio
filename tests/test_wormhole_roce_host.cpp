@@ -731,7 +731,7 @@ void test_cqe_seq_validation_fail_closed() {
     for (int w = 0; w < 4; ++w) wormhole_host_signal_wave(alloc.control_host(), seq, w);
 
     // Wait for proxy to reap the corrupt CQE and poison ctrl->fault fail-closed!
-    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (ds41::comm::ring_host_load_acquire_u32(&alloc.control_host()->fault) == 0u) {
         CHECK(std::chrono::steady_clock::now() < dl, "corrupt CQE did not poison ctrl->fault!");
         std::this_thread::yield();

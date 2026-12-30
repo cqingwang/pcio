@@ -206,7 +206,7 @@ struct LayerWeights {
     DenseTensorView hc_attn_fn{pack::DTYPE_F32}, attn_norm{pack::DTYPE_BF16}, hc_ffn_fn{pack::DTYPE_F32}, ffn_norm{pack::DTYPE_BF16};
     bool shared_replicated = true;
 };
-struct FaultSink { uint32_t current_fault_seq = 0; uint32_t slot_fault[kMaxSlots] = {}; };
+struct FaultSink { uint32_t current_fault_seq = 0; uint32_t slot_fault[kMaxActiveRequests] = {}; };
 
 // Kernels that 28c launches itself.
 inline uint32_t bits(__nv_bfloat16 v) { return v.bits; }
@@ -786,7 +786,7 @@ public:
     bool has_pending_dspark_seed() const { return false; }
     bool flush_pending_dspark_seed(std::string*) { return true; }
     void log_new_faults() {}
-    bool tp2_seeds_from(int) const { return false; }
+    void tp2_begin_seed_chunk(const int32_t*, const int32_t*, int) noexcept {}
     uint32_t lends(int l) const { return tp2_cache_dir_.layer(uint32_t(l)).lent_cap(); }
 
     struct { int max_batch_tokens = kChunk, max_slots = 4, max_model_len = kTotalMax, start_layer = 0, end_layer = kNumLayers;
@@ -880,6 +880,12 @@ public:
     FaultSink       sink_;
     FaultSink*      h_fault_sink_ = &sink_;
     uint32_t        fault_seq_ = 0;
+    void record_host_slot_fault(int slot_id) noexcept {
+        if (h_fault_sink_ != nullptr && slot_id >= 0 && slot_id < kMaxActiveRequests) {
+            ++fault_seq_;
+            __atomic_store_n(h_fault_sink_->slot_fault + slot_id, fault_seq_, __ATOMIC_RELEASE);
+        }
+    }
     tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
     tp2::Tp2ExpertCacheDir       tp2_cache_dir_{};
     tp2::Tp2PoolBacking          tp2_pool_backing_{};
@@ -890,10 +896,14 @@ public:
     int               tp1_lm_layer_ = 0;
     int               tp1_lm_subs_;
     uint64_t          tp1_lm_fallbacks_ = 0;
+    bool              tp2_alone_ = false;
     bool                  tp2_join_on_ = true; // DS41_PREFILL_JOIN_CHUNKS
     int                   tp2_copy_slots_ = 0; // DS41_PREFILL_COPY_COLD
     std::vector<uint8_t*> tp2_copy_refs_;
     int                   copy_writes = 0;
+    bool                  pre_think_ckpt_enabled_ = false; // DS41_PRE_THINK_CKPT
+    static inline int     pre_think_rows = 0;
+    void arm_pre_think_capture(const int32_t*, const int32_t*, const int32_t*, int M, uint32_t, const ForwardOutput*) { pre_think_rows += M; }
 
 private:
     std::vector<std::pair<void*, size_t>> buffers_;
@@ -988,7 +998,7 @@ void test_switches_and_groups() {
     CHECK(lm::max_subchunks(1, nullptr, "x") == 4 && lm::max_subchunks(1, nullptr, "4x") == 4);
     // Two ranks have their own switch, which is off by default. More ranks never do it.
     CHECK(lm::max_subchunks(2, nullptr, nullptr) == 0 && lm::max_subchunks(2, "", "8") == 0 && lm::max_subchunks(2, "0", "8") == 0);
-    CHECK(lm::max_subchunks(2, "1", nullptr) == 4 && lm::max_subchunks(2, "1", "8") == 8);
+    CHECK(lm::max_subchunks(2, "1", nullptr) == 4 && lm::max_subchunks(2, "1", "x") == 4 && lm::max_subchunks(2, "1", "8") == 8);
     for (int w : {-1, 0, 3, 4, 8}) CHECK(lm::max_subchunks(w, "1", "8") == 0);
     setenv("DS41_TP2_LAYER_MAJOR", "1", 1);
     CHECK(lm::max_subchunks_from_env(2) == 4 && lm::max_subchunks_from_env(1) == 4 && lm::max_subchunks_from_env(4) == 0);
@@ -1048,9 +1058,86 @@ void test_switches_and_groups() {
             CHECK(groups == (fit >= full + 1 ? 1 : 2));
         }
     }
-    CHECK(lm::plan_group(4 * 8192 + 100, 8192, 4, true).count == 5 && lm::plan_group(8 * 8192 + 100, 8192, 8, true).count == 8);
-    CHECK(lm::plan_group(5 * 8192 + 100, 8192, 4, true).count == 4 && !lm::plan_group(5 * 8192, 8192, 4, true).two_tails());
+    CHECK(lm::plan_group(4 * 8192 + 100, 8192, 4, true).count == 5 && lm::plan_group(8 * 8192 + 100, 8192, 8, true).count == 5);
+    CHECK(lm::plan_group(5 * 8192 + 100, 8192, 4, true).count == 3 && !lm::plan_group(5 * 8192, 8192, 4, true).two_tails());
     CHECK(lm::plan_group(5000, 2048, 4).count == 0); // chunks shorter than the tail
+}
+
+// Every prompt from one chunk of 16K to 1M rows: which chunks go together, and that this costs no more than four at a time.
+void test_every_length() {
+    constexpr int kRows = 16384, kLongest = 1048576, kTail = lm::kDecoderTailRows;
+    using Line = std::pair<int, double>;
+    const auto on = [](const auto& t, int rows) {
+        size_t i = 1;
+        while (t[i].first < rows) ++i;
+        return t[i - 1].second + (t[i].second - t[i - 1].second) * (rows - t[i - 1].first) / (t[i].first - t[i - 1].first);
+    };
+    // Seconds of a sweep over L0..L19, one GB10, natural text (25 December 2026). The last chunks of a prompt with a short rest
+    // share all 40 layers: that pass without the 4.5 s of L20..L39, which every prompt needs once.
+    static constexpr Line kSweep[] = {{0, 5.2}, {2001, 5.55}, {7638, 6.51}, {13713, 7.27}, {19461, 7.93}, {31840, 9.49}, {64900, 14.08},
+                                      {73174, 15.35}, {79249, 16.56}, {84997, 17.5}, {97214, 19.95}, {98304, 20.27}};
+    static constexpr double kShared[] = {0.0, 8.0, 10.15, 13.0, 17.7}; // by full chunks
+    // Four chunks, then the rest: the rule up to v0.19.0.
+    const auto four = [](int left) {
+        const int full = std::min(left / kRows, 4), rest = left - full * kRows;
+        return left <= kRows ? left : (full < 4 && rest > kTail) || (rest >= 2 && rest <= kTail) ? left : full * kRows;
+    };
+    const auto pass_s = [&](int rows, int left) {
+        const int rest = rows % kRows;
+        return rows == left && rows > kRows && rest >= 2 && rest <= kTail ? kShared[rows / kRows] : on(kSweep, rows);
+    };
+    std::vector<double> old_s(kLongest + 1), new_s(kLongest + 1);
+    double saved = 0.0, lost = 0.0;
+    for (int most : {2, 3, 4, 5, 6, 8}) {
+        for (bool tail : {false, true}) {
+            bool ok = true;
+            for (int left = 1; left <= kLongest; ++left) {
+                const lm::Group g = lm::plan_group(left, kRows, most, tail);
+                const int full = left / kRows, rest = left % kRows, rows = g.count > 0 ? g.rows() : std::min(left, kRows);
+                ok &= rows <= left && (rows == left || rows % kRows == 0) && g.count <= lm::kMaxSubchunks;
+                // Only a rest of 2 to kTail rows shares a pass with full chunks, and only with up to four.
+                const bool short_rest = tail && rest >= 2 && rest <= kTail && full > 0;
+                const bool together = short_rest && full <= std::min(most, lm::kTailChunks);
+                ok &= g.two_tails() == together && (!together || rows == left);
+                if (short_rest && !together) {
+                    int with_rest = full, sweeps = 0; // full chunks in the last pass, and the sweeps before it
+                    for (; with_rest > std::min(most, lm::kTailChunks); ++sweeps) {
+                        const int count = lm::plan_group(with_rest * kRows + rest, kRows, most, true).count;
+                        if (count < 2 || count > most) { ok = false; break; }
+                        with_rest -= count;
+                    }
+                    ok &= with_rest >= (most < 3 ? 1 : 2);
+                    const int fit = std::min(most, lm::kTailChunks);
+                    ok &= sweeps == (full - fit + most - 1) / most; // no sweep more than needed
+                } else if (!together) {
+                    const int chunks = full + (rest > kTail), sweeps = (chunks + most - 1) / most;
+                    const int first = chunks < 2 ? 0 : (chunks + sweeps - 1) / sweeps, after = chunks - first;
+                    ok &= g.count == first && first <= most;
+                    // One sweep less for the others, and the sizes differ by one chunk at most.
+                    if (sweeps > 1) ok &= (after + most - 1) / most == sweeps - 1 && after >= (sweeps - 1) * (first - 1) && after <= (sweeps - 1) * first;
+                }
+                if ((most != lm::kDefaultSubchunks && most != 6) || !tail) continue;
+                const auto at = static_cast<size_t>(left);
+                old_s[at] = pass_s(four(left), left) + old_s[at - static_cast<size_t>(four(left))];
+                new_s[at] = pass_s(rows, left) + new_s[at - static_cast<size_t>(rows)];
+                (new_s[at] <= old_s[at] ? saved : lost) = std::max(new_s[at] <= old_s[at] ? saved : lost, std::abs(new_s[at] - old_s[at]));
+            }
+            CHECK(ok);
+        }
+    }
+    CHECK(lost < 0.01 && saved > 4.0); // the two with a rest and seven full chunks were measured: 32.0 s as 4 + 3, 32.6 s as 5 + 2
+    // The default: 3 + 2, 3 + 3, 4 + 3, 4 + 4 and 3 + 3 + 3 chunks. After the first ones a new request gets its turn.
+    const auto four_most = [](int left) { return lm::plan_group(left, kRows, lm::kDefaultSubchunks, true).count; };
+    CHECK(four_most(65536) == 4 && four_most(73165) == 3 && four_most(97447) == 3 && four_most(114688) == 4 && four_most(131072) == 4 &&
+          four_most(147456) == 3);
+    CHECK(four_most(65536 + kTail) == 5 && four_most(81920 + 1093) == 3 && four_most(131072 + 100) == 4); // 4 + (4 + rest)
+    const auto n = [](int left) { return lm::plan_group(left, kRows, 6, true).count; };
+    CHECK(n(65536) == 4 && n(65536 + kTail) == 5 && n(76000) == 5 && n(98304) == 6 && n(98304 + kTail + 1) == 4);
+    // 3 + (2 + rest), 4 + (2 + rest), 4 + (3 + rest), 5 + (3 + rest), 6 + (3 + rest). A single row runs alone behind all others.
+    CHECK(n(81920 + 1093) == 3 && n(98304 + 429) == 4 && n(114688 + 1491) == 4 && n(131072 + kTail) == 5 && n(147456 + 100) == 6);
+    CHECK(n(163840 + 100) == 6 && n(65536 + 100) == 5); // 6 + (4 + rest)
+    CHECK(n(65536 + 1) == 4 && n(98304 + 1) == 6 && n(114688 + 1) == 4 && n(kRows + 1) == 0 && n(kRows + 2) == 2);
+    CHECK(n(131072) == 4 && n(140000) == 5 && n(163840) == 5 && n(196608) == 6 && n(262144) == 6);
 }
 
 std::array<uint32_t, ds41::kNumLayers> lendable_of_default_pool() {
@@ -1156,7 +1243,7 @@ void test_loan_plan() {
         CHECK(tag != 0u && tag == lm::agreement_tag(g, 0, a) && tag != lm::agreement_tag(g, 0, b));
         CHECK(tag != lm::agreement_tag(g, 16384, a) && tag != lm::agreement_tag(lm::Group{4, 16384, 16383}, 0, a));
     }
-    CHECK(lm::plan_group(65536, 16384, 4).rows() == 65536 && lm::plan_group(65536, 16384, 3).count == 3);
+    CHECK(lm::plan_group(65536, 16384, 4).rows() == 65536 && lm::plan_group(65536, 16384, 3).count == 2);
     // Less room gives fewer chunks, and none below two.
     tight = lendable;
     CHECK(lm::plan_largest_loan(4, 8192, Runtime::kSlot, tight).frames == 4);
@@ -1279,6 +1366,7 @@ struct Result {
     std::vector<uint32_t>  sampled;
     std::array<int, ds41::kNumLayers> sweeps{}, cold_reads{};
     uint64_t fallbacks = 0;
+    bool     alone = false;
     int      loans = 0, wasted = 0, one_passes = 0, directs = 0, copy_writes = 0;
 };
 
@@ -1363,6 +1451,7 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
     r.sweeps    = rt.sweeps;
     r.cold_reads = rt.cold_reads;
     r.fallbacks = rt.tp1_lm_fallbacks_;
+    r.alone     = rt.tp2_alone_;
     r.loans     = rt.tp2_proxy_.loans;
     r.wasted    = rt.wasted_prestreams;
     r.copy_writes = rt.copy_writes;
@@ -1472,11 +1561,18 @@ void test_two_ranks_agree() {
     for (const auto& [name, change] : cases) {
         for (int who = 0; who < 2; ++who) {
             if (who == 0 && std::string(name) == "switch") continue; // then nobody asks
-            const Result r = run2(0, total, 4, [&, &fn = change](Runtime& rt, int rank) { if (rank == who) fn(rt); });
+            const Result r = run2(0, total, 4, [&, &fn = change](Runtime& rt, int rank) {
+                rt.tp2_alone_ = rank == 0; // the command of a group does not tell the other rank
+                if (rank == who) fn(rt);
+            });
+            CHECK(!r.alone);
             if (r.fallbacks != 1u || r.loans != 0) std::fprintf(stderr, "case %s\n", name);
             CHECK(r.fallbacks == 1u && r.loans == 0 && r.kv == off.kv && r.sampled == off.sampled);
         }
     }
+    CHECK(run2(0, total, 4, [](Runtime& rt, int) { rt.tp2_alone_ = true; }).alone); // no fallback, nothing to change
+    const Result one = run(0, total, 4, [](Runtime& rt) { rt.tp2_alone_ = true; rt.glp_layer = 12; });
+    CHECK(one.fallbacks == 1u && one.alone); // one rank has nobody to tell
     // Each rank with its own half of the shared expert.
     const auto halves = [](Runtime& rt, int) { for (auto& w : rt.layers_) w.shared_replicated = false; };
     const Result a = run2(0, total, 0, halves), b = run2(0, total, 4, halves);
@@ -1530,6 +1626,8 @@ void test_two_tails() {
 void test_fallbacks() {
     const int total = 4 * kChunk;
     const Result off = run(0, total, 0);
+    const Result armed = run(0, total, 4, [](Runtime& r) { r.pre_think_ckpt_enabled_ = true; });
+    CHECK(armed.fallbacks == 0u && armed.kv == off.kv && Runtime::pre_think_rows == total); // once for the whole group
     static const int      profile = 0;
     static const uint32_t cuts    = 0;
     const std::pair<const char*, std::function<void(Runtime&)>> cases[] = {
@@ -1607,6 +1705,7 @@ void test_failures() {
 
 int main() {
     test_switches_and_groups();
+    test_every_length();
     test_loan_plan();
     test_lending();
     test_lending_with_proxy();

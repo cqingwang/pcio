@@ -703,6 +703,14 @@ void test_rounds_ahead() {
     std::printf("[PASS] test_rounds_ahead\n");
 }
 
+// The op that must stop has a short limit. It starts when all three ranks have the ops before it: a rank that gives up
+// stops its proxy too, and on a busy machine the others would miss an op that must arrive.
+void meet(std::atomic<int>& here) {
+    ++here;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10); // a rank may have stopped too early
+    while (here < 3 && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+}
+
 // The four ops of a decode layer with DS41_TP3_QTAIL_HEADS on three slots, in the order of the GPU: each op is
 // read before the next is submitted, and only the wait for op s + 1 releases op s. Rank 2 reads nothing of the
 // query heads, so its producer releases the QKV slot. Without that release the ring has to stop at the MoE
@@ -716,16 +724,18 @@ void test_qtail_layers() {
         const uint64_t ops = release ? 4 * 40 : 4;
         Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
         std::array<uint64_t, 3> done{};
+        std::atomic<int> before_last{0};
         on_ranks([&](int r) {
             GpuDirectRingControl* ctrl = c.ctrl(r);
             for (uint64_t s = 1; s <= ops; ++s) {
+                if (!release && s == ops) meet(before_last);
                 const PipeOp& o = layer[(s - 1) % 4];
                 const bool root = o.op == GpuDirectRingOp::QTAIL_ROOT2_BF16 && r == 2;
                 if (!release && !ring_host_wait_send_credit(ctrl, s, 200u)) return;
                 pipe_submit(c, r, o, s);
                 if (!root || release) ring_host_release_slot(ctrl, s - 1);
                 if (root) { ++done[size_t(r)]; continue; } // the GPU does not wait for its own sends here
-                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : 200u)) return;
+                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : s < ops ? 1500u : 200u)) return;
                 const size_t bad = pipe_errors(o, s, r, ctrl->slots[ring_slot_index(s, 0)]);
                 CHECK(bad == 0, "%s: rank %d op %d: %zu wrong values", o.name, r, int(s), bad);
                 ++done[size_t(r)];
@@ -750,18 +760,19 @@ void test_prefill_rs_in_a_row() {
         const uint64_t ops = release ? 48 : 4;
         Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
         std::atomic<uint64_t> read{0};
-        std::atomic<int> stopped{0};
+        std::atomic<int> stopped{0}, before_last{0};
         on_ranks([&](int r) {
             GpuDirectRingControl* ctrl = c.ctrl(r);
             const auto consume = [&](uint64_t s) {
                 if (release) ring_host_release_slot(ctrl, s - 1);
-                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : 200u)) return false;
+                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : 1500u)) return false;
                 const size_t bad = pipe_errors(o, s, r, ctrl->slots[ring_slot_index(s, 0)]);
                 CHECK(bad == 0, "rank %d op %d: %zu wrong values", r, int(s), bad);
                 ++read;
                 return true;
             };
             for (uint64_t s = 1; s <= ops; ++s) {
+                if (!release && s == ops) meet(before_last);
                 if (!release && !ring_host_wait_send_credit(ctrl, s, 200)) { ++stopped; return; }
                 pipe_submit(c, r, o, s);
                 if (s > 1 && !consume(s - 1)) { ++stopped; return; }

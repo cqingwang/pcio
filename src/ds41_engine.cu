@@ -15,6 +15,7 @@
 
 #include "ds41_fast.h"
 #include "ds41_arm64_wfet.hpp"
+#include "ds41_attn_shard_load.hpp"
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_decode.hpp"
 #include "ds41_conc_unify.hpp"
@@ -25,6 +26,7 @@
 #include "ds41_predraft_compact.hpp"
 #include "ds41_dspark_adapt_blk.hpp"
 #include "ds41_early_publish.hpp"
+#include "ds41_down_line.hpp"
 #include "ds41_first_token.hpp"
 #include "ds41_profiled_budget.hpp"
 #include "ds41_engram_draft_lanes.hpp"
@@ -68,12 +70,18 @@
 #include "ds41_c1_dinkelbach.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_prompt_lookup.hpp"
+#include "ds41_draft_end.hpp"
+#include "ds41_edit_copy.hpp"
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_spec_trace.hpp"
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_pre_think_ckpt.hpp"
+static_assert(ds41::pre_think_ckpt::kCkptId == ds41::ParkedSlotPrefixManager::kCkptPreThink,
+              "pre-think checkpoint id mismatch");
 #include "ds41_reuse_cost.hpp"
+#include "ds41_followup_pass.hpp"
 #include "ds41_prefix_split.hpp"
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_limits.hpp"
@@ -102,6 +110,7 @@
 #include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_decode_share.hpp"
+#include "ds41_decode_turns.hpp"
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_vmm_loader.hpp"
@@ -162,6 +171,7 @@ namespace ds41::runtime {
 extern thread_local bool (*prewarm_prefill_resources)(Ds41Tp4Runtime&, std::string*);
 }
 #define DS41_ENGINE_TU 1
+#include "ds41_phase_stats.hpp"
 #include "engine/01_request_state.cuh"
 namespace {
 #include "engine/02_comm_kernels.cuh"

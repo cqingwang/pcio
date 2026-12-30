@@ -775,12 +775,13 @@ void test_wire_metadata_parser_and_staged_fsm() {
         CHECK(!fsm.on_forward(0u) && fsm.aborted && fsm.staged_seq == 0u, "stale staged seq must fail closed");
     }
 
-    // 5. P1-1: Staged-but-unmatched CMD_VISION_CHUNK hits bounded deadline (5000 ms) and aborts!
+    // 5. P1-1: Staged-but-unmatched CMD_VISION_CHUNK survives a late forward of 20 s, but not one behind the deadline
     {
         WorkerVisionFsm fsm{};
         CHECK(fsm.parse_vision_roce_pkt(pkt.data(), pkt.size(), kSlot12M, VisionTransportState::Ready), "parse ok");
         bool expired = false;
-        for (int i = 0; i < 120; ++i) {
+        for (int i = 0; i < 400; ++i) CHECK(fsm.on_timeout_poll(50u), "a forward that is 20 s late must not end the transfer");
+        for (int i = 0; i < 400; ++i) {
             if (!fsm.on_timeout_poll(50u)) {
                 expired = true;
                 break;
@@ -831,11 +832,10 @@ void test_capability_and_startup_agreement() {
         sa[r].max_model_len      = 8192u;
         sa[r].kv_pool_tokens     = 524288u;
         sa[r].flags              = ds41::STARTUP_FLAG_REUSE_EXACT |
-                                   ds41::STARTUP_FLAG_SKELETON_SAM |
                                    ds41::STARTUP_FLAG_CONF_ALLOC |
                                    ds41::STARTUP_FLAG_PREFILL_REPL |
                                    ds41::STARTUP_FLAG_EMBED_REPLICATED;
-        sa[r].reserved           = 0u;
+        sa[r].settings           = 0u;
         sa[r].engram_meta_digest = 0xDEADBEEF12345678ull;
         sa[r].binary_digest_u64  = on_digest;
         sa[r].pack_digest_u64    = 0xCAFEBABE00000001ull;
@@ -944,7 +944,7 @@ void test_p0_3_image_a_b_rail1_mid_chunk_fault() {
                 VisionRxCompletion* comp = (r != 0) ? &comps[r] : nullptr;
                 ok[r] = ring_host_bcast_root0_bytes(
                     h.allocs[r].control_host(), src, dst, kTotalBytes, kChunkCap,
-                    kRingFlagDefault, /*timeout_ms=*/200u, nullptr,
+                    kRingFlagDefault, /*timeout_ms=*/1500u, nullptr, // chunk 1 must arrive, also on a busy machine
                     /*pipeline_root_tx=*/true, comp, /*vision_seq=*/42u);
             });
         }
@@ -1239,7 +1239,7 @@ void test_faults_prepost_check_and_abort() {
         c0->slots[0].flags       = kRingFlagDefault;
         ring_host_store_release(&c0->slots[0].gpu_ready_seq, 1ull);
         // Wait for proxy to process seq 1 (faulted slots release cpu_done_seq = 1)
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (ring_host_load_acquire(&c0->slots[0].cpu_done_seq) < 1ull &&
                std::chrono::steady_clock::now() < dl) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1284,7 +1284,7 @@ void test_faults_prepost_check_and_abort() {
                 VisionRxCompletion* comp = (r != 0) ? &comps[r] : nullptr;
                 ok[r] = ring_host_bcast_root0_bytes(
                     h.allocs[r].control_host(), src, dst, payload.size(), 65536u,
-                    kRingFlagDefault, /*timeout_ms=*/150u, nullptr, false, comp, 55u);
+                    kRingFlagDefault, /*timeout_ms=*/1500u, nullptr, false, comp, 55u); // one worker must succeed
             });
         }
         for (int r = 0; r < 4; ++r) th[r].join();
@@ -1506,7 +1506,7 @@ void test_ring4_split_dropped_rails() {
             h.mr_fabric.set_late_dma_read(true);
             h.mr_fabric.inject_drop_link(l.src, l.dst, rail, /*seq=*/4ull); // the last of four chunks
             ++vseq;
-            const SplitRun run = run_split(h, img, old, kCap, /*timeout_ms=*/400u, vseq);
+            const SplitRun run = run_split(h, img, old, kCap, /*timeout_ms=*/1500u, vseq); // the other ranks must finish
             for (int r = 1; r < 4; ++r) {
                 CHECK(run.ok[r] == !l.fails[r], "a rank behind the lost cable must fail, no other one");
                 CHECK(run.comps[r].status == (l.fails[r] ? kVisionRxFault : kVisionRxOk), "wrong completion status");

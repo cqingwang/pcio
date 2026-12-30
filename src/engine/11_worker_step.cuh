@@ -6,7 +6,7 @@
 // Worker Rank (rank > 0) Lockstep Step Loop
 // ============================================================================
 // Shared worker truncate helper used by standalone `CmdTruncateSlot` AND by
-// Pass 27D coalesced inline truncate at the top of `CmdDraftDspark`/`CmdForward`!
+// coalesced inline truncate at the top of `CmdDraftDspark`/`CmdForward`!
 inline bool exec_worker_truncate_locked(
     ds41_engine_t* engine,
     const std::vector<WireTruncateItem>& trunc_items,
@@ -120,7 +120,18 @@ inline ds41_status_t worker_advance_prefill_slice_locked(ds41_engine_t* engine, 
     return DS41_OK;
 }
 
-inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
+// A fault while a picture waits for its forward: says whether this rank got the command late (the other ranks waited, see
+// late_command_vote_locked), and whether it was busy or stopped before that. "ms ago" counts from the end of that vote and the copy.
+inline void log_staged_picture(const ds41_engine_t* engine) noexcept {
+    std::fprintf(stderr,
+        "[ds41_engine] worker rank=%u: got the picture command %lld ms ago over %s; the look for commands that found it took %lld ms and came %lld ms after the one before\n",
+        engine->cfg.rank, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - engine->worker_staged_vis_tp).count()),
+        engine->worker_vis_tcp ? "TCP" : "the cables",
+        static_cast<long long>(engine->worker_vis_poll_ms), static_cast<long long>(engine->worker_vis_away_ms));
+}
+
+inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::phase_stats::Timer& timer) {
     int32_t reset_slot_id = -1;
     int32_t spec_k_cmd = 0;
     auto& ws = engine->worker_scratch;
@@ -164,14 +175,14 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
     bool has_inline_trunc_fork = false;
     WireForkCmd inline_trunc_fork_cmd{};
 
-    int32_t draft_k[ds41::kMaxSlots]{};
+    int32_t draft_k[ds41::kMaxActiveRequests]{};
     int staged_vis_rem_ms = 0;
     const bool staged_vis_active = (engine->worker_staged_vis_seq != 0u);
     // Bound ONLY genuinely incomplete transfers (unconsumed staged CMD_VISION_CHUNK waiting
     // for CMD_FORWARD, or an orphaned vision flag without a parked slice). Once a sliced vision
     // prefill has synchronized and parked (slice.active()), its vision payload is already
     // consumed at layer 0, so decode interleaving or healthy shutdown flushes (up to 60s) must
-    // not trip the 5s staged-transfer watchdog; unexpected EOF still fails closed below.
+    // not trip the staged-transfer watchdog; unexpected EOF still fails closed below.
     const bool incomplete_vis_tx =
         staged_vis_active || (engine->slice.has_vision_roce_tx && !engine->slice.active());
     const bool active_vis_is_roce = staged_vis_active
@@ -195,6 +206,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         staged_vis_rem_ms = (rem > 0LL) ? static_cast<int>(rem) : 0;
         poll_ms = (rem > 0LL) ? std::min<int>(50, staged_vis_rem_ms) : 0;
     }
+    const auto poll_t0 = std::chrono::steady_clock::now();
+    const auto last_poll = std::exchange(engine->worker_poll_tp, poll_t0);
     const WorkerPollStatus ps = engine->cluster.worker_poll_cmd(
         poll_ms, reset_slot_id, spec_k_cmd, slot_ids, token_ids, positions, sample_params, trunc_items,
         has_sp, fwd_flags, prompt_total_len, &bv_reqs, &proposal_scales_u64, &fork_cmd,
@@ -205,7 +218,27 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         &has_inline_trunc, &has_inline_trunc_fork, &inline_trunc_fork_cmd, draft_k,
         staged_vis_rem_ms);
 
+    if (ps == WorkerPollStatus::CmdVisionChunk) {
+        using std::chrono::milliseconds;
+        engine->worker_vis_away_ms = std::chrono::duration_cast<milliseconds>(poll_t0 - last_poll).count();
+        engine->worker_vis_poll_ms = std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - poll_t0).count();
+        engine->worker_vis_tcp = engine->cluster.last_worker_cmd_tcp();
+    }
     if (engine->nvme_kv && ps != WorkerPollStatus::Timeout) engine->nvme_kv->writer.note_activity();
+    if (engine->phase_stats.active) {
+        namespace phase = ds41::phase_stats;
+        auto kind = phase::Other;
+        if (ps == WorkerPollStatus::Timeout || ps == WorkerPollStatus::Error) kind = phase::Idle;
+        else if (ps == WorkerPollStatus::CmdDraftDspark || ps == WorkerPollStatus::CmdDsparkForkCont) kind = phase::Draft;
+        else if (ps == WorkerPollStatus::CmdForward) {
+            const bool prefill = ds41::worker_is_prefill(prompt_total_len,
+                (fwd_flags & (2u | 4u | kFwdFlagLmHeadSliceTails)) != 0u);
+            kind = prefill ? phase::Prefill : phase::Forward;
+        } else if (ps == WorkerPollStatus::CmdPrefillResume) kind = phase::Prefill;
+        else if (ps == WorkerPollStatus::CmdVisionChunk || ps == WorkerPollStatus::CmdVisionEncode ||
+                 ps == WorkerPollStatus::CmdVisionEncodeDp) kind = phase::Vision;
+        timer.begin(kind);
+    }
     switch (ps) {
         case WorkerPollStatus::Timeout:
             if (!flush_pending_async_checkpoint_locked(engine)) return DS41_ERR_INTERNAL;
@@ -217,6 +250,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - anchor_tp).count();
                 if (elapsed_ms >= static_cast<long long>(active_vis_deadline_ms)) {
+                    if (staged_vis_active) log_staged_picture(engine);
                     std::fprintf(stderr,
                         "[ds41_engine] worker rank=%u FATAL: timed out (%lld ms / limit=%u ms) waiting for %s vision progress (seq=%u sliced=%d)\n",
                         engine->cfg.rank, static_cast<long long>(elapsed_ms), active_vis_deadline_ms,
@@ -259,6 +293,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 return ckpt_faulted ? DS41_ERR_INTERNAL : DS41_ERR_NOT_FOUND;
             }
             if (engine->worker_staged_vis_seq != 0u || engine->slice.has_vision_roce_tx) {
+                if (engine->worker_staged_vis_seq != 0u) log_staged_picture(engine);
                 std::fprintf(stderr,
                     "[ds41_engine] worker rank=%u FATAL: unexpected control EOF with staged/active vision transfer (seq=%u)\n",
                     engine->cfg.rank, engine->worker_staged_vis_seq);
@@ -278,6 +313,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         case WorkerPollStatus::Error:
             if (engine->use_tp4_runtime) engine->tp4_runtime.cancel_pending_async_checkpoint(-1);
             if (engine->worker_staged_vis_seq != 0u) {
+                log_staged_picture(engine);
                 engine->cluster.abort_after_vision_fault();
             }
             engine->worker_staged_vis_seq = 0u;
@@ -322,6 +358,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 engine->worker_vis_positions = vpos;
                 if (!engine->worker_vis_slab.alloc(nbytes) ||
                     !engine->worker_vis_rx_comp.ensure_alloc() ||
+                    !late_command_vote_locked(engine) ||
                     !engine->cluster.ring_bcast_root0_bytes(
                         nullptr, engine->worker_vis_slab.ptr, nbytes,
                         static_cast<size_t>(whdr.chunk_cap_bytes), engine->tp4_runtime.stream(),
@@ -338,6 +375,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     return DS41_ERR_INTERNAL;
                 }
                 engine->worker_vis_positions = vpos;
+                // One buffer for all requests. The copy waits for the default stream_; if that ever becomes a non-blocking stream, wait for it here.
                 if (!engine->worker_vis_slab.alloc(nbytes) ||
                     cudaMemcpy(engine->worker_vis_slab.ptr, vemb.data(), nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionChunk H2D failed\n", engine->cfg.rank);
@@ -389,6 +427,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             }
             cudaStream_t vs = engine->tp4_runtime.stream();
             const bool is_roce_patches = (ehdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) != 0u;
+            if (!late_command_vote_locked(engine, /*tcp_picture=*/!is_roce_patches)) return DS41_ERR_INTERNAL;
             if (is_roce_patches) {
                 const ds41::vision_roce::WireVisionRoceHeader whdr = engine->cluster.last_worker_vis_encode_roce_hdr();
                 if (!engine->cluster.ring_bcast_root0_bytes(
@@ -513,21 +552,15 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             return DS41_OK;
         }
         case WorkerPollStatus::CmdGrammarMask: {
-            if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
-                return DS41_ERR_INTERNAL;
-            }
-            const bool local_ok =
-                engine->cluster.last_worker_grammar_decode_ok() &&
-                engine->tp4_runtime.stage_and_upload_grammar_masks(
-                    &engine->cluster.last_worker_grammar_masks());
-            if (!local_ok) {
-                std::fprintf(stderr, "[ds41_engine] worker rank=%u grammar mask stage/upload failed\n",
-                             engine->cfg.rank);
-            }
-            bool all_ok = false;
-            const bool vote_ok = engine->tp4_runtime.vote_all_ranks(local_ok, &all_ok);
-            if (!vote_ok || !all_ok) {
-                engine->tp4_runtime.clear_pending_grammar_masks();
+            if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return DS41_ERR_INTERNAL;
+            const auto& rows  = engine->cluster.last_worker_masked_rows();
+            const auto& masks = engine->cluster.last_worker_masks();
+            ds41::runtime::TokenSampleOutput drawn[ds41::grammar::kMaxMaskedRows];
+            std::string err;
+            if (!(masks.empty()
+                      ? engine->tp4_runtime.gather_row_logits(rows.data(), static_cast<int>(rows.size()), nullptr, &err)
+                      : engine->tp4_runtime.sample_rows_masked(rows.data(), static_cast<int>(rows.size()), masks.data(), drawn, &err))) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u %s\n", engine->cfg.rank, err.c_str());
                 return DS41_ERR_INTERNAL;
             }
             return DS41_OK;
@@ -579,9 +612,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     local_ok = false;
                 }
             }
-            return kv_vmm_worker_evict_ack_locked(
-                engine, evict_tx_id, local_ok, engine->cluster.last_worker_cmd_deadline())
-                ? DS41_OK : DS41_ERR_INTERNAL;
+            return kv_vmm_evict_vote_locked(engine, local_ok) ? DS41_OK : DS41_ERR_INTERNAL;
         }
         case WorkerPollStatus::CmdNvmeKv: {
             const WireNvmeKvCmd cmd = engine->cluster.last_worker_nvme_kv();
@@ -603,9 +634,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         case WorkerPollStatus::CmdKvVmmSync: {
             const WireKvVmmCmd cmd = engine->cluster.last_worker_kv_vmm();
             const auto& slabs = engine->cluster.last_worker_kv_vmm_slabs();
-            return kv_vmm_apply_sync_locked(
-                engine, cmd, slabs, nullptr, engine->cluster.last_worker_cmd_deadline())
-                ? DS41_OK : DS41_ERR_INTERNAL;
+            return kv_vmm_apply_sync_locked(engine, cmd, slabs) ? DS41_OK : DS41_ERR_INTERNAL;
         }
         case WorkerPollStatus::CmdCheckpointSlot: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
@@ -613,7 +642,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             }
             const int32_t ckpt_id = spec_k_cmd;
             if (reset_slot_id < 0 || static_cast<size_t>(reset_slot_id) >= engine->slot_checkpoints.size() ||
-                ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
+                ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints) {
                 return DS41_ERR_INTERNAL;
             }
             return checkpoint_slot_apply_and_vote_locked(engine, reset_slot_id, ckpt_id)
@@ -713,7 +742,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 engine->cluster.set_profiler(&engine->decode_prof);
                 engine->engram_store.set_profiler(&engine->decode_prof);
             }
-            // Pass 27D: Apply piggybacked prior-step truncate (+ finish_fork) FIRST in exact canonical order
+            // Apply piggybacked prior-step truncate (+ finish_fork) FIRST in exact canonical order
             // BEFORE any DSpark draft state / window / tap access!
             if (has_inline_trunc) {
                 if (!exec_worker_truncate_locked(
@@ -907,7 +936,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 engine->cluster.set_profiler(active_prof);
                 engine->engram_store.set_profiler(active_prof);
             }
-            // Pass 27D: Apply piggybacked prior-step truncate (+ finish_fork) FIRST in exact canonical order
+            // Apply piggybacked prior-step truncate (+ finish_fork) FIRST in exact canonical order
             // BEFORE prepare_fork, slot_history, Engram prefetch, snapshot_slot_for_spec, or forward_tokens!
             if (has_inline_trunc) {
                 if (!exec_worker_truncate_locked(
@@ -919,9 +948,14 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             }
             auto t0 = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-            // Pass 16J + 16N: Handle fused inline prepare_fork_slots (`kFwdFlagInlinePrepareFork`) before history & prefetch!
-            if ((fwd_flags & kFwdFlagInlinePrepareFork) != 0u && engine->use_tp4_runtime) {
-                if (!exec_prepare_fork_locked(engine, fork_cmd)) {
+            // Handle fused inline prepare_fork_slots (`kFwdFlagInlinePrepareFork`) before history & prefetch!
+            const bool inline_fork = (fwd_flags & kFwdFlagInlinePrepareFork) != 0u;
+            const bool solo_prep = engine->kv_solo_prep && inline_snap_slots.size() == 1u && ds41::multislot_sync::solo_prep(
+                true, static_cast<int>(engine->cfg.world_size), engine->tp4_runtime.kv_batch_snapshot_enabled(), 1u,
+                ds41::multislot_sync::rows_of_one_chat(slot_ids.data(), slot_ids.size(), inline_snap_slots[0],
+                    fork_cmd.fork_slot, inline_fork ? std::clamp<int>(fork_cmd.num_forks, 0, kMaxWireForkBranches) : 0));
+            if (inline_fork && engine->use_tp4_runtime) {
+                if (!exec_prepare_fork_locked(engine, fork_cmd, solo_prep)) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u inline prepare_fork_slots failed\n", engine->cfg.rank);
                     return DS41_ERR_INTERNAL;
                 }
@@ -960,6 +994,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 engine->worker_staged_vis_seq = 0u;
                 engine->worker_staged_vis_is_roce = false;
                 vis_tx_guard.armed = true;
+                if (!late_command_vote_locked(engine)) return DS41_ERR_INTERNAL;
             } else if (engine->worker_staged_vis_seq != 0u) {
                 std::fprintf(stderr,
                     "[ds41_engine] worker rank=%u FATAL: stale staged vision_chunk_seq=%u on non-vision CMD_FORWARD\n",
@@ -1058,7 +1093,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                             engine->cfg.rank, p4.m1, p4.ma1, p4.m2, p4.ma2);
                     }
                 } else {
-                    // Pass 15M: Start worker Engram L1 NVMe prefetch IMMEDIATELY (even BEFORE inline snapshot_slot_for_spec)!
+                    // Start worker Engram L1 NVMe prefetch IMMEDIATELY (even BEFORE inline snapshot_slot_for_spec)!
                     int pp_ma = 0;
                     if (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled() && M >= 64) {
@@ -1099,12 +1134,14 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 if (!inline_snap_slots.empty() && inline_snap_slots.size() == inline_snap_ks.size()) {
                     auto tsnap = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     const int B_snap = static_cast<int>(inline_snap_slots.size());
-                    if (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1) {
-                        if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
+                    const bool worker_staged_swa =
+                        ds41::staged_swa::needs_staged_swa_pass(inline_snap_ks.data(), B_snap);
+                    if (worker_staged_swa) {
+                        if (!engine->tp4_runtime.kv_pool().begin_staged_spec_pass(
+                                slot_ids.data(), positions.data(), M,
                                 inline_snap_slots.data(), inline_snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
-                            std::fprintf(stderr, "[ds41_engine] worker rank=%u inline batch spec snapshot failed: tearing down mesh\n",
+                            std::fprintf(stderr, "[ds41_engine] worker rank=%u inline staged spec snapshot failed: tearing down mesh\n",
                                          engine->cfg.rank);
-                            engine->tp4_runtime.clear_pending_grammar_masks();
                             if (vis_tx_guard.armed) {
                                 engine->cluster.abort_after_vision_fault();
                                 vis_tx_guard.armed = false;
@@ -1121,14 +1158,12 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                             return DS41_ERR_INTERNAL;
                         }
                     } else {
-                        for (int sb = 0; sb < B_snap; ++sb) {
-                            if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
-                                    inline_snap_slots[static_cast<size_t>(sb)],
-                                    inline_snap_ks[static_cast<size_t>(sb)],
-                                    engine->tp4_runtime.stream())) {
-                                std::fprintf(stderr, "[ds41_engine] worker rank=%u inline spec snapshot failed: tearing down mesh\n",
+                        if (solo_prep) ++engine->kv_solo_preps;
+                        if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
+                            if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
+                                    inline_snap_slots.data(), inline_snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
+                                std::fprintf(stderr, "[ds41_engine] worker rank=%u inline batch spec snapshot failed: tearing down mesh\n",
                                              engine->cfg.rank);
-                                engine->tp4_runtime.clear_pending_grammar_masks();
                                 if (vis_tx_guard.armed) {
                                     engine->cluster.abort_after_vision_fault();
                                     vis_tx_guard.armed = false;
@@ -1144,6 +1179,30 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                                 pf_guard.release_outer_owner();
                                 return DS41_ERR_INTERNAL;
                             }
+                        } else {
+                            for (int sb = 0; sb < B_snap; ++sb) {
+                                if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
+                                        inline_snap_slots[static_cast<size_t>(sb)],
+                                        inline_snap_ks[static_cast<size_t>(sb)],
+                                        engine->tp4_runtime.stream())) {
+                                    std::fprintf(stderr, "[ds41_engine] worker rank=%u inline spec snapshot failed: tearing down mesh\n",
+                                                 engine->cfg.rank);
+                                    if (vis_tx_guard.armed) {
+                                        engine->cluster.abort_after_vision_fault();
+                                        vis_tx_guard.armed = false;
+                                    } else if (engine->cluster.is_active()) {
+                                        engine->cluster.mark_poisoned();
+                                    }
+                                    abort_cluster_fatal_locked(engine);
+                                    if (engine->cluster.is_active()) {
+                                        engine->engram_store.request_cancel_nonblocking();
+                                    } else {
+                                        engine->engram_store.finish_batch(false);
+                                    }
+                                    pf_guard.release_outer_owner();
+                                    return DS41_ERR_INTERNAL;
+                                }
+                            }
                         }
                     }
                     if (active_prof) active_prof->spec_snapshot_ms += StepProfileStats::ms_since(tsnap);
@@ -1155,6 +1214,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 fout.keep_full_logits = (fwd_flags & 8u) != 0u;
                 fout.skip_target_sample = (fwd_flags & 16u) != 0u;
                 fout.disable_pb_cert = (fwd_flags & kFwdFlagDisablePbCert) != 0u;
+                fout.lone_request = !is_prefill && (fwd_flags & kFwdFlagLoneRequest) != 0u;
                 fout.cold_shield = engine->cluster.last_worker_cold_shield();
                 if ((fwd_flags & kFwdFlagPrefillSlice) != 0u) {
                     // DS41_PREFILL_SLICE: rank 0 chose the cuts. Stop exactly there and go back to
@@ -1190,6 +1250,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 }
                 ds41::c1_pipe::arm(engine->tp4_runtime.c1_pipeline(), fwd_flags, engine->spec_gcouple);
                 if (is_prefill) {
+                    engine->tp4_runtime.tp2_set_lone_request((fwd_flags & kFwdFlagLoneRequest) != 0u, 0u);
                     nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
                 }
                 std::string ferr;
@@ -1229,6 +1290,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                               &ferr,
                               prompt_total_len);
                 }
+                engine->tp4_runtime.tp2_clear_lone_request();
                 const bool tp2_vote_ok = nvme_offload_fault_vote_locked(engine, fwd_ok, /*advance_step_counter=*/true, /*decode_step=*/!is_prefill);
                 if (!tp2_vote_ok || !fwd_ok) {
                     if (!fwd_ok) {
@@ -1270,6 +1332,11 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                         engine, slot_ids.data(), positions.data(), M, prompt_total_len, fout);
                     if (is_prefill && prompt_total_len > 1u) {
                         log_prefill_digest_locked(engine, slot_ids[0], positions[0], M, prompt_total_len);
+                    } else if (is_prefill) { // a batch: the command has no lengths, and every prompt in it ends here
+                        ds41::runtime::compute_lctx_slot_runs(slot_ids.data(), M, [&](int first, int rows) {
+                            log_prefill_digest_locked(engine, slot_ids[static_cast<size_t>(first)], positions[static_cast<size_t>(first)],
+                                                      rows, static_cast<uint32_t>(positions[static_cast<size_t>(first + rows - 1)] + 1));
+                        });
                     }
                 }
                 if ((fwd_flags & kFwdFlagSeedPrefillDsparkWin) != 0u && engine->tp4_runtime.has_dspark()) {
@@ -1382,6 +1449,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             const int M = static_cast<int>(token_ids.size());
             const bool sample_last = (fwd_flags & 1u) != 0u;
             const bool score_last_row = (fwd_flags & 2u) != 0u;
+            if (!late_command_vote_locked(engine)) return DS41_ERR_INTERNAL;
             bool numerical_fault = false;
             std::string lperr;
             if (!engine->tp4_runtime.compute_chunk_prompt_logprobs(
@@ -1444,7 +1512,6 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
         ~WorkerStepFailGuard() noexcept {
             if (!ok && eng) {
                 if (eng->use_tp4_runtime) {
-                    eng->tp4_runtime.clear_pending_grammar_masks();
                     if (eng->tp4_runtime.has_pending_async_checkpoint()) {
                         (void)eng->tp4_runtime.cancel_pending_async_checkpoint(-1);
                     }
@@ -1460,7 +1527,9 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             }
         }
     } fail_guard{engine, false};
-    const ds41_status_t st = step_worker_dispatch_locked(engine);
+    ds41::phase_stats::Timer timer;
+    const ds41_status_t st = step_worker_dispatch_locked(engine, timer);
+    timer.finish(engine->phase_stats, engine->cfg.rank, st == DS41_OK);
     if (st == DS41_OK || (st == DS41_ERR_NOT_FOUND && engine->cluster.is_clean_worker_shutdown())) {
         fail_guard.ok = true;
     }
