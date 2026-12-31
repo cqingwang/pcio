@@ -413,6 +413,39 @@ fn unknown_expired_and_uncancellable_ids_return_errors() {
 }
 
 #[test]
+fn namespaced_function_tools_round_trip_in_history_and_output() {
+    let calls = "Look.</think>go\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"fs::ls\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let b = Backend::new(&[(calls, 1), ("</think>Done", 1)]);
+    let st = new_store();
+    let tools = r#""tools":[{"type":"namespace","name":"fs","description":"Files","tools":[{"type":"function","name":"ls","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}]"#;
+    let response = post(&b, &st, &format!(r#"{{"input":"go",{tools}}}"#));
+    let items = output(&response);
+    let item = items.iter().find(|item| text(item, "type") == "function_call").expect("function call item");
+    assert_eq!(text(item, "name"), "ls");
+    assert_eq!(text(item, "namespace"), "fs");
+    assert_eq!(text(item, "arguments"), r#"{"path":"x"}"#);
+    // The echoed declaration keeps the namespace form.
+    assert_eq!(text(&response.get("tools").unwrap().as_arr().unwrap()[0], "type"), "namespace");
+    // A follow-up carrying the previous namespaced call and its output must be accepted.
+    let history = r#""input":[{"type":"function_call","call_id":"call_1","name":"ls","namespace":"fs","arguments":"{\"path\":\"x\"}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}],"#;
+    let next = post(&b, &st, &format!(r#"{{{history}{tools}}}"#));
+    let next_items = output(&next);
+    let message = next_items.iter().find(|item| text(item, "type") == "message").expect("message item");
+    assert_eq!(text(&message.get("content").unwrap().as_arr().unwrap()[0], "text"), "Done");
+}
+
+#[test]
+fn namespaced_history_item_is_accepted_without_tool_declarations() {
+    // Codex compaction history can carry a function_call with a namespace and no tools at all.
+    let b = Backend::new(&[("</think>Done", 1)]);
+    let st = new_store();
+    let history = r#""input":[{"type":"function_call","call_id":"call_1","name":"health","namespace":"mcp__openviking_memory","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"},{"role":"user","content":"continue"}]"#;
+    let response = post(&b, &st, &format!("{{{history}}}"));
+    let message = output(&response).iter().find(|item| text(item, "type") == "message").expect("message item");
+    assert_eq!(text(&message.get("content").unwrap().as_arr().unwrap()[0], "text"), "Done");
+}
+
+#[test]
 fn unsupported_parameters_are_rejected_by_name() {
     let b = Backend::new(&[]);
     let st = new_store();

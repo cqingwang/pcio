@@ -564,6 +564,7 @@ As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one reque
 ### Input and output
 
 - **Input items:** messages with text and (unless `--no-vision` is set) `input_image` data URLs; `reasoning`; `function_call` and `custom_tool_call` with their `*_output` items, whose output may hold text and images. Outputs of parallel calls are put in call order. An output without a matching call is rejected.
+- **Namespaced tools:** a `{"type":"namespace","name":"fs","description":"...","tools":[function...]}` declaration is shown to the model as `fs::name`; `function_call` history and output items keep `name` and `namespace` separately. History items carrying `namespace` are accepted even when the request declares no tools.
 - **Reasoning** is the full trace, as `reasoning_text` content. The server does not write summaries. Reasoning in the history is kept in the prompt on every later turn; a client that drops `content` from the `reasoning` items it sends back loses it, while `previous_response_id` keeps it.
 - **Effort:** `none` turns thinking off; `minimal` and `low` map to 50, `medium`, `high` and `xhigh` to 75, `max` to 100. An integer from 0 to 100 also works. The default is 75.
 - **Tool calls** stream as they are generated. A call cut off by the token limit or by an engine failure gets no `done` event, is left out of `output` and is not stored. A malformed call ends the response with `response.failed`. Run a tool only after its `response.output_item.done`.
