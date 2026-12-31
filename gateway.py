@@ -116,13 +116,46 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _send_metrics(self) -> None:
-        data = self.server.metrics_text().encode('utf-8')
+        sections = []
+        upstream = self._upstream_metrics()
+        if upstream.strip():
+            sections.append(upstream.rstrip('\n'))
+        sections.append(self.server.metrics_text().rstrip('\n'))
+        data = ('\n'.join(sections) + '\n').encode('utf-8')
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8')
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Connection', 'close')
         self.end_headers()
         self.wfile.write(data)
+
+    def _upstream_metrics(self) -> str:
+        """Fetch engine Prometheus metrics so ds41_* stays visible via the gateway."""
+        max_bytes = 4 * 1024 * 1024
+        upstream = None
+        try:
+            upstream = http.client.HTTPConnection(
+                "127.0.0.1", self.server.upstream_port, timeout=5
+            )
+            upstream.request("GET", "/metrics")
+            response = upstream.getresponse()
+            body = response.read(max_bytes + 1)
+            if response.status != 200:
+                self.log_message("upstream metrics answered HTTP %d", response.status)
+                return ""
+            if len(body) > max_bytes:
+                self.log_message("upstream metrics exceeded %d bytes", max_bytes)
+                return ""
+            return body.decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException) as error:
+            self.log_message("upstream metrics unavailable: %s", error)
+            return ""
+        finally:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
 
     def _authorized(self) -> bool:
         parsed = urlsplit(self.path)

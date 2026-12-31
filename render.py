@@ -289,7 +289,6 @@ def render_all(config_path: Path) -> tuple[list[dict], str, dict]:
     env_tokens = [f"DS41_SPARKNET_MAP={platform['ring_map']}"]
     for key in (
         "SPARKNET_ROCE_PROXY_CPU",
-        "SPARKNET_ROCE_QP_TIMEOUT",
         "DS41_SPEC_K",
         "DS41_DRIVER_BURST_CAP_US",
         "DS41_RING_DIRECT",

@@ -47,8 +47,7 @@
       "DS41_RING_ZERO_COPY": "1",
       "DS41_RING_PREFILL_AG": "1",
       "DS41_RING_PREFILL_RS": "1",
-      "SPARKNET_ROCE_PROXY_CPU": "fast",
-      "SPARKNET_ROCE_QP_TIMEOUT": "10"
+      "SPARKNET_ROCE_PROXY_CPU": "fast"
     },
     "glp": {
       "enabled": true,
