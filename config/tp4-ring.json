@@ -2,8 +2,8 @@
   "schema_version": 1,
   "upstream": {
     "submodule": "spark/pcio",
-    "tag": "v0.19.0",
-    "commit": "d84207f5b47268bd465c257140498f2c469e0dfc",
+    "tag": "v0.22.1",
+    "commit": "e540f8227330d4a137a291339e54e517badccb70",
     "docs": [
       "docs/running.md",
       "docs/switchless-ring.md"
@@ -41,7 +41,6 @@
     },
     "engine_env": {
       "DS41_SPEC_K": "5",
-      "DS41_PAGE_KINDS": "0",
       "DS41_DRIVER_BURST_CAP_US": "12000",
       "DS41_RING_DIRECT": "1",
       "DS41_RING_ZERO_COPY": "1",

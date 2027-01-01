@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the pcio (ds41-fast v0.19.0) four-node TP4 ring4 target.
+"""Render the pcio (ds41-fast v0.22.1) four-node TP4 ring4 target.
 
 Pure projection: reads ``spark/config.yaml`` (business limits / endpoints) and
 the site profile ``spark/pcio/config/tp4-ring.json``; never starts, stops or
@@ -75,7 +75,7 @@ def _sha256_field(value: object, label: str) -> str:
 
 def _kv_valid_capacity(slots: int, tokens: int, max_len: int) -> bool:
     """Mirror include/ds41_kv_layout.hpp::kv_valid_capacity for gate checks."""
-    if not (1 <= slots <= 64 and 1024 <= tokens <= 33554432 and 1024 <= max_len <= 1048576):
+    if not (1 <= slots <= 128 and 1024 <= tokens <= 33554432 and 1024 <= max_len <= 1048576):
         return False
     sources = slots * 4
     entries = (5 * tokens + 1) // 2
@@ -217,22 +217,22 @@ def render_all(config_path: Path) -> tuple[list[dict], str, dict]:
 
     max_request = _positive_int(engine, "max_request")
     max_token = _positive_int(engine, "max_token")
-    if not 1 <= max_request <= 64:
-        raise RecipeError("engines.pcio.max_request must be 1..64")
+    if not 1 <= max_request <= 128:
+        raise RecipeError("engines.pcio.max_request must be 1..128")
     if not 1024 <= max_token <= 1048576:
         raise RecipeError("engines.pcio.max_token must be 1024..1048576 (pcio kMaxCtx=1048576)")
     has_max_tokens = "max_tokens" in engine and str(engine.get("max_tokens", "")).strip() != ""
     max_tokens = _positive_int(engine, "max_tokens") if has_max_tokens else 8192
     if max_tokens > max_token:
         raise RecipeError("engines.pcio.max_tokens must be <= max_token")
-    kv_tokens = max_request * max_token
+    kv_tokens = _positive_int(engine, "kv_tokens")
+    if kv_tokens < max_token or kv_tokens > 33554432:
+        raise RecipeError("engines.pcio.kv_tokens must be in max_token..33554432")
     if not _kv_valid_capacity(max_request, kv_tokens, max_token):
         raise RecipeError(
-            f"derived DS41_KV_TOKENS={kv_tokens} fails pcio kv_valid_capacity"
+            f"DS41_KV_TOKENS={kv_tokens} fails pcio kv_valid_capacity"
             f" (slots={max_request}, max_model_len={max_token})"
         )
-    if kv_tokens < max_token or kv_tokens > 33554432:
-        raise RecipeError(f"derived DS41_KV_TOKENS out of pcio range: {kv_tokens}")
 
     if sparknet_transport(config) != str(platform.get("transport", "")):
         raise RecipeError("common.ring.transport does not match pcio site profile")
@@ -372,7 +372,7 @@ def render_all(config_path: Path) -> tuple[list[dict], str, dict]:
                     "kv_vmm": bool(kv_policy.get("vmm", True)),
                     "engram_cache_mib": engram_cache_mib,
                     "engine_floor_mib": min_free_mib,
-                    "source": "DS41_KV_TOKENS = max_request * max_token (on-demand VMM slabs)",
+                    "source": "DS41_KV_TOKENS = engines.pcio.kv_tokens (upstream TP4 pool; on-demand VMM slabs)",
                 },
                 "runtime": {
                     "kind": "native",
