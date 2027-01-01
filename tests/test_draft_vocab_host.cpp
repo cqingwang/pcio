@@ -17,7 +17,7 @@ namespace {
 
 void test_switch() {
     for (int w = 1; w <= 4; ++w) {
-        for (const char* v : {static_cast<const char*>(nullptr), ""}) CHECK(dv::parse_mode(v, w) == (w != 3 ? dv::Mode::On : dv::Mode::Off));
+        for (const char* v : {static_cast<const char*>(nullptr), ""}) CHECK(dv::parse_mode(v, w) == dv::Mode::On);
         for (const char* v : {"0", "3", "11", "on", " 1"}) CHECK(dv::parse_mode(v, w) == dv::Mode::Off);
         CHECK(dv::parse_mode("1", w) == dv::Mode::On);
         CHECK(dv::parse_mode("2", w) == dv::Mode::Pick);
@@ -44,8 +44,8 @@ void test_form() {
         CHECK(want != Form::Plane || ds41::tp::vocab_range(0, w).size() != static_cast<size_t>(g16::kVocabLocal));
         for (const Mode m : {Mode::On, Mode::Pick}) CHECK(dv::form_of(m, w, g16, bf16) == want);
     }
-    CHECK(dv::form_of(dv::parse_mode(nullptr, 4), 4, false, false) == Form::Packed); // the default on four nodes
-    CHECK(dv::form_of(dv::parse_mode(nullptr, 3), 3, false, false) == Form::None);
+    CHECK(dv::form_of(dv::parse_mode(nullptr, 4), 4, false, false) == Form::Packed); // default on four nodes
+    CHECK(dv::form_of(dv::parse_mode(nullptr, 3), 3, false, false) == Form::Packed); // default on three nodes
     CHECK(!dv::PackedTables{}.valid());
     const uint64_t d = 0x123456789ABCDEFULL, on = dv::fold_startup_agreement(d, Mode::On), pick = dv::fold_startup_agreement(d, Mode::Pick);
     // Two ranks with different settings get a message that names it.

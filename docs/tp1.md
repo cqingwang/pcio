@@ -86,7 +86,7 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## Results
 
-**Newest numbers:** [v0.21.0 against v0.20.4](benchmarks.md#against-v0204). The tables below are older.
+**Newest numbers:** [v0.22.0 against v0.21.0](benchmarks.md#against-v0210). The tables below are older.
 
 Measured on 2026-12-27 with v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average.
 
@@ -147,7 +147,8 @@ Means of two starts each at 2,200&nbsp;MHz. From 8K on, both starts of v0.20.3 w
 - **Long follow-up messages start slowly.** Behind a message of more than 1,024 new tokens, or in a conversation with images, about 5,000 tokens may be computed again.
 - **Several prompts of 11K to 16K tokens at once** are slow if each continues from a cached beginning, because they run one after the other.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`. `DS41_L20_CKPT=1` can be switched on, but it has not been tested on one Spark.
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks).
+- **Cached-prefix tail return:** Prompt-end 40-layer SWA tail checkpoints (`kept_end`, depth 1,024, 6 strips, 240 MiB) and Layer-20 checkpoints (`DS41_L20_CKPT=1`, 256 MiB) are enabled by default on one Spark when headroom allows, eliminating 5,100-row cone replays on returning long conversations.
 
 More: [known limits](one-and-two-sparks-details.md#known-limits).
 

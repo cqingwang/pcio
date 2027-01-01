@@ -26,7 +26,6 @@
 #endif
 
 #include "ds41_arm64_wfet.hpp"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_fast.h"
@@ -43,6 +42,7 @@
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_tp_policy.hpp"
 #include "ds41_propcal.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_startup_agree.hpp"
@@ -371,6 +371,8 @@ public:
     std::vector<uint8_t> tx_cmd_buf_, tx_sync_buf_, tx_burst_frame_;
     pc::BurstAssembler rx_burst_{};
     ds41::ctrl::CoalescedTruncateState<WireTruncateItem, WireForkCmd> pending_trunc_;
+    uint32_t max_active_ctrl_b_ = static_cast<uint32_t>(ds41::kMaxActiveRequests);
+    ds41::ctrl::DraftPartV2Reassembler draft_part_rx_{};
     ds41::ctrl::RdmaCtrlSyncState rdma_ctrl_sync_;
     ds41::ctrl::CtrlRxBuffer ctrl_rx_buf_;
     Clock::time_point tcp_sync_deadline_{}, worker_cmd_deadline_{};
@@ -380,6 +382,7 @@ public:
     uint32_t worker_fwd_vis_seq_ = 0u;
     WirePrefillSlice worker_prefill_slice_{};
     WirePaired32k worker_paired_32k_{};
+    int max_paired_chunk1_ = ds41::paired_32k::kFullChunkTokens;
     ds41::cold_shield::Rows worker_cold_shield_{};
     WireLayerMajor worker_layer_major_{};
     std::vector<ds41::grammar::MaskedRow> worker_masked_rows_;
@@ -413,6 +416,7 @@ struct ds41_engine_t {
     } tp4_runtime;
     struct Tage { void reset_slot(int32_t) noexcept {} } * tage_ras = nullptr;
     struct { void evict_slot(int32_t) noexcept {} } parked_mgr;
+    struct { void clear_fork_history_overlay_if_slot(int32_t) noexcept {} } engram_store;
     struct { std::function<void()> last_step; // of the encoder, just before the replies are read
         template <class Sum>
         bool encode_and_assemble_span_tp(uint16_t*, const ds41::vision::VisionGrid1214&, uint16_t*, const Sum&, uint32_t, int,
@@ -984,7 +988,7 @@ void test_decode_batches_stay_long() {
 
 // The worker knows from the command alone that a decode step belongs to the only request (DS41_TP2_ENGRAM_IN_WAIT).
 void test_lone_request_flag() {
-    for (const uint32_t others : {0u, 8u, 16u, kFwdFlagDisablePbCert, kFwdFlagGlpDisable, ds41::c1_pipe::kCommandMask}) {
+    for (const uint32_t others : {0u, 8u, 16u, kFwdFlagDisablePbCert, kFwdFlagGlpDisable, kFwdFlagReservedC1PipeMask}) {
         for (const uint32_t lone : {0u, kFwdFlagLoneRequest}) {
             Fwd f = prefill(5, true, 7u);
             f.prompt_total_len = 0u;
@@ -2749,6 +2753,99 @@ int main() {
             CHECK(w.poisoned_ && g.st == WorkerPollStatus::Error);
         }
         std::printf("[PASS] 128-slot RDMA ctrl slot IDs (0..127) & 64-active batch count guards\n");
+    }
+    // Paired-32K flexible final-chunk tail absorption wire round-trip & fail-closed guards.
+    {
+        for (const int tail : {52, 256}) {
+            const int m1 = ds41::paired_32k::kFullChunkTokens;
+            const int m2 = m1 + tail;
+            const int m_pair = m1 + m2;
+            const int pos0 = 98304;
+            const int prompt_len = pos0 + m_pair;
+
+            Cluster c(4, Cluster::Net::Sparknet, true);
+            c.head.max_paired_chunk1_ = ds41::paired_32k::kMaxChunk1Tokens;
+            for (auto& w : c.workers) w->max_paired_chunk1_ = ds41::paired_32k::kMaxChunk1Tokens;
+
+            Fwd f{};
+            f.slots.assign(static_cast<size_t>(m_pair), 2);
+            f.tokens.resize(static_cast<size_t>(m_pair));
+            f.positions.resize(static_cast<size_t>(m_pair));
+            for (int i = 0; i < m_pair; ++i) {
+                f.tokens[static_cast<size_t>(i)] = (i * 17 + 3) % 128000;
+                f.positions[static_cast<size_t>(i)] = pos0 + i;
+            }
+            f.sps.assign(static_cast<size_t>(m_pair), ds41::SampleParams{99ULL, 0.0f, 1.0f, 0});
+            f.extra_flags = 2u; // final pair (lm_head_last_row_only, skip_lm_head=0)
+            f.prompt_total_len = static_cast<uint32_t>(prompt_len);
+            f.pair = WirePaired32k{m1, m2};
+
+            CHECK(broadcast(c.head, f));
+            for (auto& w : c.workers) {
+                const Got g = poll_worker(*w, 1000);
+                CHECK(!w->poisoned_ && g.st == WorkerPollStatus::CmdForward);
+                CHECK(static_cast<int>(g.tokens.size()) == m_pair);
+                CHECK(g.tokens == f.tokens && g.positions == f.positions);
+                CHECK(g.pair.chunk0_tokens == m1 && g.pair.chunk1_tokens == m2);
+            }
+            // Worker with stock 16,384 cap MUST fail closed on an absorbed-tail frame.
+            {
+                Cluster c_tight(4, Cluster::Net::Sparknet, true);
+                c_tight.head.max_paired_chunk1_ = ds41::paired_32k::kMaxChunk1Tokens;
+                // Workers keep default max_paired_chunk1_ == 16384.
+                CHECK(broadcast(c_tight.head, f));
+                for (auto& w : c_tight.workers) {
+                    const Got g = poll_worker(*w, 1000);
+                    CHECK(w->poisoned_ && g.st == WorkerPollStatus::Error);
+                }
+            }
+            // Non-final absorbed-tail frame (skip_lm_head bit 4u set) MUST fail closed on workers.
+            {
+                Fwd bad = f;
+                bad.extra_flags = 4u;
+                bad.prompt_total_len = static_cast<uint32_t>(prompt_len + 16384);
+                Cluster c_bad(4, Cluster::Net::Sparknet, true);
+                c_bad.head.max_paired_chunk1_ = ds41::paired_32k::kMaxChunk1Tokens;
+                for (auto& w : c_bad.workers) w->max_paired_chunk1_ = ds41::paired_32k::kMaxChunk1Tokens;
+                CHECK(broadcast(c_bad.head, bad));
+                for (auto& w : c_bad.workers) {
+                    const Got g = poll_worker(*w, 1000);
+                    CHECK(w->poisoned_ && g.st == WorkerPollStatus::Error);
+                }
+            }
+            // Unaligned tail (r=1 -> 16385) and over-cap tail (r=260 -> 16644) MUST be rejected by broadcast_forward.
+            {
+                Fwd bad_unaligned = f;
+                bad_unaligned.slots.resize(static_cast<size_t>(m1 + m1 + 1), 2);
+                bad_unaligned.tokens.resize(static_cast<size_t>(m1 + m1 + 1), 1);
+                bad_unaligned.positions.resize(static_cast<size_t>(m1 + m1 + 1));
+                for (size_t i = 0; i < bad_unaligned.positions.size(); ++i) bad_unaligned.positions[i] = pos0 + int(i);
+                bad_unaligned.sps.resize(bad_unaligned.slots.size(), f.sps[0]);
+                bad_unaligned.prompt_total_len = static_cast<uint32_t>(pos0 + bad_unaligned.slots.size());
+                bad_unaligned.pair = WirePaired32k{m1, m1 + 1};
+                CHECK(!broadcast(c.head, bad_unaligned));
+            }
+        }
+        std::printf("[PASS] paired-32K tail absorption wire round-trip & fail-closed guards\n");
+    }
+    // Physical block-2 draft wire flag (kDraftFlagBodyBlk2) encoding & fail-closed K > 2 validation.
+    {
+        CHECK(wire_draft_body_blk_override(0u) == 0);
+        CHECK(wire_draft_body_blk_override(kDraftFlagBodyBlk2) == 2);
+        CHECK(wire_draft_body_blk_override(kDraftFlagWideStep | kDraftFlagSlotDepth) == 0);
+        CHECK(wire_draft_body_blk_override(kDraftFlagWideStep | kDraftFlagBodyBlk2) == 2);
+        // Without flag, all K in 0..8 pass the body-blk guard.
+        for (uint32_t K = 0u; K <= 8u; ++K) {
+            CHECK(wire_draft_body_blk_valid(K, K));
+        }
+        // With kDraftFlagBodyBlk2, only K in {1, 2} are legal; K=0 and K>=3 fail closed.
+        CHECK(!wire_draft_body_blk_valid(kDraftFlagBodyBlk2, 0u));
+        CHECK(wire_draft_body_blk_valid(kDraftFlagBodyBlk2 | 1u, 1u));
+        CHECK(wire_draft_body_blk_valid(kDraftFlagBodyBlk2 | 2u, 2u));
+        for (uint32_t K = 3u; K <= 8u; ++K) {
+            CHECK(!wire_draft_body_blk_valid(kDraftFlagBodyBlk2 | K, K));
+        }
+        std::printf("[PASS] physical block-2 draft wire flag & fail-closed K>2 guard\n");
     }
     std::printf("ALL prefill control tests PASSED\n");
     return 0;

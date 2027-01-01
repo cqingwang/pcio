@@ -27,7 +27,7 @@ class PrefixEdits(unittest.TestCase):
         self.assertEqual(result["prompt_tokens"], 24 * 54000)
 
     def test_phases(self):
-        with patch.object(bench, "batch", return_value=[sample(1)] * 4) as call:
+        with patch.object(bench, "batch", return_value=([sample(1)] * 4, None)) as call:
             result = bench.main(ARGS)
         self.assertEqual([result[p]["n"] for p in ("seed", "edit", "revisit")], [12, 24, 4])
         self.assertEqual([c.args[1:] for c in call.call_args_list],
@@ -39,14 +39,26 @@ class PrefixEdits(unittest.TestCase):
 
     def test_lane_control(self):
         def batch(_, group, turn):
-            return [dict(sample(i + 1), cached=0 if turn == 0 or i == 3 else 50000) for i in range(4)]
+            return [dict(sample(i + 1), cached=0 if turn == 0 or i == 3 else 50000) for i in range(4)], dict(exact=0, checkpoint=2, resume=1, miss=1)
 
         with patch.object(bench, "batch", side_effect=batch):
             result = bench.main(ARGS)
+        self.assertEqual(result["edit"]["prefix_outcomes"], dict(exact=0, checkpoint=12, resume=6, miss=6))
         self.assertNotIn("warning", result)
         self.assertEqual(result["edit"]["zero_reuse"], 6)
         self.assertEqual([r["zero_reuse"] for r in result["edit"]["lanes"]], [0, 0, 0, 6])
         self.assertEqual([r["median_s"] for r in result["edit"]["lanes"]], [1, 2, 3, 4])
+
+    def test_prefix_counters(self):
+        def snapshot(*values):
+            return {f'prefix_requests_total{{outcome="{k}"}}': v for k, v in zip(bench.OUTCOMES, values)}
+
+        self.assertIsNone(bench.prefix_delta({}, {}))
+        before = snapshot(1, 2, 3, 4)
+        self.assertEqual(bench.prefix_delta(before, snapshot(1, 4, 4, 5))["checkpoint"], 2)
+        for bad in ({}, snapshot(0, 7, 3, 4), snapshot(1, 7, 3, 4)):
+            with self.assertRaises(RuntimeError):
+                bench.prefix_delta(before, bad)
 
     def test_slot_guard(self):
         with patch.object(bench, "metrics", return_value={"slots_total": 3}):
@@ -64,7 +76,7 @@ class PrefixEdits(unittest.TestCase):
             with patch.object(bench, "metrics", side_effect=m), patch.object(bench, "stream", fake):
                 return bench.batch(ARGS, 0, 0)
 
-        self.assertEqual(len(check_batch()), 4)
+        self.assertEqual(len(check_batch()[0]), 4)
         with self.assertRaisesRegex(RuntimeError, "seed"):
             check_batch(cached=1)
         with self.assertRaisesRegex(RuntimeError, "answer"):

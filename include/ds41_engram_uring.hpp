@@ -20,6 +20,8 @@
 //     PS0 and eliminate 25 ms (~1.3 ms) and 120 ms (~10.4 ms) APST cliffs.
 // ============================================================================
 
+#include "ds41_sched_fifo_guard.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -275,10 +277,10 @@ inline void host_to_gpu_dma_fence() noexcept {
 }
 
 // Pin calling thread to a Cortex-X925 core (CPUs 5-9, 15-19 on GB10) and
-// optionally elevate to SCHED_FIFO prio 45 (gracefully ignores EPERM).
+// optionally elevate to SCHED_FIFO prio 45 when sched_rt_runtime_us == -1.
 inline bool pin_thread_x925(int target_cpu, int sched_fifo_prio = kDefaultX925SchedPrio) noexcept {
 #if defined(__linux__)
-    if (target_cpu < 0) return false;
+    if (target_cpu < 0 || target_cpu >= CPU_SETSIZE) return false;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(target_cpu, &cpuset);
@@ -286,9 +288,8 @@ inline bool pin_thread_x925(int target_cpu, int sched_fifo_prio = kDefaultX925Sc
         return false;
     }
     if (sched_fifo_prio > 0) {
-        struct sched_param sp{};
-        sp.sched_priority = sched_fifo_prio;
-        (void)::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+        (void)ds41::sched_guard::elevate_current_thread_sched_fifo_guarded(
+            "ds41_engram", target_cpu, sched_fifo_prio);
     }
     return true;
 #else

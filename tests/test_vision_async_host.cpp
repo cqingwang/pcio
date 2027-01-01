@@ -111,7 +111,7 @@ void test_startup_agreement() {
         assert(vj::fold_startup_agreement(base, false, q) == base); // off: the digest of a build without the feature
         assert(seen.insert(vj::fold_startup_agreement(base, true, q)).second);
     }
-    static_assert(ds41::kStartupProtocolRev == 30ULL, "sliced vision sends nothing new between ranks");
+    static_assert(ds41::kStartupProtocolRev == 31ULL, "sliced vision sends nothing new between ranks");
 
     for (const int world : {3, 4}) {
         std::vector<ds41::StartupAgreement> ranks(static_cast<size_t>(world));
@@ -479,6 +479,24 @@ void test_waiting_prefixes_stay() {
     // Nothing is dropped in vain when the prefix that stays is what is missing.
     setup(3);
     assert(room(w, now, 1000u) == MakeRoom::kShort && parked.parked_count() == 3u);
+    // Opt-in Engram trim fallback after kShort rescues a small deficit without dropping protected waiting prefixes.
+    {
+        setup(1); // Only slot 0 is parked, and it is protected by w.
+        bool trimmed = false;
+        free = 900u;
+        const MakeRoom r0 = room(w, now, 1000u);
+        assert(r0 == MakeRoom::kShort && parked.parked_count() == 1u && parked.is_parked(0));
+        const MakeRoom r1 = ds41::kv_vmm::try_engram_trim_fallback(
+            1000u, [&](uint64_t& m) { m = free; return true; },
+            [&](size_t gap_bytes) {
+                if (trimmed || gap_bytes > (132ULL << 20)) return false;
+                trimmed = true;
+                free += 132u;
+                return true;
+            });
+        assert(r1 == MakeRoom::kEnough && trimmed && free == 1032u && parked.parked_count() == 1u && parked.is_parked(0));
+        setup(3);
+    }
     // The last submit of A, or ten minutes without one, and its prefix is like any other.
     assert(room(w, now + vj::WaitingPrefixes::kLongest, 1000u) == MakeRoom::kEnough && parked.parked_count() == 0u);
     setup(3);
@@ -514,6 +532,95 @@ void test_waiting_prefixes_stay() {
             victim[waits] = m.select_lru_evict_slot(1);
         }
         assert(victim[0] == (on ? 2 : 9) && victim[1] == 9);
+    }
+    // With post-KV fallback (extra_reclaimable_mib = 264 MiB), waiting prefixes stay untouched:
+    // (1) deficit=260, KV=250 (150 unprotected + 100 waiting), Engram=264 -> 0 evicted, waiting prefix kept!
+    {
+        vj::WaitingPrefixes w;
+        const auto t0 = vj::Clock::now();
+        w.put(/*request=*/1u, /*slot=*/1, /*needed=*/false, t0);
+        uint64_t avail = 4527u;
+        bool unprot_alive = true, wait_alive = true;
+        auto reclaim = [&](const std::vector<int32_t>& keep) -> uint64_t {
+            uint64_t r = unprot_alive ? 150u : 0u;
+            if (wait_alive && std::find(keep.begin(), keep.end(), 1) == keep.end()) r += 100u;
+            return r;
+        };
+        auto evict = [&](const std::vector<int32_t>& keep) -> int {
+            if (unprot_alive) { unprot_alive = false; avail += 150u; return 1; }
+            if (wait_alive && std::find(keep.begin(), keep.end(), 1) == keep.end()) {
+                wait_alive = false; avail += 100u; return 1;
+            }
+            return 0;
+        };
+        const auto r = vj::make_room_beside(
+            w, t0, /*need=*/4787u, /*spare=*/100u, reclaim,
+            [&](uint64_t& m) { m = avail; return true; },
+            [&] { return true; }, evict, /*extra_reclaimable_mib=*/264u);
+        assert(r == ds41::kv_vmm::MakeRoom::kShort && unprot_alive && wait_alive && avail == 4527u);
+    }
+    // (2) deficit=380, KV=250 (150 unprotected + 100 waiting), Engram=264 -> evicts ONLY unprotected 150 MiB,
+    //     stops before pass 2 so waiting prefix stays parked while Engram covers remaining 230 MiB!
+    {
+        vj::WaitingPrefixes w;
+        const auto t0 = vj::Clock::now();
+        w.put(/*request=*/1u, /*slot=*/1, /*needed=*/false, t0);
+        uint64_t avail = 4407u;
+        bool unprot_alive = true, wait_alive = true;
+        auto reclaim = [&](const std::vector<int32_t>& keep) -> uint64_t {
+            uint64_t r = unprot_alive ? 150u : 0u;
+            if (wait_alive && std::find(keep.begin(), keep.end(), 1) == keep.end()) r += 100u;
+            return r;
+        };
+        auto evict = [&](const std::vector<int32_t>& keep) -> int {
+            if (unprot_alive) { unprot_alive = false; avail += 150u; return 1; }
+            if (wait_alive && std::find(keep.begin(), keep.end(), 1) == keep.end()) {
+                wait_alive = false; avail += 100u; return 1;
+            }
+            return 0;
+        };
+        const auto r = vj::make_room_beside(
+            w, t0, /*need=*/4787u, /*spare=*/100u, reclaim,
+            [&](uint64_t& m) { m = avail; return true; },
+            [&] { return true; }, evict, /*extra_reclaimable_mib=*/264u);
+        assert(r == ds41::kv_vmm::MakeRoom::kShort && !unprot_alive && wait_alive && avail == 4557u);
+        assert(avail + 264u >= 4787u);
+    }
+    // (3) Declining Engram trim (e.g. kBusy): retrying make_room_beside with extra=0 falls back to
+    //     KV-only pass 2 and still admits for both start_avail=4527 and start_avail=4407 (150 unprot + 300 waiting).
+    for (uint64_t start_avail : {4527u, 4407u}) {
+        vj::WaitingPrefixes w;
+        const auto t0 = vj::Clock::now();
+        w.put(/*request=*/1u, /*slot=*/1, /*needed=*/false, t0);
+        uint64_t avail = start_avail;
+        bool unprot_alive = true, wait_alive = true;
+        auto run_kv = [&](uint64_t extra_mib) {
+            auto reclaim = [&](const std::vector<int32_t>& keep) -> uint64_t {
+                uint64_t r = unprot_alive ? 150u : 0u;
+                if (wait_alive && std::find(keep.begin(), keep.end(), 1) == keep.end()) r += 300u;
+                return r;
+            };
+            auto evict = [&](const std::vector<int32_t>& keep) -> int {
+                if (unprot_alive) { unprot_alive = false; avail += 150u; return 1; }
+                if (wait_alive && std::find(keep.begin(), keep.end(), 1) == keep.end()) {
+                    wait_alive = false; avail += 300u; return 1;
+                }
+                return 0;
+            };
+            return vj::make_room_beside(
+                w, t0, /*need=*/4787u, /*spare=*/100u, reclaim,
+                [&](uint64_t& m) { m = avail; return true; },
+                [&] { return true; }, evict, extra_mib);
+        };
+        auto r = run_kv(/*extra_mib=*/264u);
+        assert(r == ds41::kv_vmm::MakeRoom::kShort);
+        // Simulate declining trim (kBusy -> returns kShort without freeing RAM).
+        const auto tr = ds41::kv_vmm::try_engram_trim_fallback(
+            4787u, [&](uint64_t& m) { m = avail; return true; }, [](size_t) { return false; });
+        assert(tr == ds41::kv_vmm::MakeRoom::kShort);
+        // Retry KV-only with extra=0 -> admits via pass 2!
+        r = run_kv(/*extra_mib=*/0u);
+        assert(r == ds41::kv_vmm::MakeRoom::kEnough && avail >= 4787u);
     }
     std::printf("[PASS] the prefixes of waiting requests stay parked\n");
 }
@@ -1044,7 +1151,7 @@ void test_engine_order() {
                    "engine->parked_mgr.expect_use(prefix_slot);", "};"});
     assert(api.find("vision_waiting_prefixes.put(") == api.rfind("vision_waiting_prefixes.put("));
     // Both defaults follow the number of Sparks.
-    in_order(api, {"ds41::vision_job::effective(", ".picture_defaults,", "eng->vision_enabled, eng->vision_tp_enabled, eng->vision_dp_enabled);", ".picture_defaults) {",
+    in_order(api, {"ds41::vision_job::effective(", ".picture_defaults,", "eng->vision_enabled, eng->vision_tp_enabled, vis_dp_exclusive);", ".picture_defaults) {",
                    "eng->vision_row_limit_bytes = ds41::vision::vision_row_limit("});
     // Parked prompts make room for an image on any number of ranks.
     // What a refused image needed belongs to its request attempt: concurrent or later requests cannot clobber it.
@@ -1064,8 +1171,8 @@ void test_engine_order() {
                    "if (out_vision_refused_need_mib) *out_vision_refused_need_mib = floor_mib + need_mib;", put,
                    "return DS41_ERR_OOM_FLOOR;", "return admitted();"});
     in_order(api, {"submit_images_make_room(", "uint64_t refused_need_mib = 0u;", "refused_need_mib = 0u;",
-                   "&refused_need_mib);", "engine->vision_waiting_prefixes.drop(params->request_id);", "std::exchange(refused_need_mib, 0u);",
-                   "make_room_for_vision_locked(engine, need_mib, own_tokens);", "no_longer_waiting();", "ds41_status_t st = submit();", "round < 2;", "st = make_room(round == 0 ? 0u : prompt_len +", "st = submit();", "if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();"});
+                   "&refused_need_mib, &refused_remote_rank1);", "engine->vision_waiting_prefixes.drop(params->request_id);", "std::exchange(refused_need_mib, 0u);",
+                   "make_room_for_vision_locked(engine, need_mib, own_tokens, allow_local_trim);", "no_longer_waiting();", "ds41_status_t st = submit();", "round < 2;", "st = make_room(round == 0 ? 0u : ds41::kv_vmm::vmm_physical_target_end(", "st = submit();", "if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();"});
     in_order(api, {"ds41_status_t ds41_engine_vision_begin(", "vision_encoder_need_mib(engine, vgrid)", "engine->vision_jobs.begin(", "*out_job, encoder_mib,",
                    "room = make_room_for_vision_locked(engine, need_mib, 0u);", "MakeRoom::kFatal) return ds41::vision_job::MemoryView{};",
                    "MakeRoom::kFatal", "abort_cluster_fatal_locked(engine)", "return DS41_ERR_INTERNAL;"});

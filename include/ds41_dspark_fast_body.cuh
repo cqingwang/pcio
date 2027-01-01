@@ -11,7 +11,7 @@
 //             with Attention/MoE GEMMs, 100% hidden behind RoCE wire latency!).
 //           * Fuses `Ring Reduce4 (1-hop FP32)` / `Ring Unpack (2-round BF16-AG)`
 //             directly with `dspark_mhc_post_update_norm_quant_256t` across ALL
-//             `M_d = 1..128`, preserving Layer-0 `DEDUP_IN` (`B+1 -> B*blk`) and
+//             `M_d = 1..192` (`kMaxVerifyRows`), preserving Layer-0 `DEDUP_IN` (`B+1 -> B*blk`) and
 //             Layer-2 `WRITE_X_PRE` (`d_o_local_` confidence tap) with 0 ULP diffs!
 //   17F.2 — Prologue `commit_dspark_window_from_batch` + Coalesced Metadata H2D:
 //           * Defers step-t `commit_dspark_window_from_batch` into a bucketed
@@ -70,7 +70,7 @@ namespace ds41::dspark_p17f {
 
 inline constexpr int kMaxMetaBatch   = ds41::kMaxActiveRequests;
 inline constexpr int kMaxMetaDraftM  = ds41::kDsparkRouterRows;
-inline constexpr int kMaxMhcRingRows = 128;
+inline constexpr int kMaxMhcRingRows = ds41::kMaxVerifyRows;
 static_assert(kMaxMetaDraftM == 256 && kMaxMetaBatch + 1 <= 256);
 inline constexpr int kMaxMetaCommit  = 128;             // kSwaWindow = 128
 
@@ -193,22 +193,6 @@ inline void rotate_kv_pair(T* row, int lane, float s, float c) {
     row[p0] = T(x0 * c - x1 * s);
     row[p1] = T(x0 * s + x1 * c);
 }
-
-// A captured rollout keeps only the address of this device descriptor.
-// The uncaptured verification publisher selects a fresh mapped slot on every replay.
-struct DraftPublication {
-    gumbel_top8::DsparkTop8Out* proposals;
-    uint64_t* drafted_steps;
-    uint64_t sequence;
-
-#ifdef __CUDACC__
-    __device__ __forceinline__ void publish(int j, const gumbel_top8::DsparkTop8Out& o) const {
-        proposals[j] = o;
-        const uint64_t word = (sequence << 4) | uint64_t(j + 1);
-        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(drafted_steps), "l"(word) : "memory");
-    }
-#endif
-};
 
 #ifdef __CUDACC__
 
@@ -461,7 +445,7 @@ __global__ void dspark_kv_norm_rope_qdq_scatter_pred_kernel(
 
 // ============================================================================
 // 3. Fused Ring-Reduce4 / Ring-Unpack-BF16AG + DSpark mHC Epilogue
-//    Supports ALL M = 1..128, Layer-0 DEDUP_IN, WRITE_FP8, and WRITE_X_PRE!
+//    Supports ALL M = 1..192 (`kMaxVerifyRows`), Layer-0 DEDUP_IN, WRITE_FP8, and WRITE_X_PRE!
 //    100% 0-ULP bit-exact with `ring_allreduce_f32 + dspark_mhc_post_update_norm_quant_256t`!
 // ============================================================================
 
@@ -2171,12 +2155,10 @@ void dspark_asym_lse_final_pack_p17f_kernel(
 
 __device__ __forceinline__ void publish_top8_step(
     const gumbel_top8::DsparkTop8Out& o, int j, int bc, int bi, int continuation_row,
-    engram_dpf::DsparkStreamMailbox* mb, const DraftPublication* queued
+    engram_dpf::DsparkStreamMailbox* mb
 ) {
     if (bi != 0 || (bc != 1 && continuation_row < 0)) return;
-    if (queued) {
-        queued->publish(j, o);
-    } else if (mb) {
+    if (mb) {
         mb->tokens[j] = o.primary_id;
         mb->alt_tokens[j] = o.fork_alt_id;
         mb->alt2_tokens[j] = o.fork2_alt_id;
@@ -2207,7 +2189,6 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     int pack_offset,
     ds41::engram_dpf::DsparkStreamMailbox* __restrict__ stream_mb = nullptr,
     const uint16_t* b2_weights = nullptr, const float* b2_ctx = nullptr, int b2_stride = 0,
-    const DraftPublication* queued = nullptr,
     int continuation_row = -1
 ) {
     const int bi = static_cast<int>(blockIdx.x);
@@ -2217,7 +2198,6 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
     if (continuation_row >= 0 && bi == 1) {
         pack_offset = continuation_row - bi;
         stream_mb = nullptr;
-        queued = nullptr;
     }
     const int lane = static_cast<int>(threadIdx.x);
 
@@ -2687,7 +2667,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             if (out_prev_toks != nullptr) {
                 out_prev_toks[bi] = -1;
             }
-            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
+            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb);
         }
         return;
     }
@@ -2808,7 +2788,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             if (out_prev_toks != nullptr) {
                 out_prev_toks[bi] = o.primary_id;
             }
-            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
+            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb);
         }
         return;
     }
@@ -2913,7 +2893,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             if (out_prev_toks != nullptr) {
                 out_prev_toks[bi] = o.primary_id;
             }
-            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
+            publish_top8_step(o, j, bc, bi, continuation_row, stream_mb);
         }
         return;
     }
@@ -3204,7 +3184,7 @@ void dspark_reduce_asym_top16_lse_pack_p17f_kernel(
             out_prev_toks[bi] = o.primary_id;
         }
         // Fused C1 mailbox publish (eliminates 5 separate launches/step when bc == 1!)
-        publish_top8_step(o, j, bc, bi, continuation_row, stream_mb, queued);
+        publish_top8_step(o, j, bc, bi, continuation_row, stream_mb);
     }
 }
 

@@ -1,11 +1,14 @@
 #include "ds41_vmm_loader.hpp"
 #include "ds41_gb10_display_carveout.hpp"
+#include "ds41_host_pretouch.hpp"
 #include "ds41_sha256.hpp"
 #include "ds41_vision_nvme_offload.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -147,7 +150,8 @@ double elapsed(Clock::time_point t) {
     return std::chrono::duration<double>(Clock::now() - t).count();
 }
 
-// Only pread runs ahead. Join before using its half, and on every exit before the buffer or fd goes away.
+// Only pread runs ahead on a single persistent worker thread. Wait before using its half,
+// and join on every exit before the buffer or fd goes away.
 struct PackWindows {
     int fd;
     uint64_t base;
@@ -156,15 +160,32 @@ struct PackWindows {
     size_t width;
     bool ahead;
     PackLoadTimes* times;
-    std::thread reader;
-    bool ok = false, serial = false;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread worker;
+    size_t req_off = 0u;
+    bool has_job = false;
+    bool done = false;
+    bool stop = false;
+    bool in_flight = false;
+    bool ok = false;
+    bool serial = false;
 
     PackWindows(int f, uint64_t start, size_t n, void* p, size_t capacity, bool enable, PackLoadTimes* t)
         : fd(f), base(start), bytes(n), buf(static_cast<uint8_t*>(p)), width(capacity),
           ahead(enable && n > capacity), times(t) {
         if (ahead) width /= 2;
     }
-    ~PackWindows() { if (reader.joinable()) reader.join(); }
+    ~PackWindows() {
+        if (worker.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv.notify_one();
+            worker.join();
+        }
+    }
 
     uint8_t* buffer(size_t off) const {
         return ahead && (off / width) % 2 ? buf + width : buf;
@@ -174,26 +195,64 @@ struct PackWindows {
         const size_t n = std::min(width, bytes - off);
         for (size_t got = 0; got < n;) {
             const ssize_t r = ::pread(fd, buffer(off) + got, n - got, static_cast<off_t>(base + off + got));
-            if (r <= 0) return false;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
             got += static_cast<size_t>(r);
         }
         if (times) times->read += elapsed(start);
         return true;
     }
+    void worker_loop() {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            cv.wait(lk, [this] { return stop || has_job; });
+            if (stop && !has_job) break;
+            const size_t off = req_off;
+            has_job = false;
+            lk.unlock();
+            const bool res = read(off);
+            lk.lock();
+            ok = res;
+            done = true;
+            cv.notify_one();
+        }
+    }
+    bool ensure_worker() {
+        if (worker.joinable()) return true;
+        try {
+            worker = std::thread([this] { worker_loop(); });
+            return true;
+        } catch (...) {
+            serial = true;
+            if (times) ++times->fallback;
+            return false;
+        }
+    }
     bool get(size_t off, bool needed = true, bool next_needed = true) {
         const auto start = times ? Clock::now() : Clock::time_point{};
-        if (reader.joinable()) {
-            reader.join();
-            if (!ok) return false;
+        if (in_flight) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [this] { return done; });
+            const bool res = ok;
+            in_flight = false;
+            lk.unlock();
+            if (!res) return false;
         } else if (needed && !read(off)) return false;
         if (times) times->wait += elapsed(start);
         if (ahead && !serial && next_needed && bytes - off > width) {
-            try {
-                reader = std::thread([this, off] { ok = read(off + width); });
+            if (ensure_worker()) {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    req_off = off + width;
+                    has_job = true;
+                    done = false;
+                    in_flight = true;
+                }
+                cv.notify_one();
                 if (times) ++times->ahead;
-            } catch (...) {
-                serial = true;
-                if (times) ++times->fallback;
             }
         }
         return true;
@@ -618,6 +677,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     size_t to_read = std::min(windows.width, tmp_payload - off);
                     if (!windows.get(off)) return false;
                     auto* bptr = windows.buffer(off);
+                    ds41::pretouch_host_pages(bptr, to_read);
                     if (cudaMemcpy(static_cast<uint8_t*>(dev_ptr) + off, bptr, to_read, cudaMemcpyHostToDevice) != cudaSuccess) {
                         return false;
                     }
@@ -963,10 +1023,14 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     }
                     return false;
                 };
+                const bool need_cur = needed(win_lo, win_hi);
                 const bool next = windows.ahead && win_hi < tmp_payload &&
                     needed(win_hi, win_hi + std::min<uint64_t>(windows.width, tmp_payload - win_hi));
-                if (!windows.get(off, needed(win_lo, win_hi), next)) return false;
+                if (!windows.get(off, need_cur, next)) return false;
                 auto* bptr = windows.buffer(off);
+#if defined(DS41_CUDA_MALLOC_SLAB)
+                if (use_cuda_slab && need_cur) ds41::pretouch_host_pages(bptr, to_read);
+#endif
 
                 // 1) Continue spanning tensors from previous windows
                 std::vector<PartialTensor> next_partials;

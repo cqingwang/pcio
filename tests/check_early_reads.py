@@ -132,7 +132,10 @@ NOT_CHECKED = {
 }
 # (copies of listed kernels without a wait, early loads whose address leads to no parameter) of the last release.
 # Copies without a wait are built on purpose. More of them can mean that a copy has lost its wait: look.
-LAST_RELEASE = {"13.5": (761, 1787), "13.0": (761, 1813)}  # v0.20.4
+# v0.22.0: unfollowed early loads grew solely in POLLED rt_moe_decode_w2_lpt_redasync_kernel (1015 -> 1593 on 13.5,
+# +570 on 13.0) from decode_row_scales_24_fast reading immutable W2 weight scale descriptors via computed pointer;
+# all awaited act_fp8/act_scale reads in that kernel stay inline-asm .STRONG/.NA (0 early reads).
+LAST_RELEASE = {"13.5": (761, 2365), "13.0": (761, 2383)}  # v0.22.0
 # Copies without a wait that are newer than LAST_RELEASE and were read one by one: a part of their symbol and how many
 # there are. They do not count as grown, one more does. The next release puts them into LAST_RELEASE.
 REVIEWED = {
@@ -144,6 +147,13 @@ REVIEWED = {
     # Non-overlapped 128-slot twin of the existing 64-slot copy (used only when DS41_MAX_SLOTS > 64 without PDL).
     # The overlapped <true, 128> copy keeps its PDL wait and passes early-read checking.
     "rt_lm_head_pack_arg_cands_kernel": ("ILb0ELi128E", 1),
+    # Non-overlapped M-first wide wq_b copies (M > 32, my >= 2, USE_PDL=false, M_FIRST=true in ds41_decode_fused.cuh,
+    # instantiated in both engine and tp4_runtime TUs). Launched only with a plain <<<dim3(my, N/16, 1), 256, 0, stream>>>
+    # launch (never programmatic stream serialization / PDL), so its predecessor has always completed before reading A_fp8/A_scale.
+    "rt_linear_mxfp8_tc_decode_p12_kernel": ("ILb1ELi4ELi2ELi8ELi2ELi1ELi512ELb0ELi64ELNS0_9DenseLoadE0ELb1EE", 2),
+    # Non-overlapped M16=true twin of router_shared_ldg256<PDL=false, M16=true> (m > 8, instantiated in both TUs).
+    # Launched only through launch_pdl_kernel<false>; the overlapped <true, true> copies keep ACQBULK and pass 0 early reads.
+    "router_shared_ldg256": ("ILb0ELb1EE", 2),
 }
 # These wait at the first use, behind an "already waited" flag. The way around the wait is not followed.
 WAIT_ONCE = {

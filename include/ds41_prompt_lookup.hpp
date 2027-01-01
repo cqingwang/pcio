@@ -57,13 +57,21 @@ struct PromptLookup {
     uint32_t previous[W];
     uint32_t head[H];
     uint32_t end;
+    uint32_t phase_boundary_;
 
     PromptLookup() noexcept { reset(); }
 
     void reset() noexcept {
         end = 0u;
+        phase_boundary_ = 0u;
         std::memset(head, 0xFF, sizeof(head)); // fills every uint32_t with kInvalidPos
     }
+
+    // Mark the end of an external/prior-phase source region (prompt end, and again immediately
+    // after `</think>` in the answer) so multi-slot wide copy can distinguish prompt->answer and
+    // `<think>`->answer copies from same-phase cyclic self-copy loops.
+    void mark_phase_boundary() noexcept { phase_boundary_ = end; }
+    uint32_t phase_boundary() const noexcept { return phase_boundary_; }
 
     static inline uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
         const uint64_t x = (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) |
@@ -338,17 +346,23 @@ struct PromptLookup {
         return out;
     }
 
-    // Copy up to `cap` exact committed continuation tokens (supports K > 8 across ring wrap).
-    // Returns number of tokens written to `out_tokens`.
-    int propose_long(int32_t* out_tokens, int cap, int& out_match_len, uint32_t* out_distance = nullptr) const noexcept {
+    // Copy up to `cap` exact committed continuation tokens when the best (longest/newest) match
+    // lies strictly before `max_cand_exclusive` (kInvalidPos = unrestricted), clamping continuation
+    // at `max_cand_exclusive`. Rejects same-phase cyclic self-copy without falling back to stale
+    // prompt snippets, while preserving prompt->answer and `<think>`->answer long copies.
+    int propose_long_before(int32_t* out_tokens, int cap, int& out_match_len,
+                            uint32_t max_cand_exclusive, uint32_t* out_distance = nullptr) const noexcept {
         out_match_len = 0;
         if (out_distance) *out_distance = 0u;
         if (!out_tokens || cap <= 0) return 0;
         const SpanMatch sp = find_span();
         if (!sp.found()) return 0;
+        const uint32_t cap_end = std::min<uint32_t>(end, max_cand_exclusive);
+        if (sp.match_end >= cap_end || sp.match_end + 1u >= cap_end) return 0;
         const uint32_t cont_start = sp.match_end + 1u;
+        const uint32_t capped_avail = cap_end - cont_start;
         // Clamp to ring window so a stale span cannot wrap past live committed tokens.
-        const uint32_t max_safe = std::min<uint32_t>(sp.avail, W);
+        const uint32_t max_safe = std::min<uint32_t>(capped_avail, W);
         const uint32_t take = std::min<uint32_t>(static_cast<uint32_t>(cap), max_safe);
         const uint32_t first_off = cont_start & kMask;
         const uint32_t first_len = std::min<uint32_t>(take, W - first_off);
@@ -359,6 +373,12 @@ struct PromptLookup {
         out_match_len = static_cast<int>(sp.match_len);
         if (out_distance) *out_distance = sp.distance;
         return static_cast<int>(take);
+    }
+
+    // Copy up to `cap` exact committed continuation tokens (supports K > 8 across ring wrap).
+    // Returns number of tokens written to `out_tokens`.
+    int propose_long(int32_t* out_tokens, int cap, int& out_match_len, uint32_t* out_distance = nullptr) const noexcept {
+        return propose_long_before(out_tokens, cap, out_match_len, kInvalidPos, out_distance);
     }
 };
 

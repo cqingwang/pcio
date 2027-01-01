@@ -20,6 +20,9 @@ const SPREAD_US: u64 = 1_000_000;
 const MIN_INTERVAL_US: u64 = 5_000;
 /// Safety valve, far above any reserve a prefill can build.
 const MAX_HELD: usize = 256;
+/// Bound on unpaced raw tokens before the first visible SSE event (reasoning, text, or tool start),
+/// so indefinitely invisible output cannot defeat pacing.
+const MAX_UNPACED_FIRST_EVENT_TOKENS: u32 = 32;
 /// Non-streaming requests show no cadence; they keep about one decode step per prefill chunk.
 const HIDDEN_GAP_US: u64 = 1_100_000;
 
@@ -29,18 +32,29 @@ pub struct Hub {
     enabled: bool,
     gap_us: u64,
     min_rows: usize,
+    /// Precomputed cumulative drain time `sum_{n=1..=h} interval_us(n)` for O(1) `deadline_us`.
+    drain_us: [u64; MAX_HELD + 1],
     /// Admitted long prompts that have not produced a token yet.
     waiting: AtomicU32,
 }
 
 impl Hub {
     pub fn new(enabled: bool, gap_ms: u64, min_rows: usize) -> Arc<Self> {
+        let gap_us = gap_ms.clamp(60, 5_000) * 1_000;
+        let max_interval = gap_us / 10 * 9;
+        let mut drain_us = [0u64; MAX_HELD + 1];
+        let mut acc = 0u64;
+        for (n, slot) in drain_us.iter_mut().enumerate().skip(1) {
+            acc += (SPREAD_US / n as u64).clamp(MIN_INTERVAL_US, max_interval);
+            *slot = acc;
+        }
         Arc::new(Self {
             // Never hand out 0: it means "nothing released yet".
             epoch: Instant::now() - Duration::from_micros(1),
             enabled,
-            gap_us: gap_ms.clamp(60, 5_000) * 1_000,
+            gap_us,
             min_rows,
+            drain_us,
             waiting: AtomicU32::new(0),
         })
     }
@@ -182,6 +196,10 @@ pub struct Reserve {
     held: AtomicU32,
     last_release_us: AtomicU64,
     streaming: AtomicBool,
+    /// True for a streaming request until its first visible SSE event is emitted (or
+    /// `MAX_UNPACED_FIRST_EVENT_TOKENS` raw tokens have been released). Keeps leading invisible
+    /// tokens (`\n`, partial UTF-8, DSML tool headers) from incurring inter-token pacing sleeps.
+    awaiting_first_event: AtomicBool,
     /// Batches in the queue between the driver and the handler.
     unread: AtomicUsize,
 }
@@ -189,7 +207,11 @@ pub struct Reserve {
 impl Reserve {
     #[cfg(test)]
     pub fn of_stream() -> Arc<Self> {
-        Arc::new(Self { streaming: AtomicBool::new(true), ..Default::default() })
+        Arc::new(Self {
+            streaming: AtomicBool::new(true),
+            awaiting_first_event: AtomicBool::new(true),
+            ..Default::default()
+        })
     }
 
     pub fn sent(&self) {
@@ -213,15 +235,16 @@ impl Reserve {
         if !self.streaming.load(Ordering::Acquire) {
             return last_commit_us + HIDDEN_GAP_US;
         }
+        if self.awaiting_first_event.load(Ordering::Acquire) {
+            // Conservative during the unpaced first-event window: held tokens may flush at once.
+            return last_commit_us + hub.gap_us;
+        }
         let held = self.held.load(Ordering::Acquire).min(MAX_HELD as u32);
-        let mut t = match self.last_release_us.load(Ordering::Acquire) {
+        let t = match self.last_release_us.load(Ordering::Acquire) {
             0 => last_commit_us,
             t => t,
         };
-        for n in 1..=held {
-            t += hub.interval_us(n);
-        }
-        t + hub.gap_us
+        t + hub.drain_us[held as usize] + hub.gap_us
     }
 }
 
@@ -300,16 +323,25 @@ pub struct Pacer {
     fifo: VecDeque<ffi::Ds41StepToken>,
     /// Error or disconnect seen behind tokens that are still held.
     end: Option<i32>,
+    /// Count of raw tokens released while `awaiting_first_event` was true.
+    unpaced_first_event_tokens: u32,
 }
 
 impl Pacer {
     pub fn new(hub: Arc<Hub>, reserve: Arc<Reserve>) -> Self {
-        Self { hub, reserve, fifo: VecDeque::new(), end: None }
+        Self { hub, reserve, fifo: VecDeque::new(), end: None, unpaced_first_event_tokens: 0 }
     }
 
     /// The handler streams to its client.
     pub fn set_streaming(&self) {
+        self.reserve.awaiting_first_event.store(true, Ordering::Release);
         self.reserve.streaming.store(true, Ordering::Release);
+    }
+
+    /// Idempotent: clears the unpaced first-event window once the first visible SSE delta
+    /// (reasoning, content, or tool call start) has been written to the client.
+    pub fn mark_first_event_emitted(&self) {
+        self.reserve.awaiting_first_event.store(false, Ordering::Release);
     }
 
     fn released(&self, n: usize) {
@@ -379,12 +411,28 @@ impl Pacer {
             if last.is_finished != 0 || self.end.is_some() || !self.hub.active() || n > MAX_HELD {
                 return Ok(Ok(self.release(n)));
             }
+            let awaiting_first = self.reserve.awaiting_first_event.load(Ordering::Acquire);
+            let unpaced_first =
+                awaiting_first && self.unpaced_first_event_tokens < MAX_UNPACED_FIRST_EVENT_TOKENS;
+            if awaiting_first && !unpaced_first {
+                self.reserve.awaiting_first_event.store(false, Ordering::Release);
+            }
             let now = self.hub.now_us();
-            let due = match self.reserve.last_release_us.load(Ordering::Acquire) {
-                0 => now,
-                t => t + self.hub.interval_us(n as u32),
+            let due = if unpaced_first {
+                now
+            } else {
+                match self.reserve.last_release_us.load(Ordering::Acquire) {
+                    0 => now,
+                    t => t + self.hub.interval_us(n as u32),
+                }
             };
             if now >= due {
+                if unpaced_first {
+                    self.unpaced_first_event_tokens += 1;
+                    if self.unpaced_first_event_tokens >= MAX_UNPACED_FIRST_EVENT_TOKENS {
+                        self.reserve.awaiting_first_event.store(false, Ordering::Release);
+                    }
+                }
                 return Ok(Ok(self.release(1)));
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -470,6 +518,7 @@ mod tests {
         let mut r = rig(true, true);
         r.send(&(0..6).map(|i| tok(i, 0, 0)).collect::<Vec<_>>());
         assert_eq!(r.next(), [0], "the first token is never delayed");
+        r.pacer.mark_first_event_emitted();
         let (mut gaps, mut last) = (vec![], r.last_release_us());
         for i in 1..6 {
             assert_eq!(r.next(), [i]);
@@ -486,6 +535,7 @@ mod tests {
         assert_eq!(r.ledger.slack_us(), None, "nobody decodes yet");
         r.send(&[tok(0, 0, 0)]);
         r.next();
+        r.pacer.mark_first_event_emitted();
         assert_eq!(r.deadline_after_release_us(), 100_000);
         assert!(r.ledger.slack_us().unwrap() <= 100_000);
         r.send(&(1..5).map(|i| tok(i, 0, 0)).collect::<Vec<_>>());
@@ -587,6 +637,7 @@ mod tests {
         let mut r = rig(true, true);
         r.send(&[tok(0, 0, 0), tok(1, 0, 0)]);
         assert_eq!(r.next(), [0]);
+        r.pacer.mark_first_event_emitted();
         let t0 = Instant::now();
         r.pacer.reserve.last_release_us.store(r.hub.now_us() + 60_000_000, Ordering::Release); // the next one is due in a minute
         assert!(matches!(
@@ -658,6 +709,167 @@ mod tests {
                 _ => None,
             });
             assert!(!enabled, "non-UTF-8 DS41_PREFILL_SLICE fails closed like C++ getenv");
+        }
+    }
+
+    #[test]
+    fn first_visible_reasoning_and_tool_start_emit_immediately_under_pressure() {
+        use crate::dsml_parser::{MarkedText, StreamEvent, StreamingDsmlSseState};
+
+        let run_case = |long_waiting: bool, thinking: bool, tools: bool, pieces: &[(&str, bool)]| {
+            let hub = Hub::new(true, 250, 2048);
+            let mut ledger = Ledger::new(Arc::clone(&hub));
+            let reserve = Arc::new(Reserve::default());
+            ledger.admitted(1, Arc::clone(&reserve), 10);
+            if long_waiting {
+                ledger.admitted(2, Arc::new(Reserve::default()), 50_000);
+            }
+            let (tx, rx) = crate::StepSender::new(Arc::clone(&reserve), 64);
+            let mut pacer = Pacer::new(Arc::clone(&hub), Arc::clone(&reserve));
+            pacer.set_streaming();
+
+            // Prequeue one ready batch per piece, matching committed() before each send.
+            for (idx, _) in pieces.iter().enumerate() {
+                ledger.committed(1, 1);
+                tx.send_last(StepBatch::from_slice(&[tok(idx as i32, 0, 0)]));
+            }
+
+            // Conservative slack during awaiting_first_event: never over-reports pacing reserve.
+            if long_waiting {
+                let s = ledger.slack_us().unwrap();
+                assert!(s <= 250_000, "conservative slack must stay <= gap_us (250 ms), got {s}");
+            }
+
+            let mut parser = StreamingDsmlSseState::new(thinking, tools);
+            let mut all_events: Vec<StreamEvent> = Vec::new();
+            let mut step_events: Vec<StreamEvent> = Vec::new();
+            let mut first_event_elapsed: Option<Duration> = None;
+            let t0 = Instant::now();
+            let mut received = 0usize;
+            while received < pieces.len() {
+                let batch = pacer.recv_timeout(&rx, Duration::from_secs(5)).unwrap().unwrap();
+                for t in batch.iter() {
+                    let (text, is_ctrl) = pieces[t.token_id as usize];
+                    let mut mt = MarkedText::with_capacity(text.len());
+                    let (s, marks) = mt.parts_mut();
+                    if is_ctrl {
+                        marks.push(s.len());
+                    }
+                    s.push_str(text);
+                    step_events.clear();
+                    parser.push(&mt, false, &crate::format_non_string_param_json, &mut step_events);
+                    let emitted_visible = step_events.iter().any(|ev| match ev {
+                        StreamEvent::ReasoningDelta(d) | StreamEvent::TextDelta(d) => !d.is_empty(),
+                        StreamEvent::ToolStart { .. } => true,
+                        StreamEvent::ToolArgsDelta { json_delta, .. } => !json_delta.is_empty(),
+                        StreamEvent::ToolEnd { .. } => false,
+                    });
+                    if emitted_visible && first_event_elapsed.is_none() {
+                        first_event_elapsed = Some(t0.elapsed());
+                        pacer.mark_first_event_emitted();
+                    }
+                    all_events.append(&mut step_events);
+                    received += 1;
+                }
+            }
+            assert_eq!(reserve.held.load(Ordering::Acquire), 0);
+            assert_eq!(reserve.unread_of_stream(), 0);
+            (all_events, first_event_elapsed.expect("expected a visible first event"), hub, ledger, tx, rx, pacer)
+        };
+
+        // Case A: Leading reasoning newline followed by visible character "A" (2 pieces).
+        let reasoning_pieces = [("\n", false), ("A", false)];
+        let (ref_ev_r, _, _, _, _, _, _) = run_case(false, true, false, &reasoning_pieces);
+        let (ev_r, dt_r, hub_r, mut ledger_r, tx_r, rx_r, mut pacer_r) =
+            run_case(true, true, false, &reasoning_pieces);
+        assert_eq!(ev_r, ref_ev_r, "emitted reasoning events must be 100% identical");
+        assert_eq!(ev_r, vec![StreamEvent::ReasoningDelta("A".to_string())]);
+        assert!(
+            dt_r < Duration::from_millis(5),
+            "first visible reasoning event must not be paced (was 225 ms), got {dt_r:?}"
+        );
+
+        // After mark_first_event_emitted(), normal pacing resumes cleanly!
+        for i in 0..3 {
+            ledger_r.committed(1, 1);
+            tx_r.send_last(StepBatch::from_slice(&[tok(100 + i, 0, 0)]));
+        }
+        let before_paced = hub_r.now_us();
+        let next_b = pacer_r.recv_timeout(&rx_r, Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(next_b.len(), 1);
+        let paced_gap_us = pacer_r.reserve.last_release_us.load(Ordering::Acquire) - before_paced;
+        // 3 held tokens on 250 ms gap -> interval = min(1_000_000/3, 225_000) = 225_000 us.
+        assert!(paced_gap_us >= 200_000, "normal pacing must resume after first visible event: {paced_gap_us} us");
+
+        // Case B: 8-piece DSML tool header (<｜DSML｜ calls><｜DSML｜ invoke name="edit">).
+        let tool_pieces = [
+            ("<", false),
+            ("｜DSML｜", true),
+            (" calls>", false),
+            ("<", false),
+            ("｜DSML｜", true),
+            (" invoke name=\"", false),
+            ("edit", false),
+            ("\">", false),
+        ];
+        let (ref_ev_t, _, _, _, _, _, _) = run_case(false, false, true, &tool_pieces);
+        let (ev_t, dt_t, _, _, _, _, _) = run_case(true, false, true, &tool_pieces);
+        assert_eq!(ev_t, ref_ev_t, "emitted tool events must be 100% identical");
+        assert!(
+            matches!(ev_t.first(), Some(StreamEvent::ToolStart { index: 0, name }) if name == "edit"),
+            "expected ToolStart(edit), got {ev_t:?}"
+        );
+        assert!(
+            dt_t < Duration::from_millis(5),
+            "first visible ToolStart must not be paced (was 1451 ms), got {dt_t:?}"
+        );
+        eprintln!(
+            "PACE_FIRST_EVENT_BENCH reasoning_us={} tool_start_us={}",
+            dt_r.as_micros(),
+            dt_t.as_micros()
+        );
+    }
+
+    #[test]
+    fn unpaced_first_event_is_bounded_and_reports_conservative_slack() {
+        let mut r = rig(true, true);
+        let total = MAX_UNPACED_FIRST_EVENT_TOKENS as usize + 4;
+        r.send(&(0..total).map(|i| tok(i as i32, 0, 0)).collect::<Vec<_>>());
+
+        // While awaiting_first_event is true, deadline_us stays conservatively at last_commit + gap (100 ms),
+        // never claiming multi-second reserve for tokens that will flush immediately.
+        assert!(r.pacer.reserve.awaiting_first_event.load(Ordering::Acquire));
+        assert_eq!(r.pacer.reserve.deadline_us(&r.hub, 1_000), 101_000);
+        assert!(r.ledger.slack_us().unwrap() <= 100_000);
+
+        // First MAX_UNPACED_FIRST_EVENT_TOKENS (32) release without pacing delay.
+        let t0 = Instant::now();
+        for i in 0..MAX_UNPACED_FIRST_EVENT_TOKENS as usize {
+            assert_eq!(r.next(), [i as i32]);
+        }
+        assert!(t0.elapsed() < Duration::from_millis(50), "unpaced cap window took {:?}", t0.elapsed());
+        assert!(!r.pacer.reserve.awaiting_first_event.load(Ordering::Acquire), "cap must clear awaiting_first_event");
+
+        // Token 33+ MUST be paced (4 remaining tokens on 100 ms gap -> 90 ms interval).
+        let before = r.last_release_us();
+        assert_eq!(r.next(), [MAX_UNPACED_FIRST_EVENT_TOKENS as i32]);
+        let gap = r.last_release_us() - before;
+        assert!(gap >= 85_000, "token beyond MAX_UNPACED_FIRST_EVENT_TOKENS must be paced, gap={gap} us");
+    }
+
+    #[test]
+    fn drain_table_matches_exact_loop_for_all_held() {
+        for gap_ms in [60u64, 100, 250, 1_000, 5_000] {
+            let hub = Hub::new(true, gap_ms, 2048);
+            let mut expected = 0u64;
+            assert_eq!(hub.drain_us[0], 0);
+            for h in 1..=MAX_HELD {
+                expected += hub.interval_us(h as u32);
+                assert_eq!(
+                    hub.drain_us[h], expected,
+                    "drain_us mismatch at gap_ms={gap_ms}, held={h}"
+                );
+            }
         }
     }
 }

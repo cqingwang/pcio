@@ -26,6 +26,8 @@ pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
 /// Of them so many can lie behind the reused prefix, with `limits::new_vision_tokens` together.
 pub const MAX_NEW_IMAGES: usize = 128;
+/// Wire limit of `CMD_VISION_ENCODE_DP` (`ds41::vision::kVisionMaxTokensPerReq`).
+pub const MAX_DP_IMAGE_TOKENS_PER_REQ: u64 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
 pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
@@ -1365,6 +1367,84 @@ fn pil_precompute_bicubic_coeffs(src_len: u32, dst_len: u32) -> ResampleCoeffs1D
     ResampleCoeffs1D { ksize, bounds, kk }
 }
 
+const VISION_PARALLEL_PIXEL_THRESHOLD: usize = 262_144;
+const VISION_PARALLEL_MAX_WORKERS: usize = 4;
+
+fn vision_preprocess_workers(work_units: usize, min_units: usize) -> usize {
+    if work_units < min_units {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, VISION_PARALLEL_MAX_WORKERS)
+}
+
+fn pil_resample_horiz_rows(
+    src: &[u8],
+    dst: &mut [u8],
+    sw: usize,
+    dw: usize,
+    cx: &ResampleCoeffs1D,
+) {
+    let src_stride = sw * 3;
+    let dst_stride = dw * 3;
+    let rows = dst.len() / dst_stride;
+    for y in 0..rows {
+        let src_row = &src[y * src_stride..(y + 1) * src_stride];
+        let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+        for xx in 0..dw {
+            let (xmin, count) = cx.bounds[xx];
+            let k = &cx.kk[xx * cx.ksize..xx * cx.ksize + count];
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            let mut s2 = 0.0f64;
+            for x in 0..count {
+                let w = k[x];
+                let idx = (xmin + x) * 3;
+                s0 += w * (src_row[idx] as f64);
+                s1 += w * (src_row[idx + 1] as f64);
+                s2 += w * (src_row[idx + 2] as f64);
+            }
+            let o = xx * 3;
+            dst_row[o] = s0.clamp(0.0, 255.0).round() as u8;
+            dst_row[o + 1] = s1.clamp(0.0, 255.0).round() as u8;
+            dst_row[o + 2] = s2.clamp(0.0, 255.0).round() as u8;
+        }
+    }
+}
+
+fn pil_resample_vert_rows(
+    horiz: &[u8],
+    dst: &mut [u8],
+    y_start: usize,
+    row_stride: usize,
+    cy: &ResampleCoeffs1D,
+) {
+    let rows = dst.len() / row_stride;
+    // Row-major accumulation adds the exact same f64 terms in the exact same sequential tap
+    // order `y = 0..count` as column-major, producing 0-ULP bit-identical output while streaming
+    // linearly through L1 cache.
+    let mut acc = vec![0.0f64; row_stride];
+    for local_y in 0..rows {
+        let yy = y_start + local_y;
+        let (ymin, count) = cy.bounds[yy];
+        let k = &cy.kk[yy * cy.ksize..yy * cy.ksize + count];
+        acc.fill(0.0);
+        for y in 0..count {
+            let w = k[y];
+            let src_row = &horiz[(ymin + y) * row_stride..(ymin + y + 1) * row_stride];
+            for (a, &p) in acc.iter_mut().zip(src_row.iter()) {
+                *a += w * (p as f64);
+            }
+        }
+        let dst_row = &mut dst[local_y * row_stride..(local_y + 1) * row_stride];
+        for (d, &a) in dst_row.iter_mut().zip(acc.iter()) {
+            *d = a.clamp(0.0, 255.0).round() as u8;
+        }
+    }
+}
+
 /// Pillow-compatible separable antialiased bicubic resize (`u8 -> u8` horizontal, then vertical).
 /// Uses `f64` weights and rounding (`clamp(0.0, 255.0).round() as u8`), matching Pillow's 2-pass
 /// `ImagingResampleHorizontal` + `ImagingResampleVertical` within `<= 1` LSB (`91.69 dB` PSNR).
@@ -1383,27 +1463,24 @@ fn pil_resize_bicubic_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h:
     } else {
         let cx = pil_precompute_bicubic_coeffs(src_w, dst_w);
         let mut tmp = vec![0u8; sh * dw * 3];
-        for y in 0..sh {
-            let src_row = &src[y * sw * 3..(y + 1) * sw * 3];
-            let dst_row = &mut tmp[y * dw * 3..(y + 1) * dw * 3];
-            for xx in 0..dw {
-                let (xmin, count) = cx.bounds[xx];
-                let k = &cx.kk[xx * cx.ksize..xx * cx.ksize + count];
-                let mut s0 = 0.0f64;
-                let mut s1 = 0.0f64;
-                let mut s2 = 0.0f64;
-                for x in 0..count {
-                    let w = k[x];
-                    let idx = (xmin + x) * 3;
-                    s0 += w * (src_row[idx] as f64);
-                    s1 += w * (src_row[idx + 1] as f64);
-                    s2 += w * (src_row[idx + 2] as f64);
+        let workers = vision_preprocess_workers(sh.saturating_mul(dw), VISION_PARALLEL_PIXEL_THRESHOLD).min(sh.max(1));
+        if workers <= 1 {
+            pil_resample_horiz_rows(src, &mut tmp, sw, dw, &cx);
+        } else {
+            let rows_per_chunk = (sh + workers - 1) / workers;
+            let src_chunk_bytes = rows_per_chunk * sw * 3;
+            let dst_chunk_bytes = rows_per_chunk * dw * 3;
+            std::thread::scope(|s| {
+                for (chunk_idx, dst_chunk) in tmp.chunks_mut(dst_chunk_bytes).enumerate() {
+                    let src_start = chunk_idx * src_chunk_bytes;
+                    let chunk_rows = dst_chunk.len() / (dw * 3);
+                    let src_chunk = &src[src_start..src_start + chunk_rows * sw * 3];
+                    let cx_ref = &cx;
+                    s.spawn(move || {
+                        pil_resample_horiz_rows(src_chunk, dst_chunk, sw, dw, cx_ref);
+                    });
                 }
-                let o = xx * 3;
-                dst_row[o] = s0.clamp(0.0, 255.0).round() as u8;
-                dst_row[o + 1] = s1.clamp(0.0, 255.0).round() as u8;
-                dst_row[o + 2] = s2.clamp(0.0, 255.0).round() as u8;
-            }
+            });
         }
         tmp
     };
@@ -1416,26 +1493,22 @@ fn pil_resize_bicubic_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h:
     let cy = pil_precompute_bicubic_coeffs(src_h, dst_h);
     let mut out = vec![0u8; dh * dw * 3];
     let row_stride = dw * 3;
-    for yy in 0..dh {
-        let (ymin, count) = cy.bounds[yy];
-        let k = &cy.kk[yy * cy.ksize..yy * cy.ksize + count];
-        let dst_row = &mut out[yy * row_stride..(yy + 1) * row_stride];
-        for xx in 0..dw {
-            let c_off = xx * 3;
-            let mut s0 = 0.0f64;
-            let mut s1 = 0.0f64;
-            let mut s2 = 0.0f64;
-            for y in 0..count {
-                let w = k[y];
-                let idx = (ymin + y) * row_stride + c_off;
-                s0 += w * (horiz[idx] as f64);
-                s1 += w * (horiz[idx + 1] as f64);
-                s2 += w * (horiz[idx + 2] as f64);
+    let workers = vision_preprocess_workers(dh.saturating_mul(dw), VISION_PARALLEL_PIXEL_THRESHOLD).min(dh.max(1));
+    if workers <= 1 {
+        pil_resample_vert_rows(&horiz, &mut out, 0, row_stride, &cy);
+    } else {
+        let rows_per_chunk = (dh + workers - 1) / workers;
+        let dst_chunk_bytes = rows_per_chunk * row_stride;
+        std::thread::scope(|s| {
+            for (chunk_idx, dst_chunk) in out.chunks_mut(dst_chunk_bytes).enumerate() {
+                let y_start = chunk_idx * rows_per_chunk;
+                let horiz_ref = &horiz;
+                let cy_ref = &cy;
+                s.spawn(move || {
+                    pil_resample_vert_rows(horiz_ref, dst_chunk, y_start, row_stride, cy_ref);
+                });
             }
-            dst_row[c_off] = s0.clamp(0.0, 255.0).round() as u8;
-            dst_row[c_off + 1] = s1.clamp(0.0, 255.0).round() as u8;
-            dst_row[c_off + 2] = s2.clamp(0.0, 255.0).round() as u8;
-        }
+        });
     }
     out
 }
@@ -1486,28 +1559,68 @@ pub fn resize_and_pad_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h:
     canvas
 }
 
-/// Convert RGB24 `[best_h, best_w, 3]` into normalized `[-1, 1]` patches `[n_vit_h * n_vit_w, 3, 14, 14]`.
-fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w: u32) -> Vec<f32> {
+fn pack_patch_rows_f32(
+    rgb: &[u8],
+    out: &mut [f32],
+    bw: usize,
+    pr_start: usize,
+    n_vit_w: usize,
+    lut: &[f32; 256],
+) {
     let p = VISION_PATCH_SIZE as usize;
-    let total_patches = (n_vit_h as usize) * (n_vit_w as usize);
-    let mut out = vec![0.0f32; total_patches * VISION_PATCH_DIM];
-    let bw = best_w as usize;
-    let _ = best_h;
-    for pr in 0..(n_vit_h as usize) {
-        for pc in 0..(n_vit_w as usize) {
-            let patch_base = (pr * (n_vit_w as usize) + pc) * VISION_PATCH_DIM;
-            for ch in 0..3usize {
-                let ch_base = patch_base + ch * p * p;
-                for py in 0..p {
-                    let y = pr * p + py;
-                    for px in 0..p {
-                        let x = pc * p + px;
-                        let pix = rgb[(y * bw + x) * 3 + ch] as f32;
-                        out[ch_base + py * p + px] = (pix / 255.0 - 0.5) / 0.5;
-                    }
+    let pp = p * p;
+    let row_patches = n_vit_w;
+    let patch_rows = out.len() / (row_patches * VISION_PATCH_DIM);
+    for local_pr in 0..patch_rows {
+        let pr = pr_start + local_pr;
+        for pc in 0..row_patches {
+            let patch_base = (local_pr * row_patches + pc) * VISION_PATCH_DIM;
+            let x0 = pc * p;
+            for py in 0..p {
+                let y = pr * p + py;
+                let src_row_off = (y * bw + x0) * 3;
+                let dst_y_off = patch_base + py * p;
+                for px in 0..p {
+                    let s = src_row_off + px * 3;
+                    out[dst_y_off + px] = lut[rgb[s] as usize];
+                    out[dst_y_off + pp + px] = lut[rgb[s + 1] as usize];
+                    out[dst_y_off + 2 * pp + px] = lut[rgb[s + 2] as usize];
                 }
             }
         }
+    }
+}
+
+/// Convert RGB24 `[best_h, best_w, 3]` into normalized `[-1, 1]` patches `[n_vit_h * n_vit_w, 3, 14, 14]`.
+fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w: u32) -> Vec<f32> {
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = ((i as f32) / 255.0 - 0.5) / 0.5;
+    }
+    let vh = n_vit_h as usize;
+    let vw = n_vit_w as usize;
+    let total_patches = vh * vw;
+    let mut out = vec![0.0f32; total_patches * VISION_PATCH_DIM];
+    let bw = best_w as usize;
+    let _ = best_h;
+    if total_patches == 0 {
+        return out;
+    }
+    let workers = vision_preprocess_workers(total_patches, 512).min(vh.max(1));
+    if workers <= 1 {
+        pack_patch_rows_f32(rgb, &mut out, bw, 0, vw, &lut);
+    } else {
+        let pr_per_chunk = (vh + workers - 1) / workers;
+        let floats_per_chunk = pr_per_chunk * vw * VISION_PATCH_DIM;
+        std::thread::scope(|s| {
+            for (chunk_idx, out_chunk) in out.chunks_mut(floats_per_chunk).enumerate() {
+                let pr_start = chunk_idx * pr_per_chunk;
+                let lut_ref = &lut;
+                s.spawn(move || {
+                    pack_patch_rows_f32(rgb, out_chunk, bw, pr_start, vw, lut_ref);
+                });
+            }
+        });
     }
     out
 }
@@ -1697,7 +1810,7 @@ mod tests {
         // The rejection of an unsupported type names the formats now accepted.
         let err = parse_data_image_url(&format!("data:image/gif;base64,{b64}")).unwrap_err();
         assert_eq!(err, "unsupported image media type 'image/gif' (expected image/png, image/jpeg or image/webp)");
-        assert!(parse_data_image_url(&format!("data:image/webp,notbase64")).is_err());
+        assert!(parse_data_image_url("data:image/webp,notbase64").is_err());
     }
 
     #[test]
@@ -2139,5 +2252,121 @@ mod tests {
         let mut cached = PreparedImage::from_grid(grid, [2u8; 32], Some(feat), Vec::new()).unwrap();
         assert_ne!(cached.ffi_ref(true).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
         assert_eq!(cached.ffi_ref(false).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+    }
+
+    fn pil_resize_bicubic_rgb_scalar_ref(
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Vec<u8> {
+        if src_w == dst_w && src_h == dst_h {
+            return src.to_vec();
+        }
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let horiz: Vec<u8> = if sw == dw {
+            src.to_vec()
+        } else {
+            let cx = pil_precompute_bicubic_coeffs(src_w, dst_w);
+            let mut tmp = vec![0u8; sh * dw * 3];
+            for y in 0..sh {
+                let src_row = &src[y * sw * 3..(y + 1) * sw * 3];
+                let dst_row = &mut tmp[y * dw * 3..(y + 1) * dw * 3];
+                for xx in 0..dw {
+                    let (xmin, count) = cx.bounds[xx];
+                    let k = &cx.kk[xx * cx.ksize..xx * cx.ksize + count];
+                    let (mut s0, mut s1, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+                    for x in 0..count {
+                        let w = k[x];
+                        let idx = (xmin + x) * 3;
+                        s0 += w * (src_row[idx] as f64);
+                        s1 += w * (src_row[idx + 1] as f64);
+                        s2 += w * (src_row[idx + 2] as f64);
+                    }
+                    let o = xx * 3;
+                    dst_row[o] = s0.clamp(0.0, 255.0).round() as u8;
+                    dst_row[o + 1] = s1.clamp(0.0, 255.0).round() as u8;
+                    dst_row[o + 2] = s2.clamp(0.0, 255.0).round() as u8;
+                }
+            }
+            tmp
+        };
+        if sh == dh {
+            return horiz;
+        }
+        let cy = pil_precompute_bicubic_coeffs(src_h, dst_h);
+        let mut out = vec![0u8; dh * dw * 3];
+        let row_stride = dw * 3;
+        for yy in 0..dh {
+            let (ymin, count) = cy.bounds[yy];
+            let k = &cy.kk[yy * cy.ksize..yy * cy.ksize + count];
+            let dst_row = &mut out[yy * row_stride..(yy + 1) * row_stride];
+            for xx in 0..dw {
+                let c_off = xx * 3;
+                let (mut s0, mut s1, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+                for y in 0..count {
+                    let w = k[y];
+                    let idx = (ymin + y) * row_stride + c_off;
+                    s0 += w * (horiz[idx] as f64);
+                    s1 += w * (horiz[idx + 1] as f64);
+                    s2 += w * (horiz[idx + 2] as f64);
+                }
+                dst_row[c_off] = s0.clamp(0.0, 255.0).round() as u8;
+                dst_row[c_off + 1] = s1.clamp(0.0, 255.0).round() as u8;
+                dst_row[c_off + 2] = s2.clamp(0.0, 255.0).round() as u8;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn parallel_bicubic_resize_and_patch_pack_are_zero_ulp_identical() {
+        let cases = [
+            (17u32, 13u32, 5u32, 7u32),
+            (300, 200, 900, 600),
+            (1024, 1200, 1024, 600),
+            (1200, 1024, 600, 1024),
+            (1920, 1080, 1344, 756),
+        ];
+        for (sw, sh, dw, dh) in cases {
+            let mut src = vec![0u8; (sw as usize) * (sh as usize) * 3];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37).wrapping_add(i >> 7)) & 0xFF) as u8;
+            }
+            let got = pil_resize_bicubic_rgb(&src, sw, sh, dw, dh);
+            let want = pil_resize_bicubic_rgb_scalar_ref(&src, sw, sh, dw, dh);
+            assert_eq!(got, want, "bicubic resize must be 0-LSB identical for {sw}x{sh}->{dw}x{dh}");
+        }
+
+        // Verify pack_patches_f32 bit-for-bit equality (f32::to_bits) on parallel grid (>= 512 patches).
+        let (vh, vw) = (32u32, 32u32);
+        let (bw, bh) = (vw * VISION_PATCH_SIZE, vh * VISION_PATCH_SIZE);
+        let mut rgb = vec![0u8; (bw as usize) * (bh as usize) * 3];
+        for (i, b) in rgb.iter_mut().enumerate() {
+            *b = (i % 256) as u8;
+        }
+        let got = pack_patches_f32(&rgb, bw, bh, vh, vw);
+        let p = VISION_PATCH_SIZE as usize;
+        for pr in 0..(vh as usize) {
+            for pc in 0..(vw as usize) {
+                let patch_base = (pr * (vw as usize) + pc) * VISION_PATCH_DIM;
+                for ch in 0..3usize {
+                    let ch_base = patch_base + ch * p * p;
+                    for py in 0..p {
+                        let y = pr * p + py;
+                        for px in 0..p {
+                            let x = pc * p + px;
+                            let pix = rgb[(y * (bw as usize) + x) * 3 + ch] as f32;
+                            let ref_val = (pix / 255.0 - 0.5) / 0.5;
+                            assert_eq!(got[ch_base + py * p + px].to_bits(), ref_val.to_bits());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

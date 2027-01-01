@@ -764,7 +764,7 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(!sp::parse_tp2_decode_stream_env("0") && sp::parse_tp2_decode_stream_env("1"));
     CHECK(sp::parse_tp2_stream_l2pf_env(nullptr) == sp::kTp2StreamL2pfDefault && sp::parse_tp2_stream_l2pf_env("") == sp::kTp2StreamL2pfDefault);
     CHECK(!sp::parse_tp2_stream_l2pf_env("0") && sp::parse_tp2_stream_l2pf_env("1"));
-    CHECK(s26_src.find("cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_, idle ? d_slot_ids_ : nullptr)") != std::string::npos); // the CSR step clears the words
+    CHECK(s26_src.find("cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_, idle ? d_slot_ids_ : nullptr") != std::string::npos); // the CSR step clears the words
     CHECK(s26_src.find("env_tp2_decode_stream(), d_tp2_strip_ctrs_)") != std::string::npos);
     CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pa_pos) < pb_pos);
     CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pbp_pos) != std::string::npos);

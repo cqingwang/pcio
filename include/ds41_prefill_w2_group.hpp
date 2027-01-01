@@ -34,8 +34,8 @@ namespace ds41::w2_group {
 inline constexpr int kMaxGroups = 4;
 inline constexpr int kStrip     = 256; // rows of a rank that one block of the map kernels takes
 
-// DS41_PREFILL_W2_GROUP: 1 = on, everything else = off. Without it TpFeaturePolicy::w2_groups decides: on with two nodes,
-// off with four. Other numbers have no groups.
+// DS41_PREFILL_W2_GROUP: 1 = on, everything else = off. Without it TpFeaturePolicy::w2_groups decides:
+// on with two and four nodes, off with one and three. Other numbers have no groups.
 inline constexpr bool parse_switch(const char* raw, bool by_default) noexcept {
     return raw && raw[0] ? raw[0] == '1' && raw[1] == '\0' : by_default;
 }
@@ -87,12 +87,15 @@ struct Layout {
     }
 };
 
-// Sort key of a row: the rarest expert it has. Among equally rare ones the lower ID.
+// Sort keys of a row: primary = rarest expert, secondary = second rarest expert among equal primaries.
+// Among equally rare experts, lower expert ID wins; equal (primary, secondary) ties keep original order.
 inline constexpr int kKeyIdBits = 9;
 static_assert(kNumRoutedExperts <= (1 << kKeyIdBits));
 inline constexpr int kNoKey = 0x7f7f7f7f; // of padding, what a byte-wise memset gives
-DS41_W2G_HD int expert_key(int pairs, int eid) noexcept { return (pairs << kKeyIdBits) + eid; }
-DS41_W2G_HD int key_expert(int key) noexcept { return key & ((1 << kKeyIdBits) - 1); }
+DS41_W2G_HD constexpr int expert_key(int pairs, int eid) noexcept { return (pairs << kKeyIdBits) + eid; }
+DS41_W2G_HD constexpr int key_expert(int key) noexcept { return key & ((1 << kKeyIdBits) - 1); }
+DS41_W2G_HD constexpr int secondary_key(int primary, int second) noexcept { return second != kNoKey ? second : primary; }
+DS41_W2G_HD constexpr int key_expert_safe(int key) noexcept { return key != kNoKey ? key_expert(key) : 0; }
 
 // The bands of a group have this many tiles of 256 columns, today's pass has one for as many rows. The store of the reduce
 // is compiled for this width.
@@ -149,21 +152,29 @@ inline Halves plan_halves(int rows, int hidden, size_t max_q_bytes, int world, i
 
 // Four ranks run a pair of chunks as four parts. The sorted rows fill the same four ranges, so nothing changes for the
 // ring. The next layer starts with the rows of the first part while the last set is still on the cable. So no row of the
-// first part may be in the last set: launch_map() exchanges those with rows of the set before.
-inline constexpr int kMaxTail = 4096; // rows of a rank in the last two sets
+// first part may be in the last set: launch_map() exchanges those with non-first-part rows from the preceding
+// `swap_span(l) = max(from[0].stride, to[2].stride)` places.
+inline constexpr int kMaxTail = 4096; // max rows of a rank scanned per pass in rt_w2_group_free_first_kernel
+DS41_W2G_HD int swap_span(const Layout& l) noexcept {
+    return l.from[0].stride > l.to[2].stride ? l.from[0].stride : l.to[2].stride;
+}
 inline Layout quarters(const std::array<int, 4>& rows, int world) noexcept {
     Layout l{};
     if (!pair_world_ok(world)) return l;
     int first = 0, own = 0;
     for (int i = 0; i < 4; ++i) {
         const int n = rows[static_cast<size_t>(i)];
-        if (n <= 0 || n % world != 0) return Layout{}; // no padding
+        if (n <= 0 || n % world != 0 || n / world > 65536) return Layout{}; // no padding, bounded place index
         l.from[i] = l.to[i] = {first, n / world};
         first += n;
         own += n / world;
     }
-    // The set before the last one must hold all rows of the first part, then there are always enough to exchange.
-    if (l.to[2].stride < l.from[0].stride || l.to[2].stride + l.to[3].stride > kMaxTail) return Layout{};
+    // By pigeonhole: if t <= F1 rows of the first part land in the last Z = to[3].stride places,
+    // at most F1 - t lie in the preceding span = max(F1, to[2].stride) places, leaving >= t spares.
+    // Both scan passes fit in pick[2][kMaxTail] / before[kMaxTail / 32], and place indices fit in uint16_t.
+    const int last = l.to[3].stride;
+    const int span = swap_span(l);
+    if (last > kMaxTail || span > kMaxTail || span > own - last || own > 65536) return Layout{};
     l.world  = world;
     l.rows   = first;
     l.own    = own;
@@ -211,17 +222,51 @@ inline constexpr bool worth_it(int pairs, int extra_visits) noexcept {
 // Every expert in both groups would still pay (from 15901 rows): nobody has to count.
 inline constexpr bool always_worth_it(int pairs) noexcept { return worth_it(pairs, kNumRoutedExperts); }
 
-// Four ranks read the activations as often as before, so only fewer visits can pay for the map. A calculated limit, not a
-// measured one yet.
-inline constexpr int kMinSavedVisits = 300;
+// Post-swap route-aware score for 4-rank paired quarters (signed 64-bit fixed-point, units: 0.1 ns):
+//   score(dV, dT, dR) = kScoreAlpha * dV + kScoreBeta * dT - kScoreGamma * dR
+// where dV = V_was - V_now (eliminated W2 expert visits),
+//       dT = T_was - T_now (eliminated W2 M128 tiles),
+//       dR = R_now - R_was (added noncontiguous W1/W3 AgSplit4 source-part runs).
+// At settle time the map and shared-row gather have already run, so only the post-swap incremental
+// net benefit is priced. Fallback to identity whenever net score <= kMinQuarterScore or fault != 0.
+//
+// GB10 TP4 first-principles hardware estimates (width 576, 248 GB/s DRAM; refit from TP4 silicon traces):
+//   - kScoreAlpha = 63'174 (6.3174 us): 1,566,720 B per W2 expert matrix / 248 GB/s.
+//   - kScoreBeta  = 20'000 (2.0000 us): 1 eliminated W2 M128 tile across 20 N256 panel jobs.
+//   - kScoreGamma =  1'500 (0.1500 us): 1 added noncontiguous W1/W3 source-part run.
+inline constexpr int64_t  kScoreAlpha      = 63'174;
+inline constexpr int64_t  kScoreBeta       = 20'000;
+inline constexpr int64_t  kScoreGamma      =  1'500;
+inline constexpr int64_t  kMinQuarterScore = 0;
+inline constexpr int      kMinSavedVisits  = 1;
+inline constexpr uint64_t kKeyPolicy       = 2; // (rarest, second-rarest) stable 2-pass radix sort
+
+struct JudgeCounts {
+    int32_t dv = 0; // visits saved: V_was - V_now
+    int32_t dt = 0; // M128 tiles saved: T_was - T_now
+    int32_t dr = 0; // added W1/W3 source-part runs: R_now - R_was
+};
+
+DS41_W2G_HD constexpr int64_t quarters_score(int32_t dv, int32_t dt, int32_t dr) noexcept {
+    return kScoreAlpha * static_cast<int64_t>(dv) +
+           kScoreBeta  * static_cast<int64_t>(dt) -
+           kScoreGamma * static_cast<int64_t>(dr);
+}
+DS41_W2G_HD constexpr bool quarters_accept(int32_t dv, int32_t dt, int32_t dr,
+                                           int32_t least_visits = kMinSavedVisits,
+                                           int64_t min_score = kMinQuarterScore) noexcept {
+    return dv >= least_visits && quarters_score(dv, dt, dr) > min_score;
+}
 
 // The ranks have to order the rows alike, and the ring would not notice if they did not. So this is part of what they
 // agree on. Raise the number when the map or the order of the packets changes.
-inline constexpr uint64_t kMapRevision = 1;
+inline constexpr uint64_t kMapRevision = 3;
 inline constexpr uint64_t agreement_tag() noexcept {
     uint64_t h = 14695981039346656037ull;
-    for (const uint64_t v : {kMapRevision, uint64_t(kPairGain), uint64_t(kVisitCost), uint64_t(kFixedCost),
-                             uint64_t(kMinSavedVisits), uint64_t(kMaxTail)}) h = (h ^ v) * 1099511628211ull;
+    for (const uint64_t v : {kMapRevision, kKeyPolicy, uint64_t(kPairGain), uint64_t(kVisitCost), uint64_t(kFixedCost),
+                             uint64_t(kMinSavedVisits), uint64_t(kScoreAlpha), uint64_t(kScoreBeta),
+                             uint64_t(kScoreGamma), uint64_t(kMinQuarterScore), uint64_t(kMaxTail)})
+        h = (h ^ v) * 1099511628211ull;
     return h;
 }
 
@@ -234,43 +279,54 @@ void drop(T*& p, bool keep, Free&& free) noexcept {
 
 // The tables of one pass in one block of memory.
 struct Tables {
-    int32_t* key    = nullptr; // [places] rarest expert of the row
-    int32_t* order  = nullptr; // [places] rows with the same expert in front of it, in its block
-    int32_t* hist   = nullptr; // [world * strips * experts]
-    int32_t* new_of = nullptr; // [places] old row -> new row
-    int32_t* old_of = nullptr; // [places] new row -> old row, -1 = padding
-    int32_t* own    = nullptr; // [own] where the reduce puts the i-th row of this rank
-    int32_t* bounds = nullptr; // [(kMaxGroups + 1) * experts], see count_reads()
-    int32_t* row13  = nullptr; // [pairs] old rows, for W1/W3
-    int32_t* row2   = nullptr; // [pairs] new rows, for W2
-    float*   rw     = nullptr; // [pairs]
-    uint8_t* slot   = nullptr; // [pairs]
-    int32_t* saved  = nullptr; // [1] visits that the sorted order saves, quarters() only
+    int32_t* key         = nullptr; // [places] rarest expert of the row
+    int32_t* key2        = nullptr; // [places] second rarest expert of the row
+    int32_t* tmp         = nullptr; // [places] per-rank original places after secondary-key stable sort
+    int32_t* order       = nullptr; // [places] rows with the same expert in front of it, in its block
+    int32_t* hist        = nullptr; // [world * strips * experts]
+    int32_t* new_of      = nullptr; // [places] old row -> new row
+    int32_t* old_of      = nullptr; // [places] new row -> old row, -1 = padding
+    int32_t* own         = nullptr; // [own] where the reduce puts the i-th row of this rank
+    int32_t* bounds      = nullptr; // [(kMaxGroups + 1) * experts], see count_reads()
+    int32_t* row13       = nullptr; // [pairs] old rows, for W1/W3
+    int32_t* row2        = nullptr; // [pairs] new rows, for W2
+    float*   rw          = nullptr; // [pairs]
+    uint8_t* slot        = nullptr; // [pairs]
+    // Four contiguous int32 counters zeroed in one memset for quarters() judge/settle:
+    int32_t* saved       = nullptr; // [1] visits saved (dV), quarters() only
+    int32_t* delta_tiles = nullptr; // [1] M128 tiles saved (dT), quarters() only
+    int32_t* delta_runs  = nullptr; // [1] added W1/W3 source-part runs (dR), quarters() only
+    int32_t* fault       = nullptr; // [1] nonzero on swap-invariant violation -> force identity
 
     DS41_W2G_HD static constexpr size_t strips(size_t own) noexcept { return (own + kStrip - 1u) / kStrip; }
     // For any split of `places` rows and padding among at most four ranks.
     static constexpr size_t hist_words(size_t places) noexcept { return (strips(places) + 4u) * kNumRoutedExperts; }
     static constexpr size_t bytes(size_t places) noexcept {
         const size_t pairs = places * kTopK;
-        return sizeof(int32_t) * (1u + 5u * places + hist_words(places) + (kMaxGroups + 1u) * kNumRoutedExperts + 3u * pairs) + pairs;
+        return sizeof(int32_t) * (4u + 7u * places + hist_words(places) + (kMaxGroups + 1u) * kNumRoutedExperts + 3u * pairs) + pairs;
     }
     static Tables in(void* mem, size_t places) noexcept {
         const size_t pairs = places * kTopK;
         int32_t* p = static_cast<int32_t*>(mem);
         const auto take = [&p](size_t n) noexcept { int32_t* const at = p; p += n; return at; };
         Tables t{};
-        t.saved  = take(1u);
-        t.key    = take(places);
-        t.order  = take(places);
-        t.new_of = take(places);
-        t.old_of = take(places);
-        t.own    = take(places);
-        t.hist   = take(hist_words(places));
-        t.bounds = take((kMaxGroups + 1u) * kNumRoutedExperts);
-        t.row13  = take(pairs);
-        t.row2   = take(pairs);
-        t.rw     = reinterpret_cast<float*>(take(pairs));
-        t.slot   = reinterpret_cast<uint8_t*>(p);
+        t.saved       = take(1u);
+        t.delta_tiles = take(1u);
+        t.delta_runs  = take(1u);
+        t.fault       = take(1u);
+        t.key         = take(places);
+        t.key2        = take(places);
+        t.tmp         = take(places);
+        t.order       = take(places);
+        t.new_of      = take(places);
+        t.old_of      = take(places);
+        t.own         = take(places);
+        t.hist        = take(hist_words(places));
+        t.bounds      = take((kMaxGroups + 1u) * kNumRoutedExperts);
+        t.row13       = take(pairs);
+        t.row2        = take(pairs);
+        t.rw          = reinterpret_cast<float*>(take(pairs));
+        t.slot        = reinterpret_cast<uint8_t*>(p);
         return t;
     }
 };

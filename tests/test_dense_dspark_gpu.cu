@@ -413,7 +413,7 @@ void paired_rollout_parity(RollInputs& in) {
         roll::launch_dspark_asym_lse_final_pack_p17f(part.d,rank.d,count,blocks,0,12,nullptr);
         roll::dspark_reduce_asym_top16_lse_pack_p17f_kernel<><<<count,32>>>(
             rank.d,1,in.seeds.d,in.pos.d,temp.d,nullptr,nullptr,gt::Top8SwitchConfig{},j,
-            picks,history,count,offset,nullptr,nullptr,nullptr,0,nullptr,count == 2 ? depth+j-1 : -1);
+            picks,history,count,offset,nullptr,nullptr,nullptr,0,count == 2 ? depth+j-1 : -1);
         GPU(cudaPeekAtLastError());
     };
     for (int j = 1; j <= 2; ++j) {

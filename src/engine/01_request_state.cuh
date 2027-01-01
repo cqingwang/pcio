@@ -149,9 +149,14 @@ struct ActiveReq {
     int32_t last_accepted_drafts = 0; // strictly-causal prior-step accepted count for DS41_DRAFT_DYN
     int32_t last_prefix_hits = 0; // drafts of the last step that held in a row, without a sibling (DS41_GREEDY_LONG_DRAFTS)
     ds41::adapt_blk::RunScore run_score{}; // DS41_DSPARK_C8_ADAPT_BLK / DS41_DSPARK_C2_ADAPT_K7
+    ds41::plan_before_draft::SlotSurvivalPrior pbd_prior{}; // DS41_PLAN_BEFORE_DRAFT (opt-in, default 0)
+    ds41::profiled_budget::DepthCalibrator greedy_cal{}; // Per-request right-censored T<=0 survival calibrator
     ds41::CedKvStateMachine kv;
     std::unique_ptr<ds41::SkeletonSamIndex> sam;      // only where TpFeaturePolicy::renamed_copies says so
     ds41::first_token::PendingPromptIndex sam_prompt; // DS41_FIRST_TOKEN_FIRST: the prompt goes into `sam` at the first commit
+    bool pld_enabled = false;                         // true when DS41_C1_PLD owns this request's copy lookup
+    ds41::first_token::PendingPldPromptIndex pld_prompt;   // DS41_FIRST_TOKEN_FIRST: lazy 640 KiB alloc + 65K-token seed
+    ds41::first_token::PendingCopyPromptIndex copy_prompt; // DS41_FIRST_TOKEN_FIRST: lazy legacy copy_drafter seed
     ds41::CopyPredictionDrafter copy_drafter;
     std::unique_ptr<ds41::pld::PromptLookup> pld_index; // DS41_C1_PLD (default 1) allocation-free per-request 4-gram index
     std::unique_ptr<ds41::edit_copy::EditCopy> edit_copy; // DS41_EDIT_COPY
@@ -160,6 +165,7 @@ struct ActiveReq {
 
     // Between <think> (often the last token of the prompt) and </think>.
     int32_t think_mark = 0; // the last of the two that this request generated, 0 = none
+    bool pld_think_end_marked = false; // mark </think> phase boundary only once per answer
     bool thinks() const {
         return (think_mark ? think_mark : prompt.empty() ? 0 : prompt.back()) == ds41::kThinkStartTokenId;
     }
@@ -172,9 +178,17 @@ struct ActiveReq {
             sam->append_tokens(&tok, 1);
         }
         ds41::edit_copy::commit(edit_copy, prompt, tok);
-        if (pld_index) {
-            pld_index->append(tok);
+        if (pld_enabled) {
+            pld_prompt.flush(pld_index, prompt);
+            if (pld_index) {
+                if (tok == ds41::kThinkEndTokenId && !pld_think_end_marked) {
+                    pld_index->mark_phase_boundary();
+                    pld_think_end_marked = true;
+                }
+                pld_index->append(tok);
+            }
         } else {
+            copy_prompt.flush(copy_drafter, prompt);
             copy_drafter.add_source_tokens(&tok, 1);
         }
     }
@@ -192,6 +206,8 @@ struct ActiveReq {
     ds41::BlockVerifySurvivalEstimator ew_estimator;
     ds41::DsparkMarginIrls margin_irls;             // 6-param online Newton-IRLS margin/conf calibrator
     ds41::AdaptiveWideCopyPolicy wide_copy_policy;  // Kaplan-Meier right-censored adaptive wide-copy policy
+    ds41::wide_verify::WideSoloStreak wide_solo_streak{}; // Per-request isolated solo wide-verify ramp
+    ds41::wide_verify::WideMultiBackoff wide_multi_backoff{}; // Per-request multi-slot (B>=2) wide-verify backoff
     double smdp_mean_emit = 2.5;                    // causal EWMA mean emitted tokens/step for HJB costates
     double smdp_var_emit  = 2.0;                    // causal EWMA variance of emitted tokens/step
     uint64_t smdp_emit_steps = 0;                   // count of observed decode steps for HJB stats
@@ -199,6 +215,10 @@ struct ActiveReq {
     ds41::p36c::PrimaryBudget b2_budget{};
     std::unique_ptr<ds41::routing::History> route_history;
     ds41::RequestSpecState spec_state{};            // Per-request isolated BINV=1 speculation state
+    // Request-local frozen overlapping forecast accessor (strictly causal, zero cross-slot state).
+    const ds41::c1::StepForecastState& frozen_step_forecast() const noexcept {
+        return spec_state.frozen_step_forecast;
+    }
     ds41::propcal_p19c::PerRequestPropCal5x4 propcal_p19c{};     // per-request causal 5x4 (c_B, c_M)[j][H] (BINV=1)
     ds41::propcal_p19c::PerRequestSamCalibrator sam_cal_p19c{};  // per-request causal Beta SAM calibrator (BINV=1)
     // v0.7 Native Vision: rank-0 encoded image span embeddings [vis_positions.size(), 5120] BF16.

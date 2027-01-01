@@ -192,6 +192,10 @@ bool Ds41Tp4Runtime::tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillC
         !check_cuda(cudaStreamSynchronize(stream_), "tp2 wave sync csr", err_out)) {
         return false;
     }
+    if (comm_.ring_healthy_probe && !comm_.ring_healthy_probe()) {
+        if (err_out && err_out->empty()) *err_out = "ring fault detected after tp2 wave csr sync";
+        return false;
+    }
     chunk.n_act = std::clamp(*h_tp2_pf_num_active_, 0, kNumRoutedExperts);
     std::copy_n(h_tp2_pf_active_exp_, kNumRoutedExperts, chunk.active_exp.begin());
     std::copy_n(h_tp2_pf_expert_offs_, kNumRoutedExperts + 1, chunk.expert_offs.begin());
@@ -864,7 +868,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     if (one_w2 && (n_chunks != 1 || any_scalar || !tp2_pf_stream_.ready() || tp2_ws_owner_.lent)) { // lent: the stash holds experts
         return fail("TP=2 wave sweep: no single W2 pass");
     }
-    // The caller has waited for the CSR, so the GPU is idle until the first wave: this host work, often a read from the drive.
+    // The caller has waited for the CSR, so the GPU is idle (or finishing shared W2 on TP1) until the first wave: this host work, often a read from the drive.
     if (!dense_ahead(layer + 1, most_rows, err_out)) return false;
     const auto plan = wl::plan_ascending_eid_waves(resident, active, static_cast<int>(tp2_prefill_bank_slots_), bulk_cold);
     if (!plan.valid) return fail("TP=2 wave sweep: no plan");

@@ -194,7 +194,7 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
     if (static_cast<int>(parts.size()) > share_most_parts() || !nvme_offload_active_) return "switched off";
     if (!ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() || tp2_prefill_bank_slots_ == 0u) return "no wave sweep";
     if (!cfg_.run_embed || cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers) return "partial model";
-    if (op_prof_ != nullptr || h_c1_ != nullptr) return "operator profile or queued pipeline";
+    if (op_prof_ != nullptr) return "operator profile";
     // A chunk alone may have image rows, or follow a cached prefix: forward_tokens() takes both over before it first waits.
     const bool alone  = parts.size() == 1u;
     const bool images = vision_enabled_ && (pending_vision_inject_.num_embeds > 0u || pending_vision_class_);

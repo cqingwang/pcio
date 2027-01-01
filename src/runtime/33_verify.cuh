@@ -622,6 +622,15 @@ bool Ds41Tp4Runtime::get_last_p19c_step_out(
     int K,
     ds41::propcal_p19c::DsparkP19cStepOut* out_steps
 ) const noexcept {
+    if (tiled_p19c_valid_) {
+        if (!out_steps || B != tiled_p19c_B_ || K != tiled_p19c_K_ || B <= 0 || K <= 0 ||
+            tiled_p19c_step_out_.size() != static_cast<size_t>(B) * static_cast<size_t>(K)) {
+            return false;
+        }
+        std::memcpy(out_steps, tiled_p19c_step_out_.data(),
+                    tiled_p19c_step_out_.size() * sizeof(ds41::propcal_p19c::DsparkP19cStepOut));
+        return true;
+    }
     if (!p19c_last_step_valid_ || !h_p19c_step_out_ || !out_steps ||
         B != p19c_last_B_ || K != p19c_last_K_ || B <= 0 || K <= 0) {
         return false;
@@ -1001,7 +1010,7 @@ bool Ds41Tp4Runtime::compute_chunk_prompt_logprobs(
             DistributedArgmaxCandidate cand{h_score, h_id, 0};
             if (W > 1) {
                 const uint32_t seq = comm_seq_++;
-                if (!comm_.allreduce_argmax(&cand, 1, seq)) {
+                if (!reduce_lm_head_argmax(&cand, 1, seq)) {
                     try { if (err_out) *err_out = "TP4 allreduce_argmax failed in compute_chunk_prompt_logprobs"; } catch (...) {}
                     return false;
                 }

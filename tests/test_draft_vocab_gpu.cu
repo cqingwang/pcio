@@ -42,8 +42,6 @@
 #include "ds41_router_l2_prefetch_cuda.cuh"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_dspark_fast_body.cuh"
-#include "ds41_dspark_gumbel_1ag.cuh"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_prefill_attn_opt.cuh"
@@ -317,7 +315,7 @@ struct Chain {
             for (int w = 0; w < world; ++w) nodes[static_cast<size_t>(w)]->step(in, arms[w], j, r, two, at(j, w, r), map_ids);
             p17::dspark_reduce_asym_top16_lse_pack_p17f_kernel<><<<r, 32, 0, S>>>(
                 at(j, 0, r), world, in->seed, in->pos, in->temp, in->top_p, in->conf, cfg, j, out, j + 1 < kDepth ? in->prev : nullptr, r,
-                j * chats, nullptr, nullptr, nullptr, 0, nullptr, two ? kDepth + j - 1 : -1);
+                j * chats, nullptr, nullptr, nullptr, 0, two ? kDepth + j - 1 : -1);
         }
         CUDA(cudaGetLastError());
     }

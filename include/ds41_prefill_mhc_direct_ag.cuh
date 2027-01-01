@@ -129,6 +129,8 @@ inline constexpr bool should_use_mhc_p21b(
     return enabled && (M > 0) && (H == kHidden5120) && has_hilo_or_scratch && norm_is_bf16;
 }
 
+inline constexpr int kMode1ZeroUnpackMaxM = 8703; // Matches single-chunk TP4 Mode 1 ceiling (< 8704)
+
 inline constexpr bool should_use_zero_unpack(
     bool enabled,
     bool direct_moe_ag,
@@ -145,7 +147,7 @@ inline constexpr bool should_use_zero_unpack(
 ) noexcept {
     // The aligned A half has no padding. Only the last rank's part of B may have unused wire rows, which the
     // packed CSR excludes via Mb * kTopK. With three ranks A is a multiple of 384 and B has at least 1024 rows.
-    const bool mode1 = mode1_enabled && Ma + Mb >= 3584 && Ma + Mb <= 8192 &&
+    const bool mode1 = mode1_enabled && Ma + Mb >= 3584 && Ma + Mb <= kMode1ZeroUnpackMaxM &&
                        (Ma % 4 == 0) && 3 * ((Mb + 3) / 4) <= Mb;
     return enabled && direct_moe_ag && (is_hybrid_16k || mode1) &&
            packed_csr_ok && w1w3_direct_ok && shared_strided_ok &&

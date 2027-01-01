@@ -1742,11 +1742,34 @@ inline bool resolve_read_ahead_tail(const char* env, bool by_default) noexcept {
     return env != nullptr && env[0] != '\0' ? env[0] == '1' && env[1] == '\0' : by_default;
 }
 
-// DS41_OFFLOAD_READ_WINDOW=1, opt-in: a demand read that does not fit under the 96 MiB ceiling (six experts at W=1,
-// twelve at W=2) keeps the drive full: the next request goes out as soon as an earlier one has landed. Without it, such
-// a read waits for the read-ahead chunks, reads all W13, waits until the drive is empty, and then reads W2.
+// DS41_OFFLOAD_READ_WINDOW=1 (default on; "0" opts out): a demand read that does not fit under the 96 MiB ceiling
+// (six experts at W=1, twelve at W=2) keeps the drive full: the next request goes out once the queue opens past the
+// phase refill watermark (2 MiB while unsent W13 SQEs remain, 4 MiB during W2 tail). Without it, such a read waits
+// for the read-ahead chunks, reads all W13, waits until the drive is empty, and then reads W2.
+inline constexpr uint64_t kReadWindowRefillW13Bytes = 2ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kReadWindowRefillW2Bytes  = 4ULL * 1024ULL * 1024ULL;
+
 inline bool resolve_read_window(const char* env) noexcept {
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
+    if (env == nullptr || env[0] == '\0') return true;
+    return env[0] == '1' && env[1] == '\0';
+}
+
+inline constexpr bool should_refill_read_window(
+    uint32_t sent,
+    uint32_t w13_real,
+    uint32_t combined_real,
+    uint64_t used_bytes,
+    uint64_t next_sqe_len,
+    uint32_t total_inflight_reads,
+    uint64_t ceiling_bytes = kBlkMqMaxInflightBytes
+) noexcept {
+    if (sent >= combined_real) return true;
+    if (total_inflight_reads == 0u) return true;
+    if (used_bytes + next_sqe_len > ceiling_bytes) return false;
+    if (sent + 1u == w13_real) return true;
+    const uint64_t watermark = (sent < w13_real) ? kReadWindowRefillW13Bytes : kReadWindowRefillW2Bytes;
+    const uint64_t free_bytes = ceiling_bytes - used_bytes;
+    return free_bytes >= watermark || next_sqe_len >= watermark;
 }
 
 struct Tp2NvmeEngineConfig {
@@ -2466,7 +2489,15 @@ public:
                     if (in_pieces) arb_guard.release(exp_len);
                     if (g == gen_w13) notify_w13();
                 }
-                if (sent < combined_sqes && !send_next()) return false;
+                if (sent < combined_sqes) {
+                    const uint64_t ours = bytes_inflight + read_ahead_inflight_bytes_locked();
+                    const uint64_t used = std::max<uint64_t>(ours, arbiter_ ? arbiter_->total_inflight_bytes() : 0u);
+                    const uint64_t next_len = (sent < combined_real) ? wave_scratch_[sent].len : 0ULL;
+                    const uint32_t inflight_total = reads_inflight + read_ahead_inflight_locked();
+                    if (!window || should_refill_read_window(sent, w13_real, combined_real, used, next_len, inflight_total)) {
+                        if (!send_next()) return false;
+                    }
+                }
             }
 
             arb_guard.release_all();

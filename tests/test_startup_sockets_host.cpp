@@ -12,7 +12,8 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
-#include "ds41_c1_gpu_pipeline.cuh"
+#include <fstream>
+#include <iterator>
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_fork_wire.hpp"
@@ -269,6 +270,26 @@ void test_idle_control() {
                 CHECK(option(IPPROTO_TCP, TCP_KEEPCNT) == 6);
             }
         }
+    }
+    // DS41_LINK_GUARD default-ON parser and 14_c_api.cuh wiring
+    CHECK(ds41::ctrl::parse_link_guard_str(nullptr));
+    CHECK(ds41::ctrl::parse_link_guard_str(""));
+    CHECK(ds41::ctrl::parse_link_guard_str("1"));
+    CHECK(ds41::ctrl::parse_link_guard_str("on"));
+    CHECK(ds41::ctrl::parse_link_guard_str("ON"));
+    CHECK(ds41::ctrl::parse_link_guard_str("true"));
+    CHECK(ds41::ctrl::parse_link_guard_str("TRUE"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("0"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("off"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("OFF"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("false"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("FALSE"));
+    CHECK(!ds41::ctrl::parse_link_guard_str("invalid"));
+    {
+        std::ifstream api("src/engine/14_c_api.cuh");
+        CHECK(api.is_open());
+        const std::string src((std::istreambuf_iterator<char>(api)), std::istreambuf_iterator<char>());
+        CHECK(src.find("const bool want_guard = ds41::ctrl::link_guard_enabled_from_env();") != std::string::npos);
     }
     std::puts("[PASS] idle controls, unanimous guard, unread data, missing last worker");
 }

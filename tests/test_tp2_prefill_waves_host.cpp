@@ -790,8 +790,12 @@ void test_wiring() {
           !has(fwd, "p32k_group_.world != 0 ? 1ULL : 0ULL"));
     // Every constant that decides about groups is part of what the ranks compare.
     uint64_t h = 14695981039346656037ull;
-    for (const uint64_t v : {ds41::w2_group::kMapRevision, uint64_t(ds41::w2_group::kPairGain), uint64_t(ds41::w2_group::kVisitCost),
-                             uint64_t(ds41::w2_group::kFixedCost), uint64_t(ds41::w2_group::kMinSavedVisits), uint64_t(ds41::w2_group::kMaxTail)})
+    for (const uint64_t v : {ds41::w2_group::kMapRevision, ds41::w2_group::kKeyPolicy,
+                             uint64_t(ds41::w2_group::kPairGain), uint64_t(ds41::w2_group::kVisitCost),
+                             uint64_t(ds41::w2_group::kFixedCost), uint64_t(ds41::w2_group::kMinSavedVisits),
+                             uint64_t(ds41::w2_group::kScoreAlpha), uint64_t(ds41::w2_group::kScoreBeta),
+                             uint64_t(ds41::w2_group::kScoreGamma), uint64_t(ds41::w2_group::kMinQuarterScore),
+                             uint64_t(ds41::w2_group::kMaxTail)})
         h = (h ^ v) * 1099511628211ull;
     CHECK(ds41::w2_group::agreement_tag() == h);
 }
@@ -897,8 +901,11 @@ void test_w2_group_plan() {
         for (const char* v : {"0", "2", "x", "01", "1 "}) CHECK(!wg::parse_switch(v, on));
         CHECK(wg::parse_switch("1", on));
     }
-    // Two nodes only, and no other number is told that it ignores a switch nobody set.
-    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).w2_groups == (w == 2) && wg::world_ok(w) == (w == 2));
+    // Two and four nodes default w2_groups on; world_ok (halves) is two nodes only, pair_world_ok (quarters) is four nodes only.
+    for (int w = 1; w <= 4; ++w) {
+        CHECK(ds41::tp::tp_feature_policy(w).w2_groups == (w == 2 || w == 4) &&
+              wg::world_ok(w) == (w == 2) && wg::pair_world_ok(w) == (w == 4));
+    }
     CHECK(!wg::world_ok(1) && wg::world_ok(2) && !wg::world_ok(3) && !wg::world_ok(4));
     const auto plan = [](int rows, int world = 2, int packets = 20) { return wg::plan_halves(rows, 5120, 12u << 20, world, packets); };
     for (const int world : {1, 3, 4}) CHECK(!plan(16384, world).valid);
@@ -935,8 +942,10 @@ void test_w2_group_plan() {
     // The tables do not touch each other.
     std::vector<int32_t> mem(wg::Tables::bytes(16388) / 4u + 1u);
     const auto t = wg::Tables::in(mem.data(), 16388);
-    const int32_t* const order[] = {t.saved, t.key, t.order, t.new_of, t.old_of, t.own, t.hist, t.bounds, t.row13, t.row2, reinterpret_cast<int32_t*>(t.rw)};
+    const int32_t* const order[] = {t.saved, t.delta_tiles, t.delta_runs, t.fault, t.key, t.key2, t.tmp, t.order,
+                                    t.new_of, t.old_of, t.own, t.hist, t.bounds, t.row13, t.row2, reinterpret_cast<int32_t*>(t.rw)};
     CHECK(t.saved == mem.data() && std::is_sorted(std::begin(order), std::end(order)));
+    CHECK(t.delta_tiles == t.saved + 1 && t.delta_runs == t.saved + 2 && t.fault == t.saved + 3);
     CHECK(t.bounds - t.hist >= static_cast<ptrdiff_t>(2u * wg::Tables::strips(8194) * 384u) && t.row13 - t.bounds == 5 * 384);
     CHECK(t.slot + 16388u * 6u <= reinterpret_cast<uint8_t*>(mem.data() + mem.size()) && wg::Tables::bytes(18436) < (3u << 20));
 }
@@ -1043,7 +1052,15 @@ void test_w2_quarters() {
     const std::array<int, 4> parts{9216, 7168, 9216, 7168};
     for (const int world : {1, 2, 3}) CHECK(wg::quarters(parts, world).world == 0);
     CHECK(wg::quarters({9216, 7168, 9216, 7167}, 4).world == 0 && wg::quarters({9216, 7168, 0, 7168}, 4).world == 0); // padding, no part
-    CHECK(wg::quarters({9216, 7168, 7168, 9216}, 4).world == 0 && wg::quarters({9216, 7168, 9216, 9216}, 4).world == 0);
+    // Extended quarters(): A2 < F1 (e.g. 32,000 = {9216,7168,8704,6912}) and A2 + B2 > 4096 are valid while
+    // last <= kMaxTail, swap_span <= kMaxTail, swap_span <= own - last, and own <= 65536.
+    CHECK(wg::quarters({9216, 7168, 8704, 6912}, 4).world == 4 &&
+          wg::quarters({9216, 7168, 7168, 9216}, 4).world == 4 &&
+          wg::quarters({9216, 7168, 9216, 9216}, 4).world == 4);
+    CHECK(wg::quarters({9216, 7168, 9216, 4 * (wg::kMaxTail + 1)}, 4).world == 0 &&
+          wg::quarters({4 * (wg::kMaxTail + 1), 7168, 9216, 7168}, 4).world == 0 &&
+          wg::quarters({9216, 7168, 4 * (wg::kMaxTail + 1), 7168}, 4).world == 0 &&
+          wg::quarters({9216, 4 * 60000, 9216, 7168}, 4).world == 0);
     const auto l = wg::quarters(parts, 4);
     CHECK(l.world == 4 && l.rows == 32768 && l.own == 8192 && l.places() == l.rows && l.n_from == 4 && l.n_to == 4);
     int first = 0;
@@ -1063,19 +1080,24 @@ void test_w2_quarters() {
         const auto c = csr_of(rows);
         for (const int self : {0, 3}) {
             int saved = 0;
-            const auto map = ref::make_quarters(l, c, self, -100000, &saved);
+            wg::JudgeCounts jc{};
+            const auto map = ref::make_quarters(l, c, self, wg::kMinSavedVisits, &saved, &jc);
             CHECK(ref::check_map(l, c, map, self).empty() && !ref::first_part_in_last_set(l, map));
-            CHECK((saved >= wg::kMinSavedVisits) == (kind == 1)); // only topics that were in every part save many visits
+            CHECK(saved == jc.dv && wg::quarters_accept(jc.dv, jc.dt, jc.dr)); // P3 accepts positive net post-swap score across all 3 distributions
+            if (kind == 1) CHECK(jc.dv >= 800 && jc.dt >= 400);
             // Without the exchange the last set does have rows of the first part, and the check says so.
             CHECK(ref::first_part_in_last_set(l, ref::sort_rows(l, c, self)));
-            // On a no every table is that of the pass without a map.
+            // On a no (visit floor or score threshold) every table is that of the pass without a map.
             const auto same = ref::make_quarters(l, c, self, saved + 1);
-            CHECK(ref::check_map(l, c, same, self).empty() && same.row13 == c.rows && same.row2 == c.rows && same.rw == c.rw && same.slot == c.slot);
-            for (int i = 0; i < l.own; ++i) CHECK(same.own[static_cast<size_t>(i)] == i);
-            for (size_t i = 0; i < c.eids.size(); ++i) {
-                for (int g = 0; g < 4; ++g) {
-                    const auto from = c.rows.begin() + c.offs[i], to = c.rows.begin() + c.offs[i + 1];
-                    CHECK(same.bounds[static_cast<size_t>(g) * 384u + i] == std::lower_bound(from, to, l.from[g].first) - c.rows.begin());
+            const auto same_score = ref::make_quarters(l, c, self, wg::kMinSavedVisits, nullptr, nullptr, wg::quarters_score(jc.dv, jc.dt, jc.dr));
+            for (const auto& id : {same, same_score}) {
+                CHECK(ref::check_map(l, c, id, self).empty() && id.row13 == c.rows && id.row2 == c.rows && id.rw == c.rw && id.slot == c.slot);
+                for (int i = 0; i < l.own; ++i) CHECK(id.own[static_cast<size_t>(i)] == i);
+                for (size_t i = 0; i < c.eids.size(); ++i) {
+                    for (int g = 0; g < 4; ++g) {
+                        const auto from = c.rows.begin() + c.offs[i], to = c.rows.begin() + c.offs[i + 1];
+                        CHECK(id.bounds[static_cast<size_t>(g) * 384u + i] == std::lower_bound(from, to, l.from[g].first) - c.rows.begin());
+                    }
                 }
             }
             // A row that is exchanged with one of another rank, and one of the first part that stays behind.

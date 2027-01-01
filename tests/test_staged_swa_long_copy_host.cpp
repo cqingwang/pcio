@@ -550,10 +550,16 @@ void test_edit_copy_long_and_cost_model() {
         return c;
     };
 
-    // Shipped default unchanged
+    // Shipped defaults: W in {3, 4} enable long copy (127), W <= 2 stay 15/off.
     {
         const Config c = cfg_with(nullptr, nullptr, nullptr);
-        CHECK(c.max_k == 15 && c.max_chats == 0 && !c.long_enabled() && c.long_max_k == 0, "default config");
+        CHECK(c.max_k == 127 && c.max_chats == 0 && c.long_enabled() && c.long_max_k == 127, "default W=4 config");
+        const Config c3 = Config::from_env(3);
+        const Config c2 = Config::from_env(2);
+        const Config c1 = Config::from_env(1);
+        CHECK(c3.max_k == 127 && c3.long_enabled() && c3.long_max_k == 127, "default W=3 enables 127");
+        CHECK(c2.max_k == 15 && !c2.long_enabled() && c2.long_max_k == 0, "default W=2 stays 15");
+        CHECK(c1.max_k == 15 && !c1.long_enabled() && c1.long_max_k == 0, "default W=1 stays 15");
     }
     {
         const Config c = cfg_with(nullptr, "0", "32");
@@ -569,7 +575,11 @@ void test_edit_copy_long_and_cost_model() {
     }
     {
         const Config c = cfg_with(nullptr, "999", "128");
-        CHECK(c.max_k == 191 && c.max_chats == 64, "long=999 clamps to 191, chats to 64");
+        CHECK(c.max_k == 191 && c.max_chats == 128 && c.several(128), "long=999 clamps to 191, chats up to 128");
+    }
+    {
+        const Config c = cfg_with(nullptr, "999", "256");
+        CHECK(c.max_k == 191 && c.max_chats == 128 && !c.several(129), "long=999 chats=256 clamps to 128");
     }
     {
         const Config c = cfg_with("0", "1", "16");
@@ -611,23 +621,72 @@ void test_edit_copy_long_and_cost_model() {
         [&](int n) { return ds41::staged_swa::long_copy_step_ms(v2, n, 0.0, saved); });
     const int k_snapped = ds41::staged_swa::snap_long_copy_k(k_long, 191);
 
-    CHECK(k_long >= k_primary && k_long >= 127,
-          "expected long_copy_step_ms (%d) >= primary_ms (%d) and >= 127", k_long, k_primary);
-    CHECK(ds41::staged_swa::long_copy_step_ms(v2, 127, 0.0, 0.0) <= v2.primary_ms(127),
-          "long_copy_step_ms must not exceed primary_ms at high M");
-    const int k_primary_high = ds41::edit_copy::best_length(
-        d, /*rate=*/0.65, 1.0, 1.0 - ds41::edit_copy::kFrontMargin, 0.0,
-        [&](int n) { return v2.primary_ms(n) - saved; });
-    const int k_long_high = ds41::edit_copy::best_length(
-        d, /*rate=*/0.65, 1.0, 1.0 - ds41::edit_copy::kFrontMargin, 0.0,
-        [&](int n) { return ds41::staged_swa::long_copy_step_ms(v2, n, 0.0, saved); });
-    CHECK(k_long_high > k_primary_high && k_long_high >= 96,
-          "at high neural rate, expected long (%d) > primary (%d)", k_long_high, k_primary_high);
+    CHECK(k_long >= 127 && k_primary >= 127,
+          "expected confirmed verbatim copy to pick >= 127 under long_copy_step_ms (%d) and primary_ms (%d)",
+          k_long, k_primary);
+    // Live-calibrated M=16 -> M>=17 staged-SWA entry cliff prevents marginal false-positive copies
+    // from crossing K > 15 while keeping high-confidence verbatim copies > 127.
+    const double t_m16 = ds41::staged_swa::long_copy_step_ms(v2, ds41::kv_layout::kMaxCopyK, 0.0, 0.0);
+    const double t_m17 = ds41::staged_swa::long_copy_step_ms(v2, ds41::kv_layout::kMaxCopyK + 1, 0.0, 0.0);
+    CHECK(t_m17 - t_m16 >= ds41::staged_swa::kDefaultTp4StagedEntryMs + ds41::staged_swa::kDefaultTp4LongCopyMarginalMs - 1e-9,
+          "expected M=16->17 staged-SWA transition cliff (%.2f -> %.2f)", t_m16, t_m17);
+    {
+        // Weak decaying draft (p=0.80 per token): must NOT cross K > 15 into staged-SWA!
+        ds41::edit_copy::Draft weak_d{};
+        weak_d.n = 64;
+        for (int j = 0; j < weak_d.n; ++j) { weak_d.token[j] = 500 + j; weak_d.p[j] = 0.80f; }
+        const int k_weak_long = ds41::edit_copy::best_length(
+            weak_d, neural_rate, 1.0, 1.0 - ds41::edit_copy::kFrontMargin, 0.0,
+            [&](int n) { return ds41::staged_swa::long_copy_step_ms(v2, n, 0.0, saved); });
+        CHECK(k_weak_long <= ds41::kv_layout::kMaxCopyK,
+              "weak p=0.80 draft must stay <= 15, got %d", k_weak_long);
+    }
     CHECK(ds41::runtime::is_canonical_decode_bucket(k_snapped + 1),
           "snapped M=%d must be a canonical CUDA graph bucket", k_snapped + 1);
     CHECK(ds41::staged_swa::snap_long_copy_k(67, 191) == 63, "snap 67 -> 63");
     CHECK(ds41::staged_swa::snap_long_copy_k(191, 191) == 191, "snap 191 -> 191");
     CHECK(ds41::staged_swa::snap_long_copy_k(13, 191) == 13, "snap <=15 unchanged");
+
+    // Exhaustive K <= 15 bit-exact parity with primary_ms() + global strict monotonicity (0..191)
+    // + calibrated M=16->17 staged-SWA transition cliff across ws = {1, 2, 4}.
+    for (int ws : {1, 2, 4}) {
+        const auto cv = ds41::c1::TreeCostV2Config::from_env({}, ws);
+        const double sv = ds41::edit_copy::drafter_ms(ws, 5);
+        for (int k = 0; k <= ds41::kv_layout::kMaxCopyK; ++k) {
+            const double got0 = ds41::staged_swa::long_copy_step_ms(cv, k, 0.0, 0.0);
+            const double exp0 = std::max(5.0, cv.primary_ms(k));
+            CHECK(got0 == exp0, "ws=%d k=%d long_copy_step_ms (%.6f) != primary_ms (%.6f)", ws, k, got0, exp0);
+            const double got1 = ds41::staged_swa::long_copy_step_ms(cv, k, 0.5, sv);
+            const double exp1 = std::max(5.0, cv.primary_ms(k) + 0.5 - sv);
+            CHECK(got1 == exp1, "ws=%d k=%d shifted long_copy_step_ms (%.6f) != primary_ms (%.6f)", ws, k, got1, exp1);
+        }
+        for (int k = 0; k < ds41::staged_swa::kMaxCopyKLong; ++k) {
+            const double t0 = ds41::staged_swa::long_copy_step_ms(cv, k, 0.0, 0.0);
+            const double t1 = ds41::staged_swa::long_copy_step_ms(cv, k + 1, 0.0, 0.0);
+            CHECK(t1 > t0, "ws=%d long_copy_step_ms non-monotonic at k=%d->%d (%.4f -> %.4f)",
+                  ws, k, k + 1, t0, t1);
+        }
+        const double tk15 = ds41::staged_swa::long_copy_step_ms(cv, ds41::kv_layout::kMaxCopyK, 0.0, 0.0);
+        const double tk16 = ds41::staged_swa::long_copy_step_ms(cv, ds41::kv_layout::kMaxCopyK + 1, 0.0, 0.0);
+        CHECK(tk16 - tk15 >= ds41::staged_swa::kDefaultTp4StagedEntryMs,
+              "ws=%d missing staged-SWA entry cliff at k=15->16 (%.4f -> %.4f)", ws, tk15, tk16);
+    }
+    // Structured-like K <= 15 draft must select identical length under long_copy_step_ms vs primary_ms.
+    {
+        ds41::edit_copy::Draft short_d{};
+        short_d.n = 15;
+        for (int j = 0; j < short_d.n; ++j) {
+            short_d.token[j] = 100 + j;
+            short_d.p[j] = (j < 6) ? 0.90f : 0.78f;
+        }
+        const int kp = ds41::edit_copy::best_length(
+            short_d, neural_rate, 1.0, 1.0 - ds41::edit_copy::kFrontMargin, 0.0,
+            [&](int n) { return v2.primary_ms(n) - saved; });
+        const int kl = ds41::edit_copy::best_length(
+            short_d, neural_rate, 1.0, 1.0 - ds41::edit_copy::kFrontMargin, 0.0,
+            [&](int n) { return ds41::staged_swa::long_copy_step_ms(v2, n, 0.0, saved); });
+        CHECK(kp == kl, "K<=15 best_length diverged under long_copy_step_ms: kp=%d kl=%d", kp, kl);
+    }
 
     // Verify DS41_EDIT_COPY_LONG composes cleanly with DS41_EDIT_COPY_JSON.
     {
@@ -747,7 +806,93 @@ void test_front_multislot_copy_bypass() {
         CHECK(bonus_slot[0] == 0 && bonus_slot[1] == 1 && bonus_slot[2] == 2 && bonus_slot[3] == 3,
               "epoch rotation failed: %d,%d,%d,%d", bonus_slot[0], bonus_slot[1], bonus_slot[2], bonus_slot[3]);
     }
-    std::printf("[PASS] multi-slot front-of-step copy bypass (C=16 all-copy/mixed, C=64, fairness)\n");
+    // Case F: Active-128 (128 chats, ordinary M<=512 cap with room<=15) distributes spare rows cleanly.
+    {
+        std::vector<FrontCopyCandidate> cands(128);
+        for (int i = 0; i < 128; ++i) {
+            cands[static_cast<size_t>(i)] = make_strong_cand(ds41::kv_layout::kMaxCopyK, 0.90f, 3, 2.0f);
+        }
+        std::vector<FrontCopyDecision> decs;
+        const auto sum = ds41::staged_swa::plan_front_multislot_copies(
+            cands, /*verify_limit=*/512, 2, 0.5f, 0.2, 0ULL, decs);
+        CHECK(sum.winners == 128 && sum.all_slots_bypass && sum.total_copy_rows == 384,
+              "128-chat front copy fills 384 spare rows (M=512 total): got w=%d rows=%d",
+              sum.winners, sum.total_copy_rows);
+        for (int i = 0; i < 128; ++i) {
+            CHECK(decs[static_cast<size_t>(i)].chosen_k == 3, "128-chat fair share k=3 at slot %d", i);
+        }
+    }
+    // Case G: Tight-budget atomic min_copy_k admission (B=128, planned_neural_k=1) — zero row overflow
+    // and no wasted 1-row grants when spare_rows allows K=2 on winners.
+    {
+        std::vector<FrontCopyCandidate> cands(128);
+        for (int i = 0; i < 64; ++i) cands[static_cast<size_t>(i)] = make_strong_cand(15, 0.99f, 1, 0.8f);
+        for (int i = 64; i < 128; ++i) {
+            cands[static_cast<size_t>(i)].eligible = false;
+            cands[static_cast<size_t>(i)].planned_neural_k = 1;
+            cands[static_cast<size_t>(i)].expected_neural_acc = 0.8f;
+        }
+        // verify_limit=256: 128 roots + 128 planned neural = 256 (0 headroom -> delta +1 cannot steal neural rows).
+        std::vector<FrontCopyDecision> decs256;
+        const auto s256 = ds41::staged_swa::plan_front_multislot_copies(
+            cands, /*verify_limit=*/256, 2, 0.5f, 0.2, 0ULL, decs256);
+        int total256 = 128;
+        for (int i = 0; i < 128; ++i) {
+            total256 += decs256[static_cast<size_t>(i)].bypass_neural
+                ? decs256[static_cast<size_t>(i)].chosen_k : cands[static_cast<size_t>(i)].planned_neural_k;
+        }
+        CHECK(s256.winners == 0 && total256 <= 256,
+              "B=128 verify_limit=256 zero headroom must not overflow (w=%d total=%d)", s256.winners, total256);
+
+        // verify_limit=320: headroom=64 -> all 64 copy winners atomically admitted at K=2 (total=320)!
+        std::vector<FrontCopyDecision> decs320;
+        const auto s320 = ds41::staged_swa::plan_front_multislot_copies(
+            cands, /*verify_limit=*/320, 2, 0.5f, 0.2, 0ULL, decs320);
+        int total320 = 128;
+        for (int i = 0; i < 128; ++i) {
+            total320 += decs320[static_cast<size_t>(i)].bypass_neural
+                ? decs320[static_cast<size_t>(i)].chosen_k : cands[static_cast<size_t>(i)].planned_neural_k;
+        }
+        CHECK(s320.winners == 64 && s320.total_copy_rows == 128 && total320 == 320,
+              "B=128 verify_limit=320 admits all 64 copy winners at K=2 (w=%d rows=%d total=%d)",
+              s320.winners, s320.total_copy_rows, total320);
+
+        // Over-reserved neural cap (B=16, planned_neural_k=5 -> 80 neural rows > row_budget 48 / 64):
+        // row-saving copy swaps (delta = 2 - 5 = -3 <= 0) must still admit all 16 copy winners!
+        std::vector<FrontCopyCandidate> c16_over(16);
+        for (int i = 0; i < 16; ++i) c16_over[static_cast<size_t>(i)] = make_strong_cand(15, 0.99f, 5, 3.0f);
+        for (int vlim : {64, 80, 95}) {
+            std::vector<FrontCopyDecision> decs_over;
+            const auto so = ds41::staged_swa::plan_front_multislot_copies(
+                c16_over, /*verify_limit=*/vlim, 2, 0.5f, 0.2, 0ULL, decs_over);
+            CHECK(so.all_slots_bypass && so.winners == 16 && so.total_copy_rows == vlim - 16,
+                  "B=16 over-reserved vlim=%d must admit all 16 copy winners (w=%d rows=%d)",
+                  vlim, so.winners, so.total_copy_rows);
+        }
+    }
+    // Case H: materialize_unselected_copy_previews honors neural_slot_k and verifies exact budget.
+    {
+        std::vector<FrontCopyCandidate> previews(16);
+        std::vector<int> neural_k(16, 0);
+        for (int i = 0; i < 8; ++i) previews[static_cast<size_t>(i)] = make_strong_cand(12, 0.99f, 0, 0.0f);
+        for (int i = 8; i < 16; ++i) {
+            previews[static_cast<size_t>(i)] = make_strong_cand(12, 0.99f, 5, 2.0f);
+            neural_k[static_cast<size_t>(i)] = 5; // selected for neural -> must NOT be overwritten
+        }
+        std::vector<FrontCopyDecision> decs;
+        const auto sum = ds41::staged_swa::materialize_unselected_copy_previews(
+            previews, neural_k, /*verify_limit=*/192, 2, 0.5f, 0ULL, decs);
+        CHECK(sum.winners == 8 && sum.remaining_neural == 8 && sum.total_copy_rows == 96,
+              "C=16 mixed materialize: w=%d rem=%d rows=%d", sum.winners, sum.remaining_neural, sum.total_copy_rows);
+        for (int i = 0; i < 8; ++i) {
+            CHECK(decs[static_cast<size_t>(i)].bypass_neural && decs[static_cast<size_t>(i)].chosen_k == 12,
+                  "unselected copy slot %d materialized K=12", i);
+        }
+        for (int i = 8; i < 16; ++i) {
+            CHECK(!decs[static_cast<size_t>(i)].bypass_neural, "selected neural slot %d untouched", i);
+        }
+    }
+    std::printf("[PASS] multi-slot front-of-step copy bypass (C=16 all-copy/mixed, C=64, C=128, fairness, materialize)\n");
 }
 
 } // namespace

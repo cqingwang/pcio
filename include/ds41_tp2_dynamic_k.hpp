@@ -93,11 +93,17 @@ struct DynamicKConfig {
 // Step prices for the row budget (ds41_profiled_budget.hpp): the knapsack's own, after a draft pass that is paid already.
 struct RowCost {
     KnapsackPhysics phys{};
-    double          p_cold   = 0.0;
-    double          draft_ms = 0.0;
+    double          p_cold         = 0.0;
+    double          draft_ms       = 0.0;
+    float           ctx_ms_per_1k  = 0.0f;
+    float           ctx_max_tokens = 8192.0f;
 
-    float step_ms(int rows, int requests, int /*drafting*/, float /*mean_ctx*/) const noexcept {
-        return static_cast<float>(draft_ms + KnapsackKAllocator::ver_ms_at(
+    float step_ms(int rows, int requests, int /*drafting*/, float mean_ctx) const noexcept {
+        const float ctx = (ctx_ms_per_1k > 0.0f && std::isfinite(mean_ctx))
+            ? std::max(0.0f, std::min(mean_ctx, ctx_max_tokens))
+            : 0.0f;
+        const double ctx_ms = static_cast<double>(ctx_ms_per_1k) * static_cast<double>(ctx) / 1000.0;
+        return static_cast<float>(draft_ms + ctx_ms + KnapsackKAllocator::ver_ms_at(
             static_cast<uint32_t>(rows), static_cast<uint32_t>(requests), p_cold, phys));
     }
 };
@@ -509,8 +515,24 @@ public:
         return phys;
     }
 
-    RowCost row_cost(uint32_t drafters, uint32_t depth) const noexcept {
-        return {knapsack_physics(), p_cold_ewma_, cfg_.prices.each.draft_ms(drafters, depth)};
+    RowCost row_cost(
+        uint32_t drafters,
+        uint32_t depth,
+        float ctx_ms_per_1k = 0.0f,
+        float ctx_max_tokens = 8192.0f
+    ) const noexcept {
+        return {knapsack_physics(), p_cold_ewma_, cfg_.prices.each.draft_ms(drafters, depth),
+                ctx_ms_per_1k, ctx_max_tokens};
+    }
+    bool widen_knapsack_for_budget(
+        const KnapsackStreamInput* streams,
+        int* slot_k_inout,
+        size_t n_streams,
+        int verify_limit,
+        int draft_row_limit
+    ) const noexcept {
+        return KnapsackKAllocator::widen_for_budget_option(
+            streams, slot_k_inout, n_streams, verify_limit, draft_row_limit, p_cold_ewma_, knapsack_physics());
     }
     unsigned row_plan() const noexcept { return cfg_.row_plan; }
     bool tail_price(int live, int batch) const noexcept { return cfg_.tail_price && live == 4 && batch == 4; }

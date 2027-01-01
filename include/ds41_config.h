@@ -132,8 +132,9 @@ inline constexpr uint64_t resolve_min_free_ram_mib(uint64_t cfg_min_free_ram_mib
 }
 inline constexpr uint64_t kOdirectAlignBytes = 65536; // 64 KiB O_DIRECT alignment
 
-// Batching limits (default 64 slots; opt-in up to 128 resident slots via DS41_MAX_SLOTS=128,
-// with at most kMaxActiveRequests = 64 running concurrently and the rest available for parked prefixes)
+// Batching limits (default 64 slots; up to 128 resident slots via DS41_MAX_SLOTS=128.
+// Active concurrency defaults to cfg.max_slots unless capped by DS41_MAX_ACTIVE_REQUESTS;
+// kMaxActiveRequests = 64 is the default active cap, single-tile DSpark width, and low FaultSink width.)
 inline constexpr int kMaxVerifyRows = 192;
 inline constexpr int kDsparkRouterWords = 8;
 inline constexpr int kDsparkRouterRows = 32 * kDsparkRouterWords;

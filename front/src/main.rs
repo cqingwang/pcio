@@ -12,12 +12,14 @@ mod encoding1214;
 mod ffi;
 mod json_schema;
 mod limits;
+mod memory_observer;
 mod pace;
 mod response_store;
 mod responses;
 mod sha256;
 mod think_budget;
 mod tokenizer1214;
+mod tool_recall;
 mod vision;
 mod vision_cache;
 mod waitlist;
@@ -98,6 +100,13 @@ mod posix_shutdown {
     extern "C" {
         fn signal(sig: i32, handler: usize) -> usize;
         fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+
+    /// Raise the kernel accept queue on an already-listening socket above Rust std's hardcoded 128.
+    /// OS still clamps to `net.core.somaxconn`.
+    pub fn set_listen_backlog(fd: RawFd, backlog: i32) -> bool {
+        unsafe { listen(fd, backlog) == 0 }
     }
 
     const SIG_DFL: usize = 0;
@@ -318,12 +327,88 @@ fn default_lib_path() -> &'static str {
     path
 }
 
-fn parse_cli_args(args: &[String]) -> Result<CliConfig, String> {
-    let slots = std::env::var_os("DS41_MAX_SLOTS");
-    parse_cli_with_slots(args, slots.as_ref().map(|s| s.to_string_lossy()).as_deref())
+#[derive(Debug, PartialEq)]
+enum CliParseOutcome {
+    Run(Box<CliConfig>),
+    Help,
+    Version,
 }
 
+fn cli_usage_text() -> &'static str {
+    concat!(
+        "Usage: ds41-serve [OPTIONS]\n\n",
+        "Native OpenAI/Anthropic-compatible HTTP frontend for libds41_fast.so.\n",
+        "For multi-node deployments, prefer scripts/cluster_start.sh.\n\n",
+        "Options:\n",
+        "  --lib PATH                Path to libds41_fast.{so,dylib} (default: ../build/libds41_mock.{so,dylib})\n",
+        "  --bind HOST:PORT          Rank-0 HTTP bind address (default: 127.0.0.1:18899; loopback only unless --allow-remote-bind)\n",
+        "  --allow-remote-bind       Allow binding HTTP on a non-loopback address\n",
+        "  --rank N                  TP rank index in 0..world_size-1 (default: 0)\n",
+        "  --world-size N            TP world size, 1..4 (default: 4)\n",
+        "  --worker                  Run as worker rank (no HTTP listener; implied when --rank > 0)\n",
+        "  --pack PATH               Path to rank<r>.ds41 model pack\n",
+        "  --tokenizer PATH          Path to checkpoint tokenizer.json (required on rank 0)\n",
+        "  --peers LIST              Comma-separated rank IPv4:port peers\n",
+        "  --verbs LIST              Comma-separated RDMA <ib_dev>:<gid_idx> devices\n",
+        "  --max-slots N             Resident slot count 1..128 (default: 128 on TP=4, 64 on TP=3, 16 on TP=1/2; overrides DS41_MAX_SLOTS)\n",
+        "  --model-name NAME         Override served model ID (default: deepseek-v4.1-flash-1214)\n",
+        "  --vision / --no-vision    Enable or disable native 1214 Vision (default: --vision)\n",
+        "  --vision-pack PATH        External vision_1214.ds41 override on rank 0\n",
+        "  --glp PATH                Opt-in Weightless GLP GGUF v3 vector file\n",
+        "  --glp-alpha FLOAT         Optional GLP steering alpha in 0.0..=8.0 (requires --glp)\n",
+        "  --glp-dual-model          Serve both stock and GLP-steered models (requires --glp)\n",
+        "  --glp-model-name NAME     Model ID for GLP model (implies --glp-dual-model)\n",
+        "  --allow-scaffold          Permit serving with a mock/scaffold library (tests only)\n",
+        "  -h, --help                Show this help text and exit\n",
+        "  -V, --version             Show version and C ABI revision and exit\n\n",
+        "Direct ds41-serve defaults differ from scripts/cluster_start.sh defaults\n",
+        "(e.g. direct DS41_KV_TOKENS=2097152, DS41_MIN_FREE_MIB=8192; see docs/running.md).\n",
+    )
+}
+
+fn cli_version_text() -> String {
+    format!(
+        "ds41-serve {} (c-abi {})",
+        env!("CARGO_PKG_VERSION"),
+        ffi::DS41_ABI_VERSION
+    )
+}
+
+fn parse_cli_outcome(args: &[String]) -> Result<CliParseOutcome, String> {
+    let slots = std::env::var_os("DS41_MAX_SLOTS");
+    parse_cli_outcome_with_slots(args, slots.as_ref().map(|s| s.to_string_lossy()).as_deref())
+}
+
+#[cfg(test)]
+fn parse_cli_args(args: &[String]) -> Result<CliConfig, String> {
+    match parse_cli_outcome(args)? {
+        CliParseOutcome::Run(cfg) => Ok(*cfg),
+        CliParseOutcome::Help => Err("help requested".to_string()),
+        CliParseOutcome::Version => Err("version requested".to_string()),
+    }
+}
+
+#[cfg(test)]
 fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliConfig, String> {
+    match parse_cli_outcome_with_slots(args, env_slots)? {
+        CliParseOutcome::Run(cfg) => Ok(*cfg),
+        CliParseOutcome::Help => Err("help requested".to_string()),
+        CliParseOutcome::Version => Err("version requested".to_string()),
+    }
+}
+
+fn default_max_slots(world_size: u32) -> u32 {
+    match world_size {
+        4 => 128,
+        3 => 64,
+        _ => 16,
+    }
+}
+
+fn parse_cli_outcome_with_slots(
+    args: &[String],
+    env_slots: Option<&str>,
+) -> Result<CliParseOutcome, String> {
     let mut cli_slots = None;
     let mut seen_vision = false;
     let mut seen_no_vision = false;
@@ -337,7 +422,7 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
         peers: None,
         verbs: None,
         tokenizer: None,
-        max_slots: 64,
+        max_slots: 128,
         model_name: None,
         glp: None,
         glp_alpha: None,
@@ -353,6 +438,12 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
     let mut i = 1usize;
     while i < args.len() {
         let arg = args[i].as_str();
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliParseOutcome::Help);
+        }
+        if arg == "--version" || arg == "-V" {
+            return Ok(CliParseOutcome::Version);
+        }
         if arg == "--worker" {
             cfg.worker = true;
             i += 1;
@@ -512,6 +603,8 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
             .ok()
             .filter(|n| (1..=128).contains(n))
             .ok_or_else(|| "--max-slots / DS41_MAX_SLOTS must be an integer in 1..128".to_string())?;
+    } else {
+        cfg.max_slots = default_max_slots(cfg.world_size);
     }
     if cfg.rank >= cfg.world_size {
         return Err(format!(
@@ -537,7 +630,7 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
             ));
         }
     }
-    Ok(cfg)
+    Ok(CliParseOutcome::Run(Box::new(cfg)))
 }
 
 // ============================================================================
@@ -552,6 +645,9 @@ enum JsonVal {
     Num(NumText),
     Str(String),
     Arr(Vec<JsonVal>),
+    // Compact validated representation for top-level `"prompt"` integer token-ID arrays
+    // (4 B/token instead of 32 B `JsonVal` + `NumText` re-parse).
+    IntArr(Vec<i32>),
     Obj(Vec<(String, JsonVal)>),
 }
 
@@ -677,6 +773,19 @@ impl JsonVal {
             JsonVal::Arr(items) => {
                 let items: Vec<String> = items.iter().map(|v| v.write_json(space, number)).collect();
                 format!("[{}]", items.join(&format!(",{space}")))
+            }
+            JsonVal::IntArr(items) => {
+                let sep = format!(",{space}");
+                let mut out = String::with_capacity(2 + items.len() * (4 + sep.len()));
+                out.push('[');
+                for (i, n) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&sep);
+                    }
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{n}"));
+                }
+                out.push(']');
+                out
             }
             JsonVal::Obj(entries) => {
                 let entries: Vec<String> = last_values(entries)
@@ -939,6 +1048,89 @@ impl<'a> JsonParser<'a> {
             }
         }
     }
+    // Validated fast-path for top-level `"prompt": [11000, 11001, ...]`.
+    // Parses canonical RFC 8259 non-negative i32 arrays directly into `JsonVal::IntArr(Vec<i32>)`
+    // while enforcing the exact same depth and value budget (`self.left`). Any non-integer,
+    // negative, float, overflow, leading-zero, or syntax edge case restores parser state and
+    // falls back to general `parse_val(depth)` for bit-identical behavior and error messages.
+    fn parse_prompt_val(&mut self, depth: usize) -> Result<JsonVal, String> {
+        self.skip_ws();
+        if self.b.get(self.pos) != Some(&b'[') {
+            return self.parse_val(depth);
+        }
+        if depth > 64 {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        let start_pos = self.pos;
+        let start_left = self.left;
+        self.left = self.left.saturating_sub(1);
+        if self.left == 0 {
+            return Err(limits::too_many_values());
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.b.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(Vec::new()));
+        }
+        let mut ids: Vec<i32> = Vec::new();
+        loop {
+            self.skip_ws();
+            self.left = self.left.saturating_sub(1);
+            if self.left == 0 {
+                return Err(limits::too_many_values());
+            }
+            let val: i32 = match self.b.get(self.pos) {
+                Some(&b'0') => {
+                    self.pos += 1;
+                    if matches!(self.b.get(self.pos), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+                        self.pos = start_pos;
+                        self.left = start_left;
+                        return self.parse_val(depth);
+                    }
+                    0
+                }
+                Some(&ch @ b'1'..=b'9') => {
+                    let mut acc = (ch - b'0') as u64;
+                    self.pos += 1;
+                    while let Some(&d @ b'0'..=b'9') = self.b.get(self.pos) {
+                        acc = acc.saturating_mul(10).saturating_add((d - b'0') as u64);
+                        self.pos += 1;
+                        if acc > i32::MAX as u64 {
+                            break;
+                        }
+                    }
+                    if acc > i32::MAX as u64
+                        || matches!(self.b.get(self.pos), Some(b'0'..=b'9' | b'.' | b'e' | b'E'))
+                    {
+                        self.pos = start_pos;
+                        self.left = start_left;
+                        return self.parse_val(depth);
+                    }
+                    acc as i32
+                }
+                _ => {
+                    self.pos = start_pos;
+                    self.left = start_left;
+                    return self.parse_val(depth);
+                }
+            };
+            ids.push(val);
+            self.skip_ws();
+            match self.b.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::IntArr(ids));
+                }
+                _ => {
+                    self.pos = start_pos;
+                    self.left = start_left;
+                    return self.parse_val(depth);
+                }
+            }
+        }
+    }
     fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, String> {
         self.pos += 1; // '{'
         let mut entries = Vec::new();
@@ -956,7 +1148,11 @@ impl<'a> JsonParser<'a> {
                 return Err("expected ':' in JSON object".to_string());
             }
             self.pos += 1;
-            let v = self.parse_val(depth)?;
+            let v = if depth == 1 && k == "prompt" {
+                self.parse_prompt_val(depth)?
+            } else {
+                self.parse_val(depth)?
+            };
             entries.push((k, v));
             self.skip_ws();
             match self.b.get(self.pos) {
@@ -1217,14 +1413,19 @@ fn parse_assistant_tool_calls(msg_obj: &JsonVal) -> Result<(Vec<dsml_parser::Too
             continue;
         };
         let namespace = tc.get("namespace").filter(|n| !matches!(n, JsonVal::Null)).or_else(|| func.get("namespace"));
-        calls.push(dsml_parser::ToolCall {
-            name: qualified_tool_name(name, namespace)?,
-            params: tool_arguments_to_params(func.get("arguments").or_else(|| func.get("input"))),
-        });
-        limits::check_values()?;
+        let qualified_name = qualified_tool_name(name, namespace)?;
         let id = tc.get("id").and_then(JsonVal::as_str).filter(|s| !s.is_empty())
-            .or_else(|| func.get("id").and_then(JsonVal::as_str));
-        ids.push(id.unwrap_or("").to_string());
+            .or_else(|| func.get("id").and_then(JsonVal::as_str))
+            .unwrap_or("");
+        let mut params = tool_arguments_to_params(func.get("arguments").or_else(|| func.get("input")));
+        limits::check_values()?;
+        if !id.is_empty() {
+            if let Some(recalled) = tool_recall::global().recall(id, &qualified_name, &params) {
+                params = recalled;
+            }
+        }
+        calls.push(dsml_parser::ToolCall { name: qualified_name, params });
+        ids.push(id.to_string());
     }
     Ok((calls, ids))
 }
@@ -1978,6 +2179,24 @@ impl StepBatch {
         tokens[..src.len()].copy_from_slice(src);
         Self::Inline { tokens, len: src.len() as u8 }
     }
+
+    fn push(&mut self, tok: ffi::Ds41StepToken) {
+        match self {
+            Self::Inline { tokens, len } => {
+                let n = *len as usize;
+                if n < tokens.len() {
+                    tokens[n] = tok;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(tokens.len() * 2);
+                    v.extend_from_slice(tokens);
+                    v.push(tok);
+                    *self = Self::Wide(v);
+                }
+            }
+            Self::Wide(v) => v.push(tok),
+        }
+    }
 }
 
 impl std::ops::Deref for StepBatch {
@@ -1994,6 +2213,8 @@ type StepResult = Result<StepBatch, i32>;
 
 /// The driver's end of the queue of one request. It never waits for the reader.
 struct StepSender {
+    // Logical admission reservation, released along with the active sender.
+    kv_tokens: usize,
     tx: mpsc::Sender<StepResult>,
     reserve: Arc<pace::Reserve>,
     max_unread: usize,
@@ -2002,7 +2223,7 @@ struct StepSender {
 impl StepSender {
     fn new(reserve: Arc<pace::Reserve>, max_unread: usize) -> (Self, Receiver<StepResult>) {
         let (tx, rx) = mpsc::channel();
-        (Self { tx, reserve, max_unread }, rx)
+        (Self { tx, reserve, max_unread, kv_tokens: 0 }, rx)
     }
 
     /// False: nobody reads any more, or the client of a stream reads too slowly; then its handler gets `SLOW_CLIENT` behind the
@@ -2174,9 +2395,48 @@ struct SubmitJob {
     client: waitlist::Client,
 }
 
+impl SubmitJob {
+    fn kv_tokens(&self) -> usize {
+        self.prompt_ids.len().saturating_add(self.params.max_tokens.max(0) as usize)
+    }
+}
+
 type PromptLogprobsResult = Result<ffi::PromptLogprobsOutput, GenerationError>;
 
+// A job can move between the inbox and the driver's local queue several times.
+// Keep its gauge with the job so cancellation, shutdown and faults release it too.
+struct ScoringActivity {
+    metrics: Arc<FrontendMetrics>,
+    running: bool,
+}
+
+impl ScoringActivity {
+    fn queued(metrics: &Arc<FrontendMetrics>) -> Self {
+        metrics.state.lock().unwrap_or_else(|e| e.into_inner()).scoring_queued += 1;
+        Self { metrics: Arc::clone(metrics), running: false }
+    }
+
+    fn start(&mut self) {
+        let mut m = self.metrics.state.lock().unwrap_or_else(|e| e.into_inner());
+        m.scoring_queued -= 1;
+        m.scoring_active += 1;
+        self.running = true;
+    }
+}
+
+impl Drop for ScoringActivity {
+    fn drop(&mut self) {
+        let mut m = self.metrics.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.running {
+            m.scoring_active -= 1;
+        } else {
+            m.scoring_queued -= 1;
+        }
+    }
+}
+
 struct PromptLogprobsJob {
+    activity: ScoringActivity,
     prompt_ids: Vec<i32>,
     opts: ffi::Ds41SubmitOpts,
     want_next: bool,
@@ -2562,25 +2822,85 @@ impl LatencyHistogramSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmitOrigin {
+    Client,
+    Probe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompletionCause {
+    Other,
+    FinalSubmitOom,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FrontendMetricsSnapshot {
+    scoring_queued: u64,
+    scoring_active: u64,
     prompt_tokens_total: u64,
     completed_ok: u64,
     completed_cancelled: u64,
     completed_error: u64,
     ttft: LatencyHistogramSnapshot,
     duration: LatencyHistogramSnapshot,
+    memory: memory_observer::MemoryObservation,
 }
 
-#[derive(Default)]
 struct FrontendMetrics {
     // One short lock per request lifecycle event (never per token) guarantees
     // every scrape snapshot sees internally consistent cumulative buckets, +Inf,
-    // _count, and completion outcome totals; Prometheus formatting runs after unlock.
+    // _count, completion outcome totals, and rank-0 memory observation;
+    // Prometheus formatting runs after unlock.
     state: Mutex<FrontendMetricsSnapshot>,
+    observer_wake: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Default for FrontendMetrics {
+    fn default() -> Self {
+        Self::new(vision_cache::min_free_bytes())
+    }
+}
+
+impl Drop for FrontendMetrics {
+    fn drop(&mut self) {
+        self.stop_memory_observer();
+    }
 }
 
 impl FrontendMetrics {
+    fn new(floor_bytes: u64) -> Self {
+        let state = FrontendMetricsSnapshot {
+            memory: memory_observer::MemoryObservation::new(floor_bytes),
+            ..FrontendMetricsSnapshot::default()
+        };
+        Self {
+            state: Mutex::new(state),
+            observer_wake: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn observer_wake(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.observer_wake)
+    }
+
+    fn stop_memory_observer(&self) {
+        let mut stopped = self.observer_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        self.observer_wake.1.notify_all();
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn record_memory_sample(
+        &self,
+        available_bytes: Option<u64>,
+        now: std::time::SystemTime,
+    ) -> Option<memory_observer::BandTransition> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.memory.apply_sample(available_bytes, now)
+    }
+
     fn record_admitted(&self, prompt_tokens: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.prompt_tokens_total = state.prompt_tokens_total.saturating_add(prompt_tokens);
@@ -2592,11 +2912,24 @@ impl FrontendMetrics {
     }
 
     fn record_completed(&self, outcome: RequestOutcome, d: Duration) {
+        self.record_completed_with_cause(outcome, CompletionCause::Other, d);
+    }
+
+    fn record_completed_with_cause(
+        &self,
+        outcome: RequestOutcome,
+        cause: CompletionCause,
+        d: Duration,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match outcome {
             RequestOutcome::Ok => state.completed_ok += 1,
             RequestOutcome::Cancelled => state.completed_cancelled += 1,
             RequestOutcome::Error => state.completed_error += 1,
+        }
+        if matches!(cause, CompletionCause::FinalSubmitOom) {
+            debug_assert!(matches!(outcome, RequestOutcome::Error));
+            state.memory.note_oom_refused();
         }
         state.duration.observe(d);
     }
@@ -2657,7 +2990,7 @@ impl EngineDriver {
         coalesce_us: u64,
         model_catalog: ModelCatalog,
     ) -> Self {
-        let limits = waitlist::Limits::from_env(&engine.info());
+        let limits = waitlist::Limits::from_env_for_world(&engine.info(), engine.world_size());
         Self::with_waitlist(engine, coalesce_us, model_catalog, limits)
     }
 
@@ -2903,7 +3236,7 @@ impl EngineDriver {
         }
     }
 
-    /// A request of a client, with its place in the counters.
+    /// A request of a client (or health probe), with its place in the counters.
     #[allow(clippy::too_many_arguments)]
     fn submit_counted<'a>(
         &'a self,
@@ -2915,6 +3248,7 @@ impl EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
         may_wait: bool,
+        origin: SubmitOrigin,
     ) -> Result<StepRecv<'a>, GenerationError> {
         let submitted_at = Instant::now();
         let prompt_len = prompt_ids.len() as u64;
@@ -2939,8 +3273,15 @@ impl EngineDriver {
                     | GenerationError::NumericalFault(_)
                     | GenerationError::GrammarFault => RequestOutcome::Error,
                 };
+                let cause = if origin == SubmitOrigin::Client
+                    && matches!(err, GenerationError::EngineError(ffi::DS41_ERR_OOM_FLOOR))
+                {
+                    CompletionCause::FinalSubmitOom
+                } else {
+                    CompletionCause::Other
+                };
                 self.frontend_metrics
-                    .record_completed(outcome, submitted_at.elapsed());
+                    .record_completed_with_cause(outcome, cause, submitted_at.elapsed());
                 return Err(err);
             }
         };
@@ -3092,6 +3433,7 @@ impl EngineDriver {
                 return record_err(GenerationError::EngineError(frc));
             }
             guard.prompt_logprobs.push_back(PromptLogprobsJob {
+                activity: ScoringActivity::queued(&self.frontend_metrics),
                 prompt_ids,
                 opts,
                 want_next,
@@ -3176,6 +3518,7 @@ impl EngineDriver {
     }
 
     fn shutdown(&self) {
+        self.frontend_metrics.stop_memory_observer();
         {
             let queue = &self.inbox;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -3265,24 +3608,92 @@ impl MetricsCache {
     }
 }
 
-// Forward tokens the engine publishes while a step is still running. Returns the requests whose
-// reader is gone: the engine is locked here, so the caller cancels them once the step returns.
+/// Group `tokens` by `request_id` into reusable scratch buffers, preserving first-seen request
+/// order and exact per-request token order. Fast-paths contiguous runs without rehashing and
+/// keeps `<= 8`-token batches inline with zero heap allocation.
+fn group_step_tokens(
+    tokens: &[ffi::Ds41StepToken],
+    grouped: &mut Vec<(u64, StepBatch)>,
+    idx_by_req: &mut HashMap<u64, usize>,
+) {
+    grouped.clear();
+    idx_by_req.clear();
+    let mut last: Option<(u64, usize)> = None;
+    for &tok in tokens {
+        if let Some((last_id, idx)) = last {
+            if last_id == tok.request_id {
+                grouped[idx].1.push(tok);
+                continue;
+            }
+        }
+        if let Some(&idx) = idx_by_req.get(&tok.request_id) {
+            grouped[idx].1.push(tok);
+            last = Some((tok.request_id, idx));
+        } else {
+            let idx = grouped.len();
+            idx_by_req.insert(tok.request_id, idx);
+            grouped.push((tok.request_id, StepBatch::from_slice(&[tok])));
+            last = Some((tok.request_id, idx));
+        }
+    }
+}
+
+fn send_early_one(
+    active: &HashMap<u64, StepSender>,
+    ledger: &mut pace::Ledger,
+    req_id: u64,
+    batch: StepBatch,
+    failed: &mut Vec<u64>,
+) {
+    if failed.contains(&req_id) {
+        return;
+    }
+    let Some(tx) = active.get(&req_id) else {
+        failed.push(req_id);
+        return;
+    };
+    ledger.committed(req_id, batch.len()); // before the send: the pacer subtracts what it releases
+    if !tx.send(batch) {
+        failed.push(req_id);
+    }
+}
+
+// Forward tokens the engine publishes while a step is still running. Coalesces per request_id so
+// multi-token wide waves emit one StepBatch per stream instead of one batch/syscall per token
+// (and cannot trip MAX_PENDING_BATCHES on healthy wide streams). Returns requests whose reader
+// is gone: the engine is locked here, so the caller cancels them once the step returns.
+fn send_early_with_scratch(
+    active: &HashMap<u64, StepSender>,
+    ledger: &mut pace::Ledger,
+    tokens: &[ffi::Ds41StepToken],
+    failed: &mut Vec<u64>,
+    grouped: &mut Vec<(u64, StepBatch)>,
+    idx_by_req: &mut HashMap<u64, usize>,
+) {
+    if tokens.is_empty() {
+        return;
+    }
+    let first_id = tokens[0].request_id;
+    if tokens.len() == 1 || tokens[1..].iter().all(|t| t.request_id == first_id) {
+        send_early_one(active, ledger, first_id, StepBatch::from_slice(tokens), failed);
+        return;
+    }
+    group_step_tokens(tokens, grouped, idx_by_req);
+    for (req_id, batch) in grouped.drain(..) {
+        send_early_one(active, ledger, req_id, batch, failed);
+    }
+}
+
+#[cfg(test)]
 fn send_early(
     active: &HashMap<u64, StepSender>,
     ledger: &mut pace::Ledger,
     tokens: &[ffi::Ds41StepToken],
     failed: &mut Vec<u64>,
 ) {
-    for t in tokens {
-        ledger.committed(t.request_id, 1); // before the send: the pacer subtracts what it releases
-        let sent = !failed.contains(&t.request_id)
-            && active
-                .get(&t.request_id)
-                .is_some_and(|tx| tx.send(StepBatch::from_slice(std::slice::from_ref(t))));
-        if !sent && !failed.contains(&t.request_id) {
-            failed.push(t.request_id);
-        }
-    }
+    let mut grouped = Vec::new();
+    let mut idx_by_req = HashMap::new();
+    send_early_with_scratch(active, ledger, tokens, failed, &mut grouped, &mut idx_by_req);
 }
 
 fn driver_loop(
@@ -3296,9 +3707,13 @@ fn driver_loop(
     mut ledger: pace::Ledger,
     waiting: waitlist::WaitList,
 ) {
-    let mut active_senders: HashMap<u64, StepSender> = HashMap::new();
+    let slot_cap = (engine.info().max_slots as usize).max(16);
+    let out_cap = slot_cap.saturating_mul(64).max(2048);
+    let mut active_senders: HashMap<u64, StepSender> = HashMap::with_capacity(slot_cap);
     let mut draining_cancels: HashSet<u64> = HashSet::new();
-    let mut out_buf = vec![ffi::Ds41StepToken::default(); 2048];
+    let mut out_buf = vec![ffi::Ds41StepToken::default(); out_cap];
+    let mut grouped: Vec<(u64, StepBatch)> = Vec::with_capacity(slot_cap);
+    let mut idx_by_req: HashMap<u64, usize> = HashMap::with_capacity(slot_cap);
     let mut zero_drain_streak: usize = 0;
     let mut faulted_rc: Option<i32> = None;
     let burst_cap_us = default_driver_burst_cap_us();
@@ -3309,7 +3724,15 @@ fn driver_loop(
     let vision_step = std::env::var("DS41_VISION_STEP").as_deref() == Ok("1")
         && engine.supports_vision_async() && engine.info().vision_weights_zero_copy == 1
         && !vision_cache::global().verify();
+    let vision_dp_auto = (engine.info().capabilities & ffi::DS41_CAP_VISION_DP_AUTO) != 0
+        && engine.supports_vision_async() && engine.info().vision_weights_zero_copy == 1
+        && !vision_cache::global().verify();
     let waiting = RefCell::new(waiting);
+    // Separate the shared pool from the single-request context limit.
+    let pool = engine.info().kv_pool_tokens as usize;
+    let available = |active: &HashMap<u64, StepSender>| {
+        active.values().fold(if pool == 0 { usize::MAX } else { pool }, |n, s| n.saturating_sub(s.kv_tokens))
+    };
     let mut room = false; // a place got free since the waiting list was last served
     // Split terminal fault publication from potentially blocking native cleanup so `/health`
     // immediately returns HTTP 503 AND every current, queued, active, and future request
@@ -3560,7 +3983,7 @@ fn driver_loop(
         let mut scoring_waiting_for_drain = false;
         let mut scored = false;
         let mut returned: Vec<Arc<AtomicBool>> = Vec::new(); // the submits that wait in the inbox meanwhile
-        while let Some(lp_job) = pending_prompt_logprobs.pop_front() {
+        while let Some(mut lp_job) = pending_prompt_logprobs.pop_front() {
             if lp_job.cancelled.load(Ordering::Acquire) {
                 continue;
             }
@@ -3588,12 +4011,14 @@ fn driver_loop(
                 queue.pending.store(true, Ordering::Release);
                 guard.scoring = Some(Arc::clone(&lp_job.cancelled));
             }
+            lp_job.activity.start();
             let res = engine.prompt_logprobs_ex_cancellable(
                 &lp_job.prompt_ids,
                 &lp_job.opts,
                 lp_job.want_next,
                 &lp_job.cancelled,
             );
+            drop(lp_job.activity);
             let fatal_rc = matches!(res, Err(ffi::DS41_ERR_INTERNAL)).then_some(ffi::DS41_ERR_INTERNAL);
             scored = true;
             slot_membership_changed = true;
@@ -3663,17 +4088,41 @@ fn driver_loop(
         // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
         waiting.borrow_mut().sweep();
         // A request that is alone, with one new picture or with all of them ready, can skip the round trip
-        // through the job queue. A paused job owns the encoder until service releases it.
-        let direct = vision_step && solo && encodes.borrow().is_empty() && waiting.borrow().is_empty() && {
+        // through the job queue (DS41_VISION_STEP=1). With automatic idle Vision DP (`DS41_CAP_VISION_DP_AUTO`),
+        // a lone request with >= 2 ready uncached images within the DP wire limits also submits directly so all
+        // ranks encode the images in parallel; any busy cluster stays on sliced DS41_VISION_ASYNC.
+        let idle_no_jobs = solo && encodes.borrow().is_empty() && waiting.borrow().is_empty();
+        let direct_step = vision_step && idle_no_jobs && {
             let mut fresh = pending_submits.iter().flat_map(|j| &j.images).filter(|i| i.features.is_none());
             fresh.clone().nth(1).is_none() || fresh.all(|i| !i.patches_f32.is_empty())
         };
+        let direct_dp = !direct_step && vision_dp_auto && idle_no_jobs && {
+            let mut fresh_count: usize = 0;
+            let mut fresh_tokens: u64 = 0;
+            let mut all_ready = true;
+            for img in pending_submits.iter().flat_map(|j| &j.images).filter(|i| i.features.is_none()) {
+                fresh_count += 1;
+                fresh_tokens = fresh_tokens.saturating_add(img.span_tokens as u64);
+                if img.patches_f32.is_empty() {
+                    all_ready = false;
+                    break;
+                }
+            }
+            all_ready
+                && (2..=vision::MAX_NEW_IMAGES).contains(&fresh_count)
+                && fresh_tokens <= vision::MAX_DP_IMAGE_TOKENS_PER_REQ
+        };
+        let direct = direct_step || direct_dp;
         loop {
             let serve_list = room && !scoring_waiting_for_drain && !waiting.borrow().is_empty();
             if serve_list {
                 room = waiting.borrow().place_free(&engine.metrics());
             }
-            let waited = if serve_list && room { waiting.borrow_mut().pop() } else { None };
+            let waited = if serve_list && room {
+                let ready = waiting.borrow_mut().pop_ready(available(&active_senders));
+                room = ready.is_some();
+                ready
+            } else { None };
             let from_list = waited.is_some();
             let Some(job) = waited.or_else(|| pending_submits.pop_front()) else { break };
             if !from_list {
@@ -3683,6 +4132,7 @@ fn driver_loop(
                 let behind = !waiting.borrow().is_empty() && waiting.borrow().may_hold(&job);
                 if behind && !job.cancelled.load(Ordering::SeqCst) {
                     waiting.borrow_mut().push(job);
+                    room = true; // a smaller arrival may fit
                     continue;
                 }
             }
@@ -3698,7 +4148,7 @@ fn driver_loop(
                 continue;
             }
             let req_id = job.params.request_id;
-            if vision_step && !job.images.is_empty() {
+            if (vision_step || vision_dp_auto) && !job.images.is_empty() {
                 // Recheck on every admission attempt, including a retry from the waiting list.
                 for img in &mut job.images {
                     img.prepare_submit(vision_cache::global(), !direct || from_list);
@@ -3713,11 +4163,15 @@ fn driver_loop(
                 &job.opts,
                 job.grammar.as_ref(),
             );
-            // The engine also says this for a request that does not fit into the memory; that one does not wait.
-            if rc == ffi::DS41_ERR_ADMISSION && waiting.borrow().may_hold(&job) && !waiting.borrow().place_free(&engine.metrics()) {
-                waiting.borrow_mut().push(job);
-                room = false;
-                continue;
+            // Admission is also used for hard memory failures. Only hold when a known
+            // running reservation or a full slot table explains the refusal.
+            if rc == ffi::DS41_ERR_ADMISSION && waiting.borrow().may_hold(&job) {
+                let full = !waiting.borrow().place_free(&engine.metrics());
+                if full || job.kv_tokens() > available(&active_senders) {
+                    waiting.borrow_mut().push(job);
+                    room = !full;
+                    continue;
+                }
             }
             // A cancelled request can keep its place for more than the one step above, while others wait for its prompt.
             // The health probe does not wait: that all places are taken is a good answer for it.
@@ -3757,6 +4211,7 @@ fn driver_loop(
                     continue;
                 }
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
+                job.tok_tx.kv_tokens = job.kv_tokens();
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
                 prefix = engine
@@ -3827,12 +4282,19 @@ fn driver_loop(
         }
         let step_start = trace.as_ref().map(|_| Instant::now());
         let mut early_failed: Vec<u64> = Vec::new();
+        let mut early_finished = false;
         let mut first_early: Option<Instant> = None;
         let stepped = engine.step_early(&mut out_buf, &mut |tokens: &[ffi::Ds41StepToken]| {
             if step_start.is_some() {
                 first_early.get_or_insert_with(Instant::now);
             }
-            send_early(&active_senders, &mut ledger, tokens, &mut early_failed)
+            if tokens.iter().any(|t| t.is_finished != 0) {
+                early_finished = true;
+            }
+            send_early_with_scratch(
+                &active_senders, &mut ledger, tokens, &mut early_failed,
+                &mut grouped, &mut idx_by_req,
+            )
         });
         match stepped {
             Ok(n) => {
@@ -3853,7 +4315,7 @@ fn driver_loop(
                 if let (Some(t), Some(start)) = (&mut trace, step_start) {
                     t.observe(start, Instant::now(), n, first_early);
                 }
-                let any_finished = n > 0 && out_buf[..n].iter().any(|t| t.is_finished != 0);
+                let any_finished = early_finished || (n > 0 && out_buf[..n].iter().any(|t| t.is_finished != 0));
                 // Refresh cached_metrics only on slot-count transitions, active cancel drains,
                 // explicit /metrics requests, or periodic cadence — avoiding a per-step FFI mutex
                 // lock on steady-state decode steps.
@@ -3908,26 +4370,16 @@ fn driver_loop(
                     continue;
                 }
 
-                // Group produced tokens by request_id, preserving first-seen order
-                // (so DS41_END_EARLY finished streams flush first).
-                let mut grouped: Vec<(u64, Vec<ffi::Ds41StepToken>)> = Vec::new();
-                let mut idx_by_req: HashMap<u64, usize> = HashMap::new();
-                for &tok in &out_buf[..n] {
-                    if let Some(&idx) = idx_by_req.get(&tok.request_id) {
-                        grouped[idx].1.push(tok);
-                    } else {
-                        let idx = grouped.len();
-                        idx_by_req.insert(tok.request_id, idx);
-                        grouped.push((tok.request_id, vec![tok]));
-                    }
-                }
+                // Group produced tokens by request_id into reusable scratch buffers,
+                // preserving first-seen order (so DS41_END_EARLY finished streams flush first).
+                group_step_tokens(&out_buf[..n], &mut grouped, &mut idx_by_req);
 
                 for (req_id, batch) in &grouped {
                     ledger.committed(*req_id, batch.len());
                 }
-                for (req_id, batch) in grouped {
+                for (req_id, batch) in grouped.drain(..) {
                     if let Some(frc) = dispatch_step(
-                        &engine, &mut active_senders, &mut draining_cancels, req_id, StepBatch::Wide(batch),
+                        &engine, &mut active_senders, &mut draining_cancels, req_id, batch,
                     ) {
                         latch_terminal_fault(
                             frc, &mut active_senders, &mut draining_cancels,
@@ -4038,6 +4490,14 @@ impl StepRecv<'_> {
         #[allow(irrefutable_let_patterns)]
         if let StepRecv::Driver { pacer, .. } = self {
             pacer.set_streaming();
+        }
+    }
+
+    /// The handler has written its first meaningful visible SSE delta (reasoning, text, or tool start).
+    fn mark_first_event_emitted(&self) {
+        #[allow(irrefutable_let_patterns)]
+        if let StepRecv::Driver { pacer, .. } = self {
+            pacer.mark_first_event_emitted();
         }
     }
 
@@ -4434,7 +4894,7 @@ impl EngineBackend for EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
-        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, true)
+        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, true, SubmitOrigin::Client)
     }
 
     fn submit_probe<'a>(
@@ -4445,7 +4905,7 @@ impl EngineBackend for EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
-        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, false)
+        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, false, SubmitOrigin::Probe)
     }
 
     fn eval_prompt_logprobs(
@@ -4526,7 +4986,7 @@ impl EngineBackend for EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
-        self.submit_counted(params, prompt_ids, images, opts, grammar, timeout, disconnected, true)
+        self.submit_counted(params, prompt_ids, images, opts, grammar, timeout, disconnected, true, SubmitOrigin::Client)
     }
 
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
@@ -5225,6 +5685,7 @@ fn format_openai_tool_calls_json(
         }
         let args_json = tool_call_args_json(tc);
         let call_id = format!("call_{req_id}_{idx}");
+        tool_recall::global().record(&call_id, tc);
         if for_delta {
             out.push_str(&format!(
                 "{{\"index\":{idx},\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
@@ -5514,6 +5975,7 @@ fn format_anthropic_message_response_with_stop(
                 dsml_parser::ContentSegment::ToolUse(idx) => {
                     let Some(tc) = parsed.tool_calls.get(*idx) else { continue; };
                     let tool_id = format!("toolu_{req_id}_{idx}");
+                    tool_recall::global().record(&tool_id, tc);
                     let args_json = tool_call_args_json(tc);
                     sse.push_str(&format!(
                         "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{}\",\"input\":{{}}}}}}\n\n",
@@ -5567,6 +6029,7 @@ fn format_anthropic_message_response_with_stop(
                 dsml_parser::ContentSegment::ToolUse(idx) => {
                     let Some(tc) = parsed.tool_calls.get(*idx) else { continue; };
                     let tool_id = format!("toolu_{req_id}_{idx}");
+                    tool_recall::global().record(&tool_id, tc);
                     let args_json = tool_call_args_json(tc);
                     content_blocks.push(format!(
                         "{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{}\",\"input\":{args_json}}}",
@@ -6459,7 +6922,15 @@ fn append_histogram_prometheus(
 
 /// Frontend request counters and latency histograms (`ds41-serve` pre-queue submit -> frontend token receipt).
 fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
-    let mut out = String::with_capacity(1800);
+    let mut out = String::with_capacity(2800);
+    let _ = writeln!(
+        out,
+        "# HELP ds41_scoring_queued Prompt logprob jobs waiting for the engine.\n\
+         # TYPE ds41_scoring_queued gauge\nds41_scoring_queued {}\n\
+         # HELP ds41_scoring_active Prompt logprob jobs executing in the engine.\n\
+         # TYPE ds41_scoring_active gauge\nds41_scoring_active {}",
+        m.scoring_queued, m.scoring_active
+    );
     let _ = writeln!(
         out,
         "# HELP ds41_prompt_tokens_total Total prompt tokens admitted to the inference engine across HTTP API requests.\n\
@@ -6487,6 +6958,7 @@ fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
         "Time from before queueing until the frontend receives the final token or terminates the request (includes queue wait; excludes delivery to the client).",
         &m.duration,
     );
+    out.push_str(&memory_observer::format_prometheus(&m.memory));
     out
 }
 
@@ -6826,8 +7298,8 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         );
 
         let mut emitted_frame = false;
+        sse_buf.clear();
         for ev in &events {
-            sse_buf.clear();
             match ev {
                 dsml_parser::StreamEvent::ReasoningDelta(delta) => {
                     if delta.is_empty() {
@@ -6888,15 +7360,21 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
                     push_json_escaped(&mut sse_buf, json_delta);
                     sse_buf.push_str("\"}}]},\"finish_reason\":null}]}\n\n");
                 }
-                dsml_parser::StreamEvent::ToolEnd { .. } => continue,
-            }
-            if write_sse_frame(tcp, &sse_buf).is_err() {
-                stream.cancel();
-                return;
+                dsml_parser::StreamEvent::ToolEnd { index } => {
+                    if let Some(tc) = sse_state.take_completed_call(*index) {
+                        tool_recall::global().record(&format!("call_{req_id}_{index}"), &tc);
+                    }
+                    continue;
+                }
             }
             emitted_frame = true;
         }
+        if !sse_buf.is_empty() && write_sse_frame(tcp, &sse_buf).is_err() {
+            stream.cancel();
+            return;
+        }
         if emitted_frame {
+            stream.mark_first_event_emitted();
             next_keepalive = keepalive.map(|d| Instant::now() + d);
             if let (Some(start), Some(enc), Some(submit), Some(step)) =
                 (trace_start, tokenize_start, submitted, first_step.take())
@@ -6958,23 +7436,30 @@ enum AnthropicOpenBlock {
     ToolUse { block_idx: usize, tool_idx: usize },
 }
 
-fn close_anthropic_block(
-    open_block: &mut AnthropicOpenBlock,
-    sse_buf: &mut String,
-    tcp: &mut impl Write,
-) -> std::io::Result<()> {
+fn push_close_anthropic_block(open_block: &mut AnthropicOpenBlock, sse_buf: &mut String) -> bool {
     let idx = match *open_block {
-        AnthropicOpenBlock::None => return Ok(()),
+        AnthropicOpenBlock::None => return false,
         AnthropicOpenBlock::Thinking { block_idx }
         | AnthropicOpenBlock::Text { block_idx }
         | AnthropicOpenBlock::ToolUse { block_idx, .. } => block_idx,
     };
     *open_block = AnthropicOpenBlock::None;
-    sse_buf.clear();
     let _ = write!(
         sse_buf,
         "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n\n"
     );
+    true
+}
+
+fn close_anthropic_block(
+    open_block: &mut AnthropicOpenBlock,
+    sse_buf: &mut String,
+    tcp: &mut impl Write,
+) -> std::io::Result<()> {
+    sse_buf.clear();
+    if !push_close_anthropic_block(open_block, sse_buf) {
+        return Ok(());
+    }
     write_sse_frame(tcp, sse_buf)
 }
 
@@ -7211,6 +7696,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         );
 
         let mut emitted_frame = false;
+        sse_buf.clear();
         for ev in &events {
             match ev {
                 dsml_parser::StreamEvent::ReasoningDelta(delta) => {
@@ -7220,37 +7706,24 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
                     let block_idx = match open_block {
                         AnthropicOpenBlock::Thinking { block_idx } => block_idx,
                         _ => {
-                            if close_anthropic_block(&mut open_block, &mut sse_buf, tcp).is_err() {
-                                stream.cancel();
-                                return;
-                            }
+                            push_close_anthropic_block(&mut open_block, &mut sse_buf);
                             let idx = next_block_idx;
                             next_block_idx += 1;
                             emitted_any_block = true;
                             open_block = AnthropicOpenBlock::Thinking { block_idx: idx };
-                            sse_buf.clear();
                             let _ = write!(
                                 sse_buf,
                                 "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n"
                             );
-                            if write_sse_frame(tcp, &sse_buf).is_err() {
-                                stream.cancel();
-                                return;
-                            }
                             idx
                         }
                     };
-                    sse_buf.clear();
                     let _ = write!(
                         sse_buf,
                         "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\""
                     );
                     push_json_escaped(&mut sse_buf, delta);
                     sse_buf.push_str("\"}}\n\n");
-                    if write_sse_frame(tcp, &sse_buf).is_err() {
-                        stream.cancel();
-                        return;
-                    }
                     emitted_frame = true;
                 }
                 dsml_parser::StreamEvent::TextDelta(delta) => {
@@ -7260,44 +7733,28 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
                     let block_idx = match open_block {
                         AnthropicOpenBlock::Text { block_idx } => block_idx,
                         _ => {
-                            if close_anthropic_block(&mut open_block, &mut sse_buf, tcp).is_err() {
-                                stream.cancel();
-                                return;
-                            }
+                            push_close_anthropic_block(&mut open_block, &mut sse_buf);
                             let idx = next_block_idx;
                             next_block_idx += 1;
                             emitted_any_block = true;
                             open_block = AnthropicOpenBlock::Text { block_idx: idx };
-                            sse_buf.clear();
                             let _ = write!(
                                 sse_buf,
                                 "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
                             );
-                            if write_sse_frame(tcp, &sse_buf).is_err() {
-                                stream.cancel();
-                                return;
-                            }
                             idx
                         }
                     };
-                    sse_buf.clear();
                     let _ = write!(
                         sse_buf,
                         "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\""
                     );
                     push_json_escaped(&mut sse_buf, delta);
                     sse_buf.push_str("\"}}\n\n");
-                    if write_sse_frame(tcp, &sse_buf).is_err() {
-                        stream.cancel();
-                        return;
-                    }
                     emitted_frame = true;
                 }
                 dsml_parser::StreamEvent::ToolStart { index, name } => {
-                    if close_anthropic_block(&mut open_block, &mut sse_buf, tcp).is_err() {
-                        stream.cancel();
-                        return;
-                    }
+                    push_close_anthropic_block(&mut open_block, &mut sse_buf);
                     let block_idx = next_block_idx;
                     next_block_idx += 1;
                     emitted_any_block = true;
@@ -7305,17 +7762,12 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
                         block_idx,
                         tool_idx: *index,
                     };
-                    sse_buf.clear();
                     let _ = write!(
                         sse_buf,
                         "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{req_id}_{index}\",\"name\":\""
                     );
                     push_json_escaped(&mut sse_buf, name);
                     sse_buf.push_str("\",\"input\":{}}}\n\n");
-                    if write_sse_frame(tcp, &sse_buf).is_err() {
-                        stream.cancel();
-                        return;
-                    }
                     emitted_frame = true;
                 }
                 dsml_parser::StreamEvent::ToolArgsDelta { index, json_delta } => {
@@ -7324,35 +7776,35 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
                     }
                     if let AnthropicOpenBlock::ToolUse { block_idx, tool_idx } = open_block {
                         if tool_idx == *index {
-                            sse_buf.clear();
                             let _ = write!(
                                 sse_buf,
                                 "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\""
                             );
                             push_json_escaped(&mut sse_buf, json_delta);
                             sse_buf.push_str("\"}}\n\n");
-                            if write_sse_frame(tcp, &sse_buf).is_err() {
-                                stream.cancel();
-                                return;
-                            }
                             emitted_frame = true;
                         }
                     }
                 }
                 dsml_parser::StreamEvent::ToolEnd { index } => {
+                    if let Some(tc) = sse_state.take_completed_call(*index) {
+                        tool_recall::global().record(&format!("toolu_{req_id}_{index}"), &tc);
+                    }
                     if let AnthropicOpenBlock::ToolUse { tool_idx, .. } = open_block {
                         if tool_idx == *index {
-                            if close_anthropic_block(&mut open_block, &mut sse_buf, tcp).is_err() {
-                                stream.cancel();
-                                return;
-                            }
+                            push_close_anthropic_block(&mut open_block, &mut sse_buf);
                             emitted_frame = true;
                         }
                     }
                 }
             }
         }
+        if !sse_buf.is_empty() && write_sse_frame(tcp, &sse_buf).is_err() {
+            stream.cancel();
+            return;
+        }
         if emitted_frame {
+            stream.mark_first_event_emitted();
             next_keepalive = keepalive.map(|d| Instant::now() + d);
             if let (Some(start), Some(enc), Some(submit), Some(step)) =
                 (trace_start, tokenize_start, submitted, first_step.take())
@@ -7571,6 +8023,28 @@ fn parse_completion_prompt(
     };
     match root.get("prompt") {
         Some(JsonVal::Str(s)) => encode_str(s),
+        Some(JsonVal::IntArr(arr)) => {
+            if arr.is_empty() {
+                return Err(sampling_error("prompt", "prompt must not be empty", "invalid_parameter"));
+            }
+            let add_bos = add_special_opt.unwrap_or(false);
+            let mut ids = Vec::with_capacity(arr.len() + usize::from(add_bos));
+            if add_bos {
+                ids.push(tokenizer.bos_token_id());
+            }
+            for &v in arr {
+                if (0..VOCAB_SIZE).contains(&v) && tokenizer.contains_token_id(v) {
+                    ids.push(v);
+                } else {
+                    return Err(sampling_error(
+                        "prompt",
+                        &format!("Token IDs must be valid tokenizer IDs in [0, {VOCAB_SIZE})"),
+                        "invalid_parameter",
+                    ));
+                }
+            }
+            Ok((ids, None))
+        }
         Some(JsonVal::Arr(arr)) => {
             if arr.is_empty() {
                 return Err(sampling_error("prompt", "prompt must not be empty", "invalid_parameter"));
@@ -8316,6 +8790,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
                 stream.cancel();
                 return;
             }
+            stream.mark_first_event_emitted();
             next_keepalive = keepalive.map(|d| Instant::now() + d);
         }
         if stop_hit {
@@ -8948,6 +9423,13 @@ fn read_full_http_request_inner<R: Read>(
                     return Err(HttpReadError::PayloadTooLarge);
                 }
                 make_room(hend + content_len)?;
+                // Pre-reserve up to 1 MiB past headers once Content-Length is validated and
+                // admitted by `make_room`, avoiding repeated geometric reallocations on large
+                // prompts (including 128K token-ID arrays) while bounding adversarial EOF exposure.
+                let reserve_target = hend + content_len.min(1024 * 1024);
+                if reserve_target > raw.capacity() {
+                    raw.reserve_exact(reserve_target - raw.len());
+                }
                 if expect_continue && raw.len() - hend < content_len {
                     send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
                 }
@@ -9243,12 +9725,46 @@ fn pre_think_ckpt_line(set: Option<&str>, tokenizer: &tokenizer1214::BpeTokenize
         .then(|| format!("{start} cannot speed up chats here: <think> and </think> are not {THINK_TOKEN_IDS:?} in this tokenizer"))
 }
 
+type TokenizerPreloadHandle = std::thread::JoinHandle<Result<tokenizer1214::BpeTokenizer1214, String>>;
+
+fn spawn_tokenizer_preload(path: Option<&str>) -> Option<TokenizerPreloadHandle> {
+    let owned = path?.to_string();
+    std::thread::Builder::new()
+        .name("ds41-tok-load".to_string())
+        .spawn(move || tokenizer1214::BpeTokenizer1214::from_hf_json(Path::new(&owned)))
+        .ok()
+}
+
+fn finish_tokenizer_load(
+    preloaded: Option<TokenizerPreloadHandle>,
+    path: &str,
+) -> Result<tokenizer1214::BpeTokenizer1214, String> {
+    if let Some(handle) = preloaded {
+        match handle.join() {
+            Ok(res) => return res,
+            Err(_) => {
+                // Fall back to synchronous load on unexpected worker panic so callers still get
+                // a deterministic error or valid tokenizer.
+            }
+        }
+    }
+    tokenizer1214::BpeTokenizer1214::from_hf_json(Path::new(path))
+}
+
 mod usage;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let cli = match parse_cli_args(&args) {
-        Ok(c) => c,
+    let cli = match parse_cli_outcome(&args) {
+        Ok(CliParseOutcome::Run(c)) => *c,
+        Ok(CliParseOutcome::Help) => {
+            print!("{}", cli_usage_text());
+            return;
+        }
+        Ok(CliParseOutcome::Version) => {
+            println!("{}", cli_version_text());
+            return;
+        }
         Err(err) => {
             eprintln!("ds41-serve: {err}");
             std::process::exit(2);
@@ -9287,6 +9803,15 @@ fn main() {
         glp_alpha: cli.glp_alpha,
         enable_vision: cli.vision,
         vision_pack_path: cli.vision_pack.clone(),
+    };
+
+    // Rank 0 overlaps `--tokenizer` JSON parsing and BPE table construction with engine boot.
+    // Error handling and exit-code precedence remain identical: engine load and live-serving
+    // validation still run before the preloaded tokenizer result is inspected.
+    let mut tok_preload = if !cli.is_worker_mode() {
+        spawn_tokenizer_preload(cli.tokenizer.as_deref())
+    } else {
+        None
     };
 
     let engine = Arc::new(
@@ -9343,11 +9868,10 @@ fn main() {
     }
 
     let tokenizer = Arc::new(match &cli.tokenizer {
-        Some(path) => tokenizer1214::BpeTokenizer1214::from_hf_json(Path::new(path))
-            .unwrap_or_else(|e| {
-                eprintln!("ds41-serve: failed to load --tokenizer {path}: {e}");
-                std::process::exit(1);
-            }),
+        Some(path) => finish_tokenizer_load(tok_preload.take(), path).unwrap_or_else(|e| {
+            eprintln!("ds41-serve: failed to load --tokenizer {path}: {e}");
+            std::process::exit(1);
+        }),
         None => {
             eprintln!("ds41-serve: --tokenizer not provided; using the built-in test vocabulary");
             tokenizer1214::BpeTokenizer1214::builtin_fallback()
@@ -9401,13 +9925,22 @@ fn main() {
 
     limits::set_row_limit(info.vision_row_limit_units);
     limits.install();
+    let max_http_conns = max_http_connections(info.max_slots);
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let backlog = max_http_conns.clamp(128, 4096) as i32;
+        if !posix_shutdown::set_listen_backlog(listener.as_raw_fd(), backlog) {
+            eprintln!("ds41-serve: warning: could not raise TCP listen backlog to {backlog}");
+        }
+    }
     let _ = listener.set_nonblocking(true);
     let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
+    let _memory_observer = memory_observer::start(&driver.frontend_metrics);
     if usage::enabled(std::env::var("DS41_USAGE_LOG").ok().as_deref()) {
         usage::start(&driver).expect("start usage reporter");
     }
-    let max_http_conns = max_http_connections(info.max_slots);
     let active_http_conns = Arc::new(AtomicUsize::new(0));
     let limits = responses::store().limits();
     eprintln!(
@@ -9416,11 +9949,11 @@ fn main() {
         limits.max_bytes >> 20,
         limits.ttl.map_or(0, |t| t.as_secs())
     );
-    let waitlist = waitlist::Limits::from_env(&info);
+    let waitlist = waitlist::Limits::from_env_for_world(&info, cli.world_size);
     if waitlist.requests > 0 {
         eprintln!(
-            "ds41-serve waiting list: requests={} mib={} secs={}",
-            waitlist.requests, waitlist.bytes >> 20, waitlist.wait.as_secs()
+            "ds41-serve waiting list: requests={} mib={} secs={} running={}",
+            waitlist.requests, waitlist.bytes >> 20, waitlist.wait.as_secs(), waitlist.running
         );
     }
     let mut last_sweep = Instant::now();
@@ -9436,101 +9969,105 @@ fn main() {
                 continue;
             }
         }
-        let mut stream = match listener.accept() {
-            Ok((s, _)) => {
-                let _ = s.set_nonblocking(false);
-                s
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                #[cfg(not(unix))]
-                std::thread::sleep(Duration::from_millis(20));
+        // Drain all queued burst arrivals before re-entering poll_readable so 64-128 simultaneous
+        // client connections do not pay an extra poll() syscall per accepted socket.
+        while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    s
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    #[cfg(not(unix))]
+                    std::thread::sleep(Duration::from_millis(20));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let Some(conn_guard) = HttpConnGuard::try_acquire(&active_http_conns, max_http_conns) else {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                // Never wait for a request on the accept thread. Until the method rules out HEAD,
+                // send only the status and close, without promising any body length.
+                let mut method = [0; 5];
+                let n = if stream.set_nonblocking(true).is_ok() {
+                    let n = stream.peek(&mut method).unwrap_or(0);
+                    let _ = stream.set_nonblocking(false);
+                    n
+                } else {
+                    0
+                };
+                let resp = if b"HEAD ".starts_with(&method[..n]) {
+                    "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    http_json_error("503 Service Unavailable", r#"{"error":"too many concurrent connections"}"#)
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
                 continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => continue,
-        };
-        let Some(conn_guard) = HttpConnGuard::try_acquire(&active_http_conns, max_http_conns) else {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-            // Never wait for a request on the accept thread. Until the method rules out HEAD,
-            // send only the status and close, without promising any body length.
-            let mut method = [0; 5];
-            let n = if stream.set_nonblocking(true).is_ok() {
-                let n = stream.peek(&mut method).unwrap_or(0);
-                let _ = stream.set_nonblocking(false);
-                n
-            } else {
-                0
             };
-            let resp = if b"HEAD ".starts_with(&method[..n]) {
-                "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n".to_string()
-            } else {
-                http_json_error("503 Service Unavailable", r#"{"error":"too many concurrent connections"}"#)
-            };
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-            continue;
-        };
-        let drv = Arc::clone(&driver);
-        let tok = Arc::clone(&tokenizer);
-        let allow_remote_bind = cli.allow_remote_bind;
-        let spawned = std::thread::Builder::new().spawn(move || {
-            let _conn_guard = conn_guard;
-            let mut s = stream;
-            // Disable Nagle immediately on every accepted client socket so TTFT & SSE
-            // chunks never incur 40 ms delayed-ACK stalls!
-            let _ = s.set_nodelay(true);
-            if let Err(err) = s.set_read_timeout(Some(READ_TIMEOUT)) {
-                eprintln!("ds41-serve: cannot set socket read timeout: {err}");
-                return;
-            }
-            // Do not admit a request if its socket cannot enforce bounded writes.
-            if let Err(err) = s.set_write_timeout(Some(WRITE_TIMEOUT)) {
-                eprintln!("ds41-serve: cannot set socket write timeout: {err}");
-                return;
-            }
-            let mut head = false;
-            match read_full_http_request_tcp(&mut s, &mut head) {
-                Ok(req) => {
-                    let disconnected = || peer_closed(&s);
-                    if drv.waitlist.on {
-                        waitlist::set_client(waitlist::Client::new(req.len(), &s));
-                    }
-                    let mut writer = &s;
-                    serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
+            let drv = Arc::clone(&driver);
+            let tok = Arc::clone(&tokenizer);
+            let allow_remote_bind = cli.allow_remote_bind;
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let _conn_guard = conn_guard;
+                let mut s = stream;
+                // Disable Nagle immediately on every accepted client socket so TTFT & SSE
+                // chunks never incur 40 ms delayed-ACK stalls!
+                let _ = s.set_nodelay(true);
+                if let Err(err) = s.set_read_timeout(Some(READ_TIMEOUT)) {
+                    eprintln!("ds41-serve: cannot set socket read timeout: {err}");
+                    return;
                 }
-                Err(err) => {
-                    limits::release_large();
-                    let unread = matches!(err, HttpReadError::PayloadTooLarge | HttpReadError::NoPlace(_));
-                    let resp = match err {
-                        HttpReadError::BadRequest(msg) =>
-                            http_json_error("400 Bad Request", &format!(r#"{{"error":"{}"}}"#, json_escape(msg))),
-                        HttpReadError::PayloadTooLarge =>
-                            http_json_error("413 Payload Too Large", &format!(
-                                r#"{{"error":"request payload too large: the server takes {} MiB, DS41_HTTP_BODY_MIB on the server sets it"}}"#,
-                                limits::body_bytes() >> 20,
-                            )),
-                        HttpReadError::NoPlace(limits::NoPlace::Busy) =>
-                            try_again("503 Service Unavailable", r#"{"error":"another large request is being read, try again later"}"#),
-                        // Trying again rarely helps, so clients should not do it by themselves.
-                        HttpReadError::NoPlace(limits::NoPlace::Ram(free)) =>
-                            http_json_error("413 Payload Too Large", &format!(
-                                r#"{{"error":"request payload too large: above {} MiB the server needs free RAM of twice its size, and {} MiB are free. Send fewer or smaller images. Stored conversations also take RAM"}}"#,
-                                limits::SMALL_BODY_BYTES >> 20, free >> 20,
-                            )),
-                        HttpReadError::TimedOut =>
-                            http_json_error("408 Request Timeout", r#"{"error":"request read timeout"}"#),
-                        HttpReadError::EofOrIo => return,
-                    };
-                    let _ = s.write_all(omit_body_for_head(head, resp).as_bytes());
-                    let _ = s.flush();
-                    if let Some(_place) = unread.then(limits::refused_client).flatten() {
-                        read_off(&mut s, Duration::from_secs(5));
+                // Do not admit a request if its socket cannot enforce bounded writes.
+                if let Err(err) = s.set_write_timeout(Some(WRITE_TIMEOUT)) {
+                    eprintln!("ds41-serve: cannot set socket write timeout: {err}");
+                    return;
+                }
+                let mut head = false;
+                match read_full_http_request_tcp(&mut s, &mut head) {
+                    Ok(req) => {
+                        let disconnected = || peer_closed(&s);
+                        if drv.waitlist.on {
+                            waitlist::set_client(waitlist::Client::new(req.len(), &s));
+                        }
+                        let mut writer = &s;
+                        serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
+                    }
+                    Err(err) => {
+                        limits::release_large();
+                        let unread = matches!(err, HttpReadError::PayloadTooLarge | HttpReadError::NoPlace(_));
+                        let resp = match err {
+                            HttpReadError::BadRequest(msg) =>
+                                http_json_error("400 Bad Request", &format!(r#"{{"error":"{}"}}"#, json_escape(msg))),
+                            HttpReadError::PayloadTooLarge =>
+                                http_json_error("413 Payload Too Large", &format!(
+                                    r#"{{"error":"request payload too large: the server takes {} MiB, DS41_HTTP_BODY_MIB on the server sets it"}}"#,
+                                    limits::body_bytes() >> 20,
+                                )),
+                            HttpReadError::NoPlace(limits::NoPlace::Busy) =>
+                                try_again("503 Service Unavailable", r#"{"error":"another large request is being read, try again later"}"#),
+                            // Trying again rarely helps, so clients should not do it by themselves.
+                            HttpReadError::NoPlace(limits::NoPlace::Ram(free)) =>
+                                http_json_error("413 Payload Too Large", &format!(
+                                    r#"{{"error":"request payload too large: above {} MiB the server needs free RAM of twice its size, and {} MiB are free. Send fewer or smaller images. Stored conversations also take RAM"}}"#,
+                                    limits::SMALL_BODY_BYTES >> 20, free >> 20,
+                                )),
+                            HttpReadError::TimedOut =>
+                                http_json_error("408 Request Timeout", r#"{"error":"request read timeout"}"#),
+                            HttpReadError::EofOrIo => return,
+                        };
+                        let _ = s.write_all(omit_body_for_head(head, resp).as_bytes());
+                        let _ = s.flush();
+                        if let Some(_place) = unread.then(limits::refused_client).flatten() {
+                            read_off(&mut s, Duration::from_secs(5));
+                        }
                     }
                 }
+            });
+            if let Err(err) = spawned {
+                eprintln!("ds41-serve: cannot spawn HTTP handler: {err}");
             }
-        });
-        if let Err(err) = spawned {
-            eprintln!("ds41-serve: cannot spawn HTTP handler: {err}");
         }
     }
 
@@ -10475,8 +11012,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     #[test]
     fn slots_from_environment_apply_to_workers_and_allow_cli_override() {
         let args = ["ds41-serve".to_string()];
-        assert_eq!(parse_cli_with_slots(&args, None).unwrap().max_slots, 64);
+        assert_eq!(parse_cli_with_slots(&args, None).unwrap().max_slots, 128);
+        let tp3_args = ["ds41-serve".into(), "--world-size=3".into()];
+        assert_eq!(parse_cli_with_slots(&tp3_args, None).unwrap().max_slots, 64);
+        let tp2_args = ["ds41-serve".into(), "--world-size=2".into()];
+        assert_eq!(parse_cli_with_slots(&tp2_args, None).unwrap().max_slots, 16);
+        let tp1_args = ["ds41-serve".into(), "--world-size=1".into()];
+        assert_eq!(parse_cli_with_slots(&tp1_args, None).unwrap().max_slots, 16);
         assert_eq!(parse_cli_with_slots(&args, Some("8")).unwrap().max_slots, 8);
+        assert_eq!(parse_cli_with_slots(&args, Some("64")).unwrap().max_slots, 64);
         assert_eq!(parse_cli_with_slots(&args, Some("128")).unwrap().max_slots, 128);
         let worker = ["ds41-serve".into(), "--rank=1".into()];
         assert_eq!(parse_cli_with_slots(&worker, Some("12")).unwrap().max_slots, 12);
@@ -10593,6 +11137,41 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             .map(|s| s.to_string())
             .collect();
         assert!(parse_cli_args(&bad_args).is_err());
+    }
+
+    #[test]
+    fn cli_help_and_version_exit_cleanly_without_loading_library() {
+        for flag in ["--help", "-h"] {
+            let args = ["ds41-serve", flag].map(String::from);
+            assert_eq!(parse_cli_outcome(&args), Ok(CliParseOutcome::Help));
+        }
+        for flag in ["--version", "-V"] {
+            let args = ["ds41-serve", flag].map(String::from);
+            assert_eq!(parse_cli_outcome(&args), Ok(CliParseOutcome::Version));
+        }
+        assert!(cli_usage_text().contains("--tokenizer"));
+        assert!(cli_usage_text().contains("--max-slots"));
+        assert!(cli_version_text().contains("ds41-serve "));
+        assert!(cli_version_text().contains("c-abi "));
+        let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/cluster_start.sh");
+        if let Ok(script) = std::fs::read_to_string(&launcher) {
+            if let Some(ver) = script
+                .lines()
+                .find_map(|l| l.strip_prefix("VERSION=\"v").and_then(|r| r.strip_suffix('"')))
+            {
+                assert_eq!(
+                    env!("CARGO_PKG_VERSION"),
+                    ver,
+                    "front/Cargo.toml version must match VERSION in scripts/cluster_start.sh"
+                );
+            }
+        }
+        // Value of a flag taking an argument must not trigger help.
+        let val_args = ["ds41-serve", "--pack", "/tmp/--help"].map(String::from);
+        match parse_cli_outcome(&val_args) {
+            Ok(CliParseOutcome::Run(cfg)) => assert_eq!(cfg.pack_path.as_deref(), Some("/tmp/--help")),
+            other => panic!("expected Run with pack path, got {other:?}"),
+        }
     }
 
     #[test]
@@ -11377,6 +11956,103 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn prompt_int_arr_fast_path_parity_edge_cases_and_128k_bench() {
+        assert_eq!(std::mem::size_of::<JsonVal>(), 32, "IntArr must not grow JsonVal");
+        let tok = default_fallback_tokenizer();
+        let known: Vec<i32> = (0..VOCAB_SIZE).filter(|&id| tok.contains_token_id(id)).collect();
+
+        // 1. Valid integer array takes IntArr fast path and serializes bit-identically.
+        let root = parse_json(r#"{"prompt": [0, 1, 2, 42]}"#).unwrap();
+        assert!(matches!(root.get("prompt"), Some(JsonVal::IntArr(v)) if v.as_slice() == [0, 1, 2, 42]));
+        assert_eq!(root.to_json_string(), r#"{"prompt":[0,1,2,42]}"#);
+        assert_eq!(root.to_python_json(), r#"{"prompt": [0, 1, 2, 42]}"#);
+
+        // 2. Duplicate "prompt" keys: last wins (both IntArr->IntArr, IntArr->Str, Str->IntArr).
+        let dup1 = parse_json(&format!(r#"{{"prompt": [{}, {}], "prompt": [{}]}}"#, known[0], known[1], known[2])).unwrap();
+        assert_eq!(parse_completion_prompt(&dup1, tok).unwrap().0, vec![known[2]]);
+        let dup2 = parse_json(&format!(r#"{{"prompt": [{}], "prompt": "hi"}}"#, known[0])).unwrap();
+        assert!(matches!(dup2.get("prompt"), Some(JsonVal::Str(s)) if s == "hi"));
+        let dup3 = parse_json(&format!(r#"{{"prompt": "hi", "prompt": [{}]}}"#, known[3])).unwrap();
+        assert_eq!(parse_completion_prompt(&dup3, tok).unwrap().0, vec![known[3]]);
+
+        // 3. Empty array, batched strings, nested arrays, negative/float/overflow/malformed fall back cleanly.
+        let empty = parse_json(r#"{"prompt": []}"#).unwrap();
+        assert!(matches!(empty.get("prompt"), Some(JsonVal::Arr(a)) if a.is_empty()));
+        assert!(parse_completion_prompt(&empty, tok).is_err());
+
+        let str_arr = parse_json(r#"{"prompt": ["hello"]}"#).unwrap();
+        assert!(parse_completion_prompt(&str_arr, tok).is_ok());
+        let nested = parse_json(r#"{"prompt": [[1, 2]]}"#).unwrap();
+        assert!(parse_completion_prompt(&nested, tok).is_err());
+        let neg = parse_json(r#"{"prompt": [1, -1]}"#).unwrap();
+        assert!(parse_completion_prompt(&neg, tok).is_err());
+        let flt = parse_json(r#"{"prompt": [1, 2.5]}"#).unwrap();
+        assert!(parse_completion_prompt(&flt, tok).is_err());
+        let exp = parse_json(r#"{"prompt": [1, 1e2]}"#).unwrap();
+        assert!(parse_completion_prompt(&exp, tok).is_err());
+        let ovf = parse_json(r#"{"prompt": [1, 2147483648]}"#).unwrap();
+        assert!(parse_completion_prompt(&ovf, tok).is_err());
+        let nul = parse_json(r#"{"prompt": [1, null]}"#).unwrap();
+        assert!(parse_completion_prompt(&nul, tok).is_err());
+
+        // Malformed JSON inside "prompt" still returns exact parse_json errors.
+        for bad_json in [
+            r#"{"prompt": [1, 03]}"#,
+            r#"{"prompt": [1, 2,]}"#,
+            r#"{"prompt": [1, -]}"#,
+            r#"{"prompt": [1, 2"#,
+            r#"{"prompt": [1 2]}"#,
+        ] {
+            assert!(parse_json(bad_json).is_err(), "{bad_json}");
+        }
+
+        // 4. Nested "prompt" key (depth > 1) still uses general JsonVal::Arr.
+        let nested_key = parse_json(r#"{"outer": {"prompt": [1, 2]}}"#).unwrap();
+        assert!(matches!(nested_key.get("outer").and_then(|o| o.get("prompt")), Some(JsonVal::Arr(_))));
+
+        // 5. 128K token-ID array exact parity + memory & parse latency comparison vs general Arr.
+        let n = 131_072usize;
+        let ids: Vec<i32> = (0..n).map(|i| known[(i * 7919) % known.len()]).collect();
+        let mut arr_text = String::with_capacity(n * 7);
+        for (i, id) in ids.iter().enumerate() {
+            if i > 0 {
+                arr_text.push(',');
+            }
+            let _ = std::fmt::Write::write_fmt(&mut arr_text, format_args!("{id}"));
+        }
+        let fast_body = format!(r#"{{"prompt":[{arr_text}]}}"#);
+        let slow_body = format!(r#"{{"other":[{arr_text}]}}"#);
+
+        let t0 = Instant::now();
+        let fast_root = parse_json(&fast_body).unwrap();
+        let fast_parsed = parse_completion_prompt(&fast_root, tok).unwrap().0;
+        let fast_us = t0.elapsed().as_micros();
+        assert_eq!(fast_parsed, ids);
+        assert!(matches!(fast_root.get("prompt"), Some(JsonVal::IntArr(v)) if v.len() == n));
+
+        let t1 = Instant::now();
+        let slow_root = parse_json(&slow_body).unwrap();
+        let slow_arr = slow_root.get("other").unwrap().as_arr().unwrap();
+        let slow_parsed: Vec<i32> = slow_arr
+            .iter()
+            .map(|v| match v {
+                JsonVal::Num(nt) => nt.parse::<i32>().unwrap(),
+                _ => panic!("expected num"),
+            })
+            .collect();
+        let slow_us = t1.elapsed().as_micros();
+        assert_eq!(slow_parsed, ids);
+        let fast_mem_bytes = n * std::mem::size_of::<i32>();
+        let slow_mem_bytes = n * std::mem::size_of::<JsonVal>();
+        assert_eq!(slow_mem_bytes / fast_mem_bytes, 8);
+        eprintln!(
+            "128K token-ID prompt parse: IntArr={fast_us} us ({} KiB) vs general Arr={slow_us} us ({} KiB)",
+            fast_mem_bytes / 1024,
+            slow_mem_bytes / 1024
+        );
+    }
+
+    #[test]
     fn c1_trace_separates_prefill_calls_and_host_gaps() {
         let start = Instant::now();
         let at = |us| start + Duration::from_micros(us);
@@ -11608,6 +12284,164 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(failed, vec![2, 3, 4]); // gone, full, never registered; no duplicate
         let batch = rx_ok.try_recv().expect("delivered").expect("ok");
         assert_eq!((batch.len(), batch[0].token_id), (1, 7));
+    }
+
+    #[test]
+    fn test_send_early_coalesces_wide_runs_preserving_order_and_unread_budget() {
+        let mk = |id: u64, tok_id: i32| ffi::Ds41StepToken { request_id: id, token_id: tok_id, ..Default::default() };
+        let hub = pace::Hub::new(true, 250, 2048);
+        let mut ledger = pace::Ledger::new(Arc::clone(&hub));
+        let mut active: HashMap<u64, StepSender> = HashMap::new();
+        let mut receivers = Vec::new();
+        let mut reserves = Vec::new();
+        for req_id in 1..=4u64 {
+            let res = pace::Reserve::of_stream();
+            ledger.admitted(req_id, Arc::clone(&res), 10);
+            // Capacity of only 2 batches proves 32 early tokens coalesce into 1 batch (not 32).
+            let (tx, rx) = StepSender::new(Arc::clone(&res), 2);
+            active.insert(req_id, tx);
+            receivers.push((req_id, rx));
+            reserves.push((req_id, res));
+        }
+
+        // Contiguous wide runs (32 tokens/stream) followed by interleaved tokens for streams 1 & 2.
+        let mut wave = Vec::new();
+        for req_id in 1..=4u64 {
+            for k in 0..32i32 {
+                wave.push(mk(req_id, (req_id as i32) * 1000 + k));
+            }
+        }
+        wave.push(mk(1, 9001));
+        wave.push(mk(2, 9002));
+        wave.push(mk(1, 9003));
+        wave.push(mk(2, 9004));
+
+        let mut failed = Vec::new();
+        send_early(&active, &mut ledger, &wave, &mut failed);
+        assert!(failed.is_empty(), "healthy wide streams must not overflow MAX_PENDING_BATCHES: {failed:?}");
+        for (req_id, res) in &reserves {
+            assert_eq!(res.unread_of_stream(), 1, "req {req_id} must receive exactly 1 coalesced batch");
+        }
+        for (req_id, rx) in receivers {
+            let batch = rx.try_recv().expect("batch").expect("ok");
+            assert!(rx.try_recv().is_err(), "expected exactly one batch for req {req_id}");
+            let got: Vec<i32> = batch.iter().map(|t| t.token_id).collect();
+            let mut want: Vec<i32> = (0..32i32).map(|k| (req_id as i32) * 1000 + k).collect();
+            if req_id == 1 {
+                want.extend([9001, 9003]);
+            } else if req_id == 2 {
+                want.extend([9002, 9004]);
+            }
+            assert_eq!(got, want, "exact token order mismatch for req {req_id}");
+        }
+    }
+
+    #[test]
+    fn test_step_batch_push_inline_and_wide_promotion() {
+        let mk = |tok_id: i32| ffi::Ds41StepToken { request_id: 7, token_id: tok_id, ..Default::default() };
+        let mut b = StepBatch::from_slice(&[mk(0)]);
+        for i in 1..8i32 {
+            b.push(mk(i));
+            assert!(matches!(b, StepBatch::Inline { .. }), "len={} should stay Inline", i + 1);
+        }
+        b.push(mk(8));
+        assert!(matches!(b, StepBatch::Wide(_)), "len=9 should promote to Wide");
+        for i in 9..64i32 {
+            b.push(mk(i));
+        }
+        let got: Vec<i32> = b.iter().map(|t| t.token_id).collect();
+        let want: Vec<i32> = (0..64i32).collect();
+        assert_eq!(got, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_set_listen_backlog_succeeds_on_bound_listener() {
+        use std::os::unix::io::AsRawFd;
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return; // sandboxed loopback bind denied
+        };
+        assert!(posix_shutdown::set_listen_backlog(listener.as_raw_fd(), 512));
+    }
+
+    #[test]
+    fn test_openai_and_anthropic_sse_coalesce_multi_event_step_into_one_write() {
+        struct CountingWriter {
+            buf: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        struct SingleStepBackend {
+            batch: Mutex<Option<Vec<ffi::Ds41StepToken>>>,
+        }
+        impl EngineBackend for SingleStepBackend {
+            fn max_model_len(&self) -> usize { 4096 }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics { ffi::Ds41Metrics::default() }
+            fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, _: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+                let toks = self.batch.lock().unwrap().take().unwrap_or_default();
+                let (tx, rx) = mpsc::sync_channel(2);
+                tx.send(Ok(StepBatch::from_slice(&toks))).unwrap();
+                Ok(StepRecv::Scripted { rx, finished: false, prefix: None })
+            }
+        }
+
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+        // One step containing reasoning ("abc") + </think> + content ("xyz") + EOS emits
+        // multiple SSE events in the same step (ReasoningDelta + TextDelta).
+        let mut ids = tok.encode_literal_bpe("abc");
+        ids.push(THINK_TOKEN_IDS.1);
+        ids.extend(tok.encode_literal_bpe("xyz"));
+        let make_batch = || -> Vec<ffi::Ds41StepToken> {
+            let mut v: Vec<_> = ids
+                .iter()
+                .map(|&id| ffi::Ds41StepToken { request_id: 1, token_id: id, ..Default::default() })
+                .collect();
+            v.push(ffi::Ds41StepToken {
+                request_id: 1,
+                token_id: EOS_TOKEN_ID,
+                is_finished: 1,
+                finish_reason: 1,
+                ..Default::default()
+            });
+            v
+        };
+
+        // 1. OpenAI SSE: header (1) + single coalesced step for reasoning+content (1) + tail (1) = 3 flushes.
+        let oai_backend = SingleStepBackend { batch: Mutex::new(Some(make_batch())) };
+        let oai_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"enable_thinking\":true}";
+        let mut oai_w = CountingWriter { buf: Vec::new(), writes: 0, flushes: 0 };
+        assert!(try_serve_openai_chat_live(&oai_backend, &tok, oai_req, &mut oai_w, &|| false));
+        let oai_out = String::from_utf8(oai_w.buf).unwrap();
+        assert!(oai_out.contains("\"reasoning_content\":\"abc\""), "{oai_out}");
+        assert!(oai_out.contains("\"content\":\"xyz\""), "{oai_out}");
+        assert_eq!(oai_w.flushes, 3, "expected 1 header + 1 coalesced step + 1 tail flush, got {}", oai_w.flushes);
+
+        // 2. Anthropic SSE: header+message_start (1) + single coalesced step (thinking start+delta+stop + text start+delta = 1) + close+tail (2) = 4 flushes.
+        let ant_backend = SingleStepBackend { batch: Mutex::new(Some(make_batch())) };
+        let ant_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"max_tokens\":64,\"stream\":true,\"thinking\":{\"type\":\"enabled\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        let mut ant_w = CountingWriter { buf: Vec::new(), writes: 0, flushes: 0 };
+        assert!(try_serve_anthropic_messages_live(&ant_backend, &tok, ant_req, &mut ant_w, &|| false));
+        let ant_out = String::from_utf8(ant_w.buf).unwrap();
+        assert!(ant_out.contains("\"thinking\":\"abc\""), "{ant_out}");
+        assert!(ant_out.contains("\"text\":\"xyz\""), "{ant_out}");
+        assert_eq!(
+            ant_w.flushes, 4,
+            "expected 1 message_start + 1 coalesced multi-block step + 1 final block stop + 1 message_stop, got {}",
+            ant_w.flushes
+        );
     }
 
     #[test]
@@ -12965,7 +13799,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     /// 8-bit RGB PNG from raw scanlines of at most 64 KiB, stored uncompressed.
-    pub(crate) fn png_base64(width: u8, height: u8, raw: &[u8]) -> String {
+    pub(crate) fn png_base64(width: u32, height: u32, raw: &[u8]) -> String {
         fn crc32(data: &[u8]) -> u32 {
             let mut c: u32 = 0xFFFF_FFFF;
             for &b in data {
@@ -12993,7 +13827,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             out.extend_from_slice(&crc.to_be_bytes());
         }
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        let ihdr = [0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0];
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 2;
         chunk(b"IHDR", &ihdr, &mut png);
         let mut z = vec![0x78, 0x01, 0x01]; // zlib header + final uncompressed block
         let len = raw.len() as u16;
@@ -13323,6 +14161,116 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn vision_dp_auto_routes_idle_multi_image_direct_and_slices_others() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::vision_dp_auto_routes_idle_multi_image_direct_and_slices_others"])
+                .envs([("OWN_TEST_PROCESS", "1"), ("DS41_VISION_STEP", "0"), ("DS41_VISION_CACHE_VERIFY", "0"),
+                       ("DS41_VISION_CACHE_MIB", "256"), ("DS41_VISION_CACHE_RESERVE_MIB", "0")])
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let cache = vision_cache::global();
+        let make_pictures = |driver: &EngineDriver, id: u64, tags: &[&str]| {
+            let mut prompt = vec![0, id as i32];
+            let images = tags.iter().map(|tag| {
+                let raw = vision::parse_data_image_url(&tagged_png_url(tag)).unwrap();
+                let mut img = vision::resolve_image(raw, cache).unwrap();
+                img.span_start = prompt.len() as u32;
+                prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+                prompt.push(20);
+                img
+            }).collect();
+            driver.submit_vl(&short_req(id, 3), prompt, images)
+        };
+
+        // 0. Negative control: without DS41_CAP_VISION_DP_AUTO, even idle >= 2 uncached images go through
+        //    the sliced async job queue and hit the planted `fail_unit: 0` failure.
+        {
+            let (_eng_off, driver_off) = vision_async_driver(ffi::MockVision { fail_unit: 0, ..Default::default() });
+            assert_eq!(make_pictures(&driver_off, 1, &["dp-off-a", "dp-off-b"]).unwrap_err(), ffi::DS41_ERR_INTERNAL);
+            assert!(cached_rows("dp-off-a").is_none());
+            driver_off.shutdown();
+        }
+
+        // Enable DS41_CAP_VISION_DP_AUTO alongside DS41_CAP_VISION_ASYNC (with fail_unit: 0 on job queue).
+        let cfg = ffi::EngineLoadConfig { max_slots: 8, enable_vision: true, ..Default::default() };
+        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
+        assert_eq!(engine.mock_vision_async(&ffi::MockVision { fail_unit: 0, ..Default::default() }), ffi::DS41_OK);
+        assert_eq!(engine.mock_vision_dp_auto(true), ffi::DS41_OK);
+        assert_ne!(engine.info().capabilities & ffi::DS41_CAP_VISION_DP_AUTO, 0);
+        vision_cache::global().activate(b"test-weights");
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        assert!(driver.vision_async);
+
+        // 1. Idle + >= 2 uncached images within wire limits -> `direct_dp` bypasses job queue (no fail_unit hit)
+        //    and populates exact cached features.
+        let pair = ["dp-a", "dp-b"];
+        assert_eq!(read_all(&make_pictures(&driver, 10, &pair).unwrap()).unwrap(), 3);
+        let expected = pair.map(|tag| cached_rows(tag).unwrap());
+        assert!(expected[0] != expected[1]);
+
+        // 2. Idle + 1 uncached image -> `direct_dp` stays false -> routes via sliced async job queue -> hits fail_unit: 0.
+        cache.forget_all();
+        assert_eq!(make_pictures(&driver, 11, &["dp-one"]).unwrap_err(), ffi::DS41_ERR_INTERNAL);
+        assert!(cached_rows("dp-one").is_none());
+
+        // 3. Idle + oversized batch (> MAX_DP_IMAGE_TOKENS_PER_REQ = 26,214) -> `direct_dp` stays false ->
+        //    routes via sliced async job queue -> hits fail_unit: 0.
+        //    Use 36 tall (1x800) images (~736 tokens and ~4.93 MiB each -> ~26,496 tokens, ~177.5 MiB < 256 MiB)
+        //    so ALL 36 images carry decoded pixels and ONLY the >26,214 token cap keeps `direct_dp` false.
+        limits::set_row_limit(32);
+        let tall_png = vision::decode_base64(&png_base64(1, 800, &[0; 800 * 4])).unwrap();
+        let over_files: Vec<String> = (0..36u32)
+            .map(|i| to_base64(&[&tall_png[..], &i.to_be_bytes()].concat()))
+            .collect();
+        let over_refs: Vec<&str> = over_files.iter().map(String::as_str).collect();
+        let mut over_imgs = vision::prepare_images(&over_refs, cache, &vision::Preparing::new(&|| false, 0)).unwrap();
+        assert_eq!(over_imgs.len(), 36);
+        assert!(over_imgs.len() <= vision::MAX_NEW_IMAGES);
+        assert!(
+            over_imgs.iter().all(|i| i.features.is_none() && !i.patches_f32.is_empty()),
+            "all 36 images must carry decoded pixels (non-empty: {}/{})",
+            over_imgs.iter().filter(|i| !i.patches_f32.is_empty()).count(),
+            over_imgs.len()
+        );
+        let mut over_prompt = vec![0, 12];
+        let mut over_tokens = 0u64;
+        for img in &mut over_imgs {
+            img.span_start = over_prompt.len() as u32;
+            over_tokens += img.span_tokens as u64;
+            over_prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+            over_prompt.push(20);
+        }
+        assert!(over_tokens > vision::MAX_DP_IMAGE_TOKENS_PER_REQ, "{over_tokens}");
+        assert_eq!(driver.submit_vl(&short_req(12, 3), over_prompt, over_imgs).unwrap_err(), ffi::DS41_ERR_INTERNAL);
+
+        // 4. Busy cluster (1 active text stream) + >= 2 uncached images -> `direct_dp` stays false ->
+        //    routes via sliced async job queue (hits fail_unit: 0, then succeeds with identical features once fault clears).
+        cache.forget_all();
+        engine.mock_steps(1);
+        let text = driver.submit(&short_req(13, 10), vec![0, 13]).unwrap();
+        assert_eq!(text.recv_timeout(LONG).unwrap().unwrap().len(), 1);
+        std::thread::scope(|s| {
+            let busy_fail = s.spawn(|| make_pictures(&driver, 14, &pair));
+            wait_for("busy DP-auto request queued as async job", || engine.vision_poll(3, &mut []).is_ok());
+            engine.mock_steps(1);
+            assert_eq!(busy_fail.join().unwrap().unwrap_err(), ffi::DS41_ERR_INTERNAL);
+            assert!(pair.iter().all(|tag| cached_rows(tag).is_none()));
+
+            // Clear injected failure and verify busy multi-image completes cleanly via sliced async alongside decode.
+            assert_eq!(engine.mock_vision_async(&ffi::MockVision { unit_us: 8_000, ..Default::default() }), ffi::DS41_OK);
+            engine.mock_steps(u32::MAX);
+            let busy_ok = s.spawn(|| make_pictures(&driver, 15, &pair));
+            assert_eq!(read_all(&text).unwrap(), 9);
+            assert_eq!(read_all(&busy_ok.join().unwrap().unwrap()).unwrap(), 3);
+        });
+        assert!(pair.map(|tag| cached_rows(tag).unwrap()) == expected);
+        driver.shutdown();
+    }
+
+    #[test]
     fn vision_async_decode_goes_on_during_an_encode_and_rows_are_exact() {
         // One unit per step, whatever the slice is set to: the encode takes over 100 steps. It stands still after the first one.
         let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 200_000, ..Default::default() });
@@ -13578,6 +14526,67 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(read_all(&running[0]).unwrap(), 40);
     }
 
+    fn kv_waitlist(requests: u32, seconds: u32) -> (Arc<ffi::LoadedEngine>, EngineDriver) {
+        let cfg = ffi::EngineLoadConfig { max_slots: 6, max_model_len: 256, kv_pool_tokens: 128, ..Default::default() };
+        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
+        let limits = waitlist::Limits::new(&engine.info(), requests, 128, seconds);
+        let driver = EngineDriver::with_waitlist(Arc::clone(&engine), 0, ModelCatalog::single(DEFAULT_MODEL_ID), limits);
+        engine.mock_steps(0);
+        (engine, driver)
+    }
+
+    #[test]
+    fn waitlist_kv_pressure_respects_limits_and_disconnects() {
+        for requests in [0, 1] {
+            let (engine, driver) = kv_waitlist(requests, 1);
+            let first = driver.submit(&short_req(10, 80), vec![0, 42]).unwrap();
+            if requests == 0 {
+                assert_eq!(ask(&driver, 11, 60, &|| false).err(), Some(BUSY));
+            } else {
+                let gone = AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    let wait = s.spawn(|| ask(&driver, 12, 60, &|| gone.load(Ordering::Acquire)));
+                    wait_for("blocked", || waitlist_metric(&driver, "requests") == 1);
+                    assert_eq!(ask(&driver, 13, 60, &|| false).err(), Some(BUSY));
+                    gone.store(true, Ordering::Release);
+                    assert!(wait.join().unwrap().is_err());
+                });
+                wait_for("cancel freed queue", || waitlist_metric(&driver, "requests") == 0);
+                assert_eq!(ask(&driver, 14, 60, &|| false).err(), Some(BUSY));
+                for k in ["full", "expired", "left"] {
+                    assert_eq!(waitlist_metric(&driver, &format!("total{{outcome=\"{k}\"}}")), 1);
+                }
+                assert_eq!(waitlist_metric(&driver, "bytes"), 0);
+            }
+            engine.mock_steps(u32::MAX);
+            assert_eq!(read_all(&first), Ok(80));
+            assert_eq!(engine.metrics().emitted_tokens_total, 80);
+        }
+    }
+
+    #[test]
+    fn waitlist_kv_pressure_with_free_slots() {
+        let (engine, driver) = kv_waitlist(8, 5);
+        let first = driver.submit(&short_req(10, 80), vec![0, 42]).unwrap();
+        assert_eq!(ask(&driver, 11, 127, &|| false).err(), Some(BUSY)); // never fits
+        std::thread::scope(|s| {
+            let large = s.spawn(|| ask(&driver, 12, 60, &|| false).and_then(|rx| read_all(&rx)));
+            wait_for("kv wait despite free slots", || large.is_finished() || waitlist_metric(&driver, "requests") == 1);
+            assert!(!large.is_finished(), "temporary KV pressure was refused");
+            let a = ask(&driver, 13, 3, &|| false).unwrap();
+            let b = ask(&driver, 14, 3, &|| false).unwrap();
+            let third = s.spawn(|| ask(&driver, 15, 3, &|| false).and_then(|rx| read_all(&rx)));
+            wait_for("bounded bypass", || waitlist_metric(&driver, "requests") == 2);
+            engine.mock_steps(u32::MAX);
+            assert_eq!(large.join().unwrap(), Ok(60));
+            assert_eq!(third.join().unwrap(), Ok(3));
+            assert_eq!(read_all(&a), Ok(3));
+            assert_eq!(read_all(&b), Ok(3));
+        });
+        assert_eq!(read_all(&first), Ok(80));
+        assert_eq!((waitlist_metric(&driver, "requests"), waitlist_metric(&driver, "bytes")), (0, 0));
+    }
+
     #[test]
     fn waitlist_does_not_hold_what_never_fits() {
         let (_engine, driver, _running) = full_house(1, |l| l.tokens = 10);
@@ -13747,6 +14756,40 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn tp1_default_uses_all_max_slots_without_waitlist() {
+        // Load mock engine with world_size=1 and max_slots=16:
+        // default EngineDriver::new_with_catalog leaves DS41_WAITLIST=0 and couples active
+        // concurrency directly to max_slots (16), so all 16 concurrent streams run immediately
+        // without queueing (matching W=2/3/4 and v0.21.0).
+        let cfg = ffi::EngineLoadConfig {
+            world_size: 1,
+            max_slots: 16,
+            ..ffi::EngineLoadConfig::default()
+        };
+        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).expect("load tp1 mock"));
+        assert_eq!(engine.world_size(), 1);
+        let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), ModelCatalog::single(DEFAULT_MODEL_ID)));
+        engine.mock_steps(0);
+
+        std::thread::scope(|s| {
+            let all: Vec<_> = (1..=16u64)
+                .map(|id| {
+                    let d = &driver;
+                    s.spawn(move || ask(d, id, 6, &|| false).and_then(|rx| read_all(&rx)))
+                })
+                .collect();
+            wait_for("all 16 active concurrently", || engine.metrics().active_slots == 16);
+            let metrics = handle_http_with_driver(&driver, default_fallback_tokenizer(), "GET /metrics HTTP/1.1\r\n\r\n");
+            assert!(!metrics.contains("ds41_waitlist_"), "waitlist must be off by default on TP1");
+            engine.mock_steps(u32::MAX);
+            let ends: Vec<_> = all.into_iter().map(|t| t.join().unwrap()).collect();
+            assert_eq!(ends.iter().filter(|r| **r == Ok(6)).count(), 16, "all 16 TP1 streams must succeed: {ends:?}");
+        });
+        assert!(driver.is_healthy());
+        driver.shutdown();
+    }
+
+    #[test]
     fn vision_async_shutdown_answers_waiting_images() {
         let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 200_000, ..Default::default() });
         engine.mock_steps(1);
@@ -13899,6 +14942,31 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         });
         assert_eq!(driver.queue_depth(), 0);
         assert!(driver.is_healthy());
+    }
+
+    #[test]
+    fn scoring_gauges_cover_waiting_running_and_shutdown() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        engine.mock_steps(0);
+        let metrics = || handle_http_with_driver(&driver, default_fallback_tokenizer(), "GET /metrics HTTP/1.1\r\n\r\n");
+        std::thread::scope(|s| {
+            let score = || driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false);
+            let first = s.spawn(score);
+            wait_for("scoring runs", || engine.mock_scorings() == 1);
+            let second = s.spawn(score);
+            wait_for("another scoring waits", || driver.frontend_metrics.snapshot().scoring_queued == 1);
+            let held = metrics();
+            assert!(stops_at_once(&driver, &engine));
+            assert!(first.join().unwrap().is_err());
+            assert!(second.join().unwrap().is_err());
+            assert!(held.contains("ds41_scoring_active 1\n"));
+            assert!(held.contains("ds41_scoring_queued 1\n"));
+            assert!(held.contains("ds41_queue_depth 0\n"));
+        });
+        let drained = metrics();
+        assert!(drained.contains("ds41_scoring_active 0\n"));
+        assert!(drained.contains("ds41_scoring_queued 0\n"));
     }
 
     #[test]
@@ -15947,15 +17015,14 @@ sys.stdout.buffer.write(out.tobytes())
             <｜DSML｜ invoke name=\"status\">\n\
             </｜DSML｜ invoke>\n\
             </｜DSML｜ calls>";
-        let enc = generated(&raw_output.to_string());
+        let enc = generated(raw_output);
         let ids = tok.encode_prompt(&enc);
         assert!(ids.len() > 20);
 
         let make_chunks = |ids: &[i32]| -> Vec<(Vec<i32>, Option<u8>)> {
             let mut chunks = Vec::new();
-            for (i, chunk) in ids.chunks(2).enumerate() {
-                let is_last = (i + 1) * 2 >= ids.len();
-                chunks.push((chunk.to_vec(), if is_last { None } else { None }));
+            for chunk in ids.chunks(2) {
+                chunks.push((chunk.to_vec(), None));
             }
             chunks.push((Vec::new(), Some(1))); // explicit EOS step
             chunks
@@ -16105,7 +17172,7 @@ sys.stdout.buffer.write(out.tobytes())
             <｜DSML｜ parameter name=\"max_results\" string=\"false\">10</｜DSML｜ parameter>\n\
             </｜DSML｜ invoke>\n\
             </｜DSML｜ calls>";
-        let enc = generated(&raw_output.to_string());
+        let enc = generated(raw_output);
         let ids = tok.encode_prompt(&enc);
         let make_chunks = |ids: &[i32]| -> Vec<(Vec<i32>, Option<u8>)> {
             let mut chunks: Vec<(Vec<i32>, Option<u8>)> =
@@ -16584,7 +17651,7 @@ sys.stdout.buffer.write(out.tobytes())
         //    in BOTH streaming and non-streaming modes without triggering inside `<think>`.
         let tok = default_fallback_tokenizer();
         let raw_output = "STOP inside think</think>Hello world STOP ignored tail";
-        let enc = generated(&raw_output.to_string());
+        let enc = generated(raw_output);
         let ids = tok.encode_prompt(&enc);
         let chunks: Vec<(Vec<i32>, Option<u8>)> = ids
             .chunks(2)
@@ -16778,7 +17845,7 @@ sys.stdout.buffer.write(out.tobytes())
         // 5. Stop sequence mid-tool-call reports stop/stop_sequence (not length/max_tokens).
         let tok = default_fallback_tokenizer();
         let mid_tool = "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">echo 1\n\necho 2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
-        let ids = tok.encode_prompt(&generated(&mid_tool.to_string()));
+        let ids = tok.encode_prompt(&generated(mid_tool));
         let single_batch = vec![(ids.clone(), Some(1u8))];
         let anth_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
             {\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"bash\",\"input_schema\":{\"type\":\"object\"}}],\"stream\":true,\"stop_sequences\":[\"\\n\\n\"]}";
@@ -16793,7 +17860,7 @@ sys.stdout.buffer.write(out.tobytes())
 
         // 6. Exact completion_tokens on stop-sequence hit inside a multi-token batch.
         let tok_seq = "Hello STOP trailing";
-        let seq_ids = tok.encode_prompt(&generated(&tok_seq.to_string()));
+        let seq_ids = tok.encode_prompt(&generated(tok_seq));
         let stop_one_batch = ScriptedBackend::from_token_chunks(vec![(seq_ids.clone(), Some(1))]);
         let stop_per_tok = ScriptedBackend::from_token_chunks(
             seq_ids
@@ -16876,7 +17943,7 @@ sys.stdout.buffer.write(out.tobytes())
     }
 
     fn scripted_hello(prefix: Option<ffi::Ds41PrefixInfo>, delay: Option<Duration>) -> ScriptedBackend {
-        let ids = default_fallback_tokenizer().encode_prompt(&generated(&"Hello there".to_string()));
+        let ids = default_fallback_tokenizer().encode_prompt(&generated("Hello there"));
         let mut b = ScriptedBackend::from_token_chunks(vec![(ids, None), (Vec::new(), Some(1))]);
         b.prefix = prefix;
         b.first_delay = delay;
@@ -17077,7 +18144,7 @@ sys.stdout.buffer.write(out.tobytes())
     /// Both ways to answer a stream.
     #[test]
     fn a_chat_stream_has_a_chunk_without_choices_only_on_request() {
-        let n = default_fallback_tokenizer().encode_prompt(&generated(&"Hello there".to_string())).len() + 1; // and the end token
+        let n = default_fallback_tokenizer().encode_prompt(&generated("Hello there")).len() + 1; // and the end token
         let read = |options: &str| {
             let body = format!(r#"{{"stream":true,"max_tokens":512{options},"messages":[{{"role":"user","content":"hi"}}]}}"#);
             let mut live = Vec::new();
@@ -19640,6 +20707,267 @@ sys.stdout.buffer.write(out.tobytes())
     }
 
     #[test]
+    fn frontend_metrics_oom_floor_counts_only_final_client_refusals() {
+        let (engine, driver) = vision_async_driver(ffi::MockVision { avail_mib: 0, ..Default::default() });
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+
+        let make_img_prompt = |tag: &str| {
+            let raw = vision::parse_data_image_url(&tagged_png_url(tag)).unwrap();
+            let mut img = vision::resolve_image(raw, vision_cache::global()).unwrap();
+            img.span_start = 2;
+            let mut prompt = vec![0, 10];
+            prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+            prompt.extend([20, 30]);
+            (prompt, vec![img])
+        };
+
+        // 1. Final client OOM floor (after IMAGE_DATA retry into async vision encode with avail_mib=0) -> +1
+        let (prompt, imgs) = make_img_prompt("mem-metrics-oom-1");
+        let res = driver.submit_request_full_cancellable(
+            &short_req(101, 3),
+            prompt,
+            imgs,
+            ffi::Ds41SubmitOpts::default(),
+            None,
+            LONG,
+            &|| false,
+        );
+        assert!(matches!(res, Err(GenerationError::EngineError(ffi::DS41_ERR_OOM_FLOOR))));
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_error, 1, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 2. Same OOM floor through SubmitOrigin::Probe -> completed_error increments, oom_refused stays 1!
+        let (prompt, imgs) = make_img_prompt("mem-metrics-probe-2");
+        let res = driver.submit_counted(
+            &short_req(102, 3),
+            prompt,
+            imgs,
+            ffi::Ds41SubmitOpts::default(),
+            None,
+            LONG,
+            &|| false,
+            false,
+            SubmitOrigin::Probe,
+        );
+        assert!(matches!(res, Err(GenerationError::EngineError(ffi::DS41_ERR_OOM_FLOOR))));
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_error, 2, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 3. Non-OOM engine failure (DS41_ERR_INTERNAL) -> completed_error increments, oom_refused stays 1!
+        assert_eq!(
+            engine.mock_vision_async(&ffi::MockVision { fail_unit: 7, ..Default::default() }),
+            ffi::DS41_OK
+        );
+        let (prompt, imgs) = make_img_prompt("mem-metrics-internal-3");
+        let res = driver.submit_request_full_cancellable(
+            &short_req(103, 3),
+            prompt,
+            imgs,
+            ffi::Ds41SubmitOpts::default(),
+            None,
+            LONG,
+            &|| false,
+        );
+        assert!(matches!(res, Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL))));
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_error, 3, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 4. Timeout and disconnect errors -> oom_refused stays 1!
+        let res_to = driver.submit_request_ex_cancellable(
+            &short_req(104, 3),
+            vec![0, 42],
+            ffi::Ds41SubmitOpts::default(),
+            Duration::ZERO,
+            &|| false,
+        );
+        assert!(matches!(res_to, Err(GenerationError::TimedOut)));
+        let res_dc = driver.submit_request_ex_cancellable(
+            &short_req(105, 3),
+            vec![0, 42],
+            ffi::Ds41SubmitOpts::default(),
+            LONG,
+            &|| true,
+        );
+        assert!(matches!(res_dc, Err(GenerationError::Disconnected)));
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_error, 4, "{snap:?}");
+        assert_eq!(snap.completed_cancelled, 1, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 5. Intermediate IMAGE_DATA retry that succeeds -> completed_ok +1, oom_refused stays 1!
+        assert_eq!(engine.mock_vision_async(&ffi::MockVision::default()), ffi::DS41_OK);
+        let (prompt, imgs) = make_img_prompt("mem-metrics-retry-ok-4");
+        let mut stream = driver
+            .submit_request_full_cancellable(
+                &short_req(106, 2),
+                prompt,
+                imgs,
+                ffi::Ds41SubmitOpts::default(),
+                None,
+                LONG,
+                &|| false,
+            )
+            .expect("retry-success request");
+        let mut wait = GenerationWait::new(LONG, &|| false);
+        loop {
+            let batch = stream.recv_next(&mut wait).unwrap();
+            if batch.iter().any(|t| t.is_finished != 0) {
+                break;
+            }
+        }
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_ok, 1, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 6. /metrics exposes all 5 rank-0 memory metrics cleanly and repeated scrapes never mutate state.
+        let m1 = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
+        let m2 = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
+        assert!(m1.starts_with("HTTP/1.1 200 OK"), "{m1}");
+        for name in [
+            "ds41_rank0_memory_available_bytes",
+            "ds41_rank0_memory_floor_bytes",
+            "ds41_rank0_memory_below_floor",
+            "ds41_rank0_memory_sample_timestamp_seconds",
+            "ds41_client_submit_oom_floor_total",
+        ] {
+            assert!(m1.contains(name), "missing {name} in:\n{m1}");
+        }
+        assert!(m1.contains("ds41_client_submit_oom_floor_total 1\n"), "{m1}");
+        assert_eq!(driver.frontend_metrics_snapshot().unwrap(), snap);
+        assert!(m2.contains("ds41_client_submit_oom_floor_total 1\n"), "{m2}");
+        driver.shutdown();
+    }
+
+    #[test]
+    fn frontend_metrics_concurrent_memory_samples_and_oom_scrapes_are_consistent() {
+        let floor = 8192u64 * 1024 * 1024;
+        let fm = Arc::new(FrontendMetrics::new(floor));
+        let writers = 4usize;
+        let per_writer = 2_000usize;
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            let mut writer_handles = Vec::with_capacity(writers + 1);
+            for t in 0..writers {
+                let fm = Arc::clone(&fm);
+                writer_handles.push(s.spawn(move || {
+                    for i in 0..per_writer {
+                        let d = Duration::from_millis(5);
+                        match (i + t) % 4 {
+                            0 => fm.record_completed_with_cause(
+                                RequestOutcome::Error,
+                                CompletionCause::FinalSubmitOom,
+                                d,
+                            ),
+                            1 => fm.record_completed(RequestOutcome::Error, d),
+                            2 => fm.record_completed(RequestOutcome::Ok, d),
+                            _ => fm.record_completed(RequestOutcome::Cancelled, d),
+                        }
+                    }
+                }));
+            }
+            {
+                let fm = Arc::clone(&fm);
+                writer_handles.push(s.spawn(move || {
+                    let samples = [
+                        Some(floor + (1 << 20)),
+                        Some(floor),
+                        Some(floor - (1 << 20)),
+                        None,
+                    ];
+                    for i in 0..per_writer {
+                        let t = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i as u64);
+                        let _ = fm.record_memory_sample(samples[i % samples.len()], t);
+                    }
+                }));
+            }
+
+            let fm_ref = Arc::clone(&fm);
+            let done_ref = &done;
+            let reader = s.spawn(move || {
+                let mut prev_oom = 0u64;
+                let mut checks = 0usize;
+                while !done_ref.load(Ordering::Acquire) || checks < 64 {
+                    let snap = fm_ref.snapshot();
+                    assert!(
+                        snap.memory.oom_refused <= snap.completed_error,
+                        "oom_refused exceeded completed_error: {snap:?}"
+                    );
+                    assert!(
+                        snap.memory.oom_refused >= prev_oom,
+                        "oom_refused decreased: {prev_oom} -> {}",
+                        snap.memory.oom_refused
+                    );
+                    assert_eq!(
+                        snap.completed_ok + snap.completed_cancelled + snap.completed_error,
+                        snap.duration.count,
+                        "outcome sum disagreed with duration count: {snap:?}"
+                    );
+                    let prom = format_frontend_prometheus(&snap);
+                    assert!(prom.contains("ds41_client_submit_oom_floor_total "));
+                    prev_oom = snap.memory.oom_refused;
+                    checks += 1;
+                    std::thread::yield_now();
+                }
+                checks
+            });
+
+            for h in writer_handles {
+                h.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            assert!(reader.join().unwrap() >= 64);
+        });
+
+        let final_snap = fm.snapshot();
+        let expected_total = (writers * per_writer) as u64;
+        assert_eq!(final_snap.duration.count, expected_total);
+        assert_eq!(final_snap.memory.oom_refused, expected_total / 4);
+        assert_eq!(final_snap.completed_error, expected_total / 2);
+    }
+
+    #[test]
+    fn engine_driver_drop_wakes_and_exits_memory_observer_immediately() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).expect("load mock lib"));
+        let driver = EngineDriver::with_coalesce_us(eng, 0);
+        let first_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_done_bg = Arc::clone(&first_done);
+
+        let handle = memory_observer::start_with(
+            &driver.frontend_metrics,
+            Duration::from_secs(60),
+            || Some(16u64 * 1024 * 1024 * 1024),
+            || std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_555),
+            move |_| {
+                let mut done = first_done_bg.0.lock().unwrap();
+                *done = true;
+                first_done_bg.1.notify_all();
+            },
+        );
+
+        {
+            let done = first_done.0.lock().unwrap();
+            let (g, _) = first_done
+                .1
+                .wait_timeout_while(done, Duration::from_secs(2), |d| !*d)
+                .unwrap();
+            assert!(*g, "observer never recorded initial sample");
+        }
+
+        let t0 = Instant::now();
+        drop(driver);
+        handle.join_without_stop();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "observer did not wake immediately on EngineDriver drop: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
     fn frontend_metrics_cancel_only_batch_does_not_record_ttft() {
         let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).expect("load mock lib"));
         let driver = EngineDriver::with_coalesce_us(eng, 0);
@@ -20110,6 +21438,231 @@ sys.stdout.buffer.write(out.tobytes())
                 assert_eq!(line.as_ref().map(|l| l.starts_with("WARNING")), if want { None } else { warns }, "{set:?}, </think> = {end}");
             }
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn step_recv_unpaced_first_visible_event_then_resumes_pacing() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).expect("load mock lib"));
+        let driver = EngineDriver::with_coalesce_us(eng, 0);
+
+        let hub = pace::Hub::new(true, 100, 2048);
+        let mut ledger = pace::Ledger::new(Arc::clone(&hub));
+        let reserve = Arc::new(pace::Reserve::default());
+        ledger.admitted(77, Arc::clone(&reserve), 10);
+        ledger.admitted(78, Arc::new(pace::Reserve::default()), 50_000);
+        let (tx, rx) = StepSender::new(Arc::clone(&reserve), 64);
+        let pacer = pace::Pacer::new(Arc::clone(&hub), Arc::clone(&reserve));
+
+        let mut stream = StepRecv::Driver {
+            driver: &driver,
+            req_id: 77,
+            rx,
+            finished: false,
+            prefix: None,
+            pacer,
+            submitted_at: Instant::now(),
+            ttft_recorded: false,
+            outcome_recorded: false,
+        };
+        stream.set_streaming();
+
+        // Prequeue 8 invisible/tool-header tokens + 2 follow-up tokens.
+        for id in 0..10i32 {
+            ledger.committed(77, 1);
+            tx.send_last(StepBatch::from_slice(&[ffi::Ds41StepToken {
+                request_id: 77,
+                token_id: id,
+                is_finished: 0,
+                finish_reason: 0,
+                from_sam: 0,
+                reserved: 0,
+            }]));
+        }
+
+        let mut wait = GenerationWait::new(Duration::from_secs(5), &|| false);
+        let t0 = Instant::now();
+        for expected_id in 0..8i32 {
+            let b = stream.recv_next(&mut wait).expect("unpaced pre-first-event token");
+            assert_eq!(b.len(), 1);
+            assert_eq!(b[0].token_id, expected_id);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(10),
+            "8-token first-event header should release unpaced, took {:?}",
+            t0.elapsed()
+        );
+
+        // Once the endpoint writes its first visible SSE delta, pacing resumes cleanly.
+        stream.mark_first_event_emitted();
+        let t_post = Instant::now();
+        let b8 = stream.recv_next(&mut wait).expect("first paced token after event");
+        assert_eq!(b8.len(), 1);
+        assert_eq!(b8[0].token_id, 8);
+        assert!(
+            t_post.elapsed() >= Duration::from_millis(80),
+            "post-first-event token must be paced (~90 ms on 100 ms gap), took {:?}",
+            t_post.elapsed()
+        );
+        stream.cancel();
+    }
+
+    #[test]
+    fn tool_recall_replays_original_dsml_order_across_openai_and_anthropic() {
+        let model_dsml = "<｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"edit_file\">\n\
+            <｜DSML｜ parameter name=\"path\" string=\"true\">src/lib.rs</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"line\" string=\"false\">42.0</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"content\" string=\"true\">fn ok() {}</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls>";
+
+        // 1. Non-streaming OpenAI emission records exact DSML param order.
+        let parsed = dsml_parser::parse_dsml_completion(model_dsml);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        let openai_req_id = 990_000_001u64;
+        let _ = format_openai_chat_response(openai_req_id, 1, false, 10, 5, 1, &parsed);
+
+        // Client replays OpenAI assistant tool_call with alphabetized JSON keys and normalized `42`.
+        let openai_replay_body = format!(
+            r#"{{
+                "messages": [
+                    {{"role": "user", "content": "fix it"}},
+                    {{"role": "assistant", "content": "", "tool_calls": [{{
+                        "id": "call_{openai_req_id}_0",
+                        "type": "function",
+                        "function": {{
+                            "name": "edit_file",
+                            "arguments": "{{\"content\":\"fn ok() {{}}\",\"line\":42,\"path\":\"src/lib.rs\"}}"
+                        }}
+                    }}]}},
+                    {{"role": "tool", "tool_call_id": "call_{openai_req_id}_0", "content": "ok"}}
+                ]
+            }}"#
+        );
+        let root = parse_json(&openai_replay_body).unwrap();
+        let msgs = parse_chat_messages(&root).unwrap();
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+        assert_eq!(msgs[1].tool_calls[0], parsed.tool_calls[0]);
+        let enc_replayed = encoding1214::encode_normalized(&msgs, false, 0).unwrap();
+        let mut orig_msgs = msgs.clone();
+        orig_msgs[1].tool_calls = parsed.tool_calls.clone();
+        let enc_orig = encoding1214::encode_normalized(&orig_msgs, false, 0).unwrap();
+        assert_eq!(enc_replayed, enc_orig, "OpenAI replayed prompt must be bit-identical to original DSML");
+
+        // 2. Client mutates one argument value -> MUST miss cleanly and render client's new value.
+        let openai_mutated_body = format!(
+            r#"{{
+                "messages": [
+                    {{"role": "user", "content": "fix it"}},
+                    {{"role": "assistant", "content": "", "tool_calls": [{{
+                        "id": "call_{openai_req_id}_0",
+                        "type": "function",
+                        "function": {{
+                            "name": "edit_file",
+                            "arguments": "{{\"content\":\"fn mutated() {{}}\",\"line\":42,\"path\":\"src/lib.rs\"}}"
+                        }}
+                    }}]}},
+                    {{"role": "tool", "tool_call_id": "call_{openai_req_id}_0", "content": "ok"}}
+                ]
+            }}"#
+        );
+        let root_mut = parse_json(&openai_mutated_body).unwrap();
+        let msgs_mut = parse_chat_messages(&root_mut).unwrap();
+        let param_names: Vec<&str> = msgs_mut[1].tool_calls[0].params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(param_names, vec!["content", "line", "path"]);
+        assert_eq!(msgs_mut[1].tool_calls[0].params[0].value, "fn mutated() {}");
+
+        // 3. Non-streaming Anthropic emission records exact DSML param order under `toolu_...`.
+        let anth_req_id = 990_000_002u64;
+        let _ = format_anthropic_message_response(anth_req_id, false, 10, 5, 1, &parsed);
+        let anth_replay_body = format!(
+            r#"{{
+                "messages": [
+                    {{"role": "user", "content": "fix it"}},
+                    {{"role": "assistant", "content": [{{
+                        "type": "tool_use",
+                        "id": "toolu_{anth_req_id}_0",
+                        "name": "edit_file",
+                        "input": {{"content": "fn ok() {{}}", "line": 42, "path": "src/lib.rs"}}
+                    }}]}},
+                    {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "toolu_{anth_req_id}_0", "content": "ok"}}]}}
+                ]
+            }}"#
+        );
+        let root_anth = parse_json(&anth_replay_body).unwrap();
+        let msgs_anth = parse_chat_messages(&root_anth).unwrap();
+        assert_eq!(msgs_anth[1].tool_calls.len(), 1);
+        assert_eq!(msgs_anth[1].tool_calls[0], parsed.tool_calls[0]);
+
+        // 4. Streaming SSE capture records complete calls and drops truncated calls.
+        let mut sse_state = dsml_parser::StreamingDsmlSseState::new(false, true);
+        let mut events = Vec::new();
+        for ch in model_dsml.chars() {
+            let mut s = String::new();
+            s.push(ch);
+            sse_state.push_str(&s, false, &format_non_string_param_json, &mut events);
+        }
+        sse_state.push_str("", true, &format_non_string_param_json, &mut events);
+        let captured = sse_state.take_completed_call(0).expect("streaming parser captured completed call");
+        assert_eq!(captured, parsed.tool_calls[0]);
+        assert!(sse_state.take_completed_call(0).is_none());
+
+        let mut trunc_state = dsml_parser::StreamingDsmlSseState::new(false, true);
+        events.clear();
+        trunc_state.push_str(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"edit_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">src/lib.rs",
+            true,
+            &format_non_string_param_json,
+            &mut events,
+        );
+        assert!(trunc_state.had_truncated_tool_call());
+        assert!(trunc_state.take_completed_call(0).is_none(), "truncated call must never be captured");
+
+        // 5. Non-tool chat is completely unaffected.
+        let plain_root = parse_json(r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}"#).unwrap();
+        let plain_msgs = parse_chat_messages(&plain_root).unwrap();
+        assert!(plain_msgs[1].tool_calls.is_empty());
+        assert!(matches!(
+            plain_msgs[1].blocks.as_slice(),
+            [encoding1214::ContentBlock::Text(t)] if t == "hello"
+        ));
+    }
+
+    #[test]
+    fn tokenizer_preload_matches_sync_load_and_propagates_errors() {
+        assert!(spawn_tokenizer_preload(None).is_none());
+
+        let missing = std::env::temp_dir().join(format!(
+            "ds41_tok_missing_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let missing_str = missing.to_string_lossy().to_string();
+        let h_err = spawn_tokenizer_preload(Some(&missing_str));
+        assert!(finish_tokenizer_load(h_err, &missing_str).is_err());
+
+        let path = std::env::temp_dir().join(format!("ds41_tok_preload_{}.json", std::process::id()));
+        let json = format!(
+            r#"{{"added_tokens":[{{"id":{},"content":"{}"}},{{"id":{},"content":"{}"}},{{"id":{},"content":"<think>"}},{{"id":{},"content":"</think>"}}],"model":{{"vocab":{{"hello":0," world":1}},"merges":[]}}}}"#,
+            EOS_TOKEN_ID, encoding1214::EOS_TOKEN, 128815, encoding1214::DSML_TOKEN, THINK_TOKEN_IDS.0, THINK_TOKEN_IDS.1
+        );
+        std::fs::write(&path, json).unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        let h_ok = spawn_tokenizer_preload(Some(&path_str));
+        let preloaded = finish_tokenizer_load(h_ok, &path_str).expect("preloaded tokenizer");
+        let sync = tokenizer1214::BpeTokenizer1214::from_hf_json(&path).expect("sync tokenizer");
+        assert_eq!(preloaded.encode_literal_bpe("hello world"), sync.encode_literal_bpe("hello world"));
+        assert!(preloaded.has_control_tokens());
+        assert!(preloaded.eos_matches_engine());
+
+        // Fallback when no preload handle is provided (e.g. spawn failure)
+        let fallback = finish_tokenizer_load(None, &path_str).expect("fallback sync load");
+        assert_eq!(fallback.encode_literal_bpe("hello world"), sync.encode_literal_bpe("hello world"));
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -219,6 +219,10 @@ public:
     explicit CostModel(double attn_ns = kAttnScalar) noexcept { ns_[size_t(UnitKind::AttnRows)] = attn_ns; }
 
     double attn_ns_per_pair() const noexcept { return ns_[size_t(UnitKind::AttnRows)]; }
+    void set_attn_ns_per_pair(double ns) noexcept {
+        if (!std::isfinite(ns) || ns <= 0.0) return;
+        ns_[size_t(UnitKind::AttnRows)] = std::clamp(ns, kAttnTensor / 256.0, kAttnScalar * 8.0);
+    }
     double predict_ms(const UnitPlan& p, const Unit& u) const noexcept { return ns_[size_t(u.kind)] * work(p, u) * 1e-6; }
 
     void note(const UnitPlan& p, const Unit& u, double ms) noexcept {
@@ -390,11 +394,25 @@ private:
 //   evict_lru(keep) -> int          as there, but none of these
 template <typename ReclaimableFn, typename AvailFn, typename ShrinkFn, typename EvictFn>
 kv_vmm::MakeRoom make_room_beside(const WaitingPrefixes& waiting, Clock::time_point now, uint64_t need_mib, uint64_t spare_mib,
-                                  ReclaimableFn&& reclaimable, AvailFn&& avail, ShrinkFn&& shrink, EvictFn&& evict_lru) {
+                                  ReclaimableFn&& reclaimable, AvailFn&& avail, ShrinkFn&& shrink, EvictFn&& evict_lru,
+                                  uint64_t extra_reclaimable_mib = 0u) {
     for (bool only_needed = false;; only_needed = true) {
         const std::vector<int32_t> keep = waiting.slots(only_needed, now);
-        const auto r = kv_vmm::make_room_idle(need_mib, spare_mib, reclaimable(keep), avail, shrink, [&] { return evict_lru(keep); });
+        const auto r = kv_vmm::make_room_idle(
+            need_mib, spare_mib, reclaimable(keep), avail, shrink, [&] { return evict_lru(keep); },
+            extra_reclaimable_mib);
         if (r != kv_vmm::MakeRoom::kShort || only_needed || keep.empty()) return r;
+        // If post-KV fallback (e.g. Engram trim) can now cover the remaining deficit after pass 1,
+        // stop before pass 2 so waiting prefixes are preserved.
+        if (extra_reclaimable_mib > 0u) {
+            uint64_t cur_mib = 0u;
+            if (avail(cur_mib)) {
+                const uint64_t with_extra = (cur_mib > std::numeric_limits<uint64_t>::max() - extra_reclaimable_mib)
+                    ? std::numeric_limits<uint64_t>::max()
+                    : (cur_mib + extra_reclaimable_mib);
+                if (with_extra >= need_mib) return r;
+            }
+        }
     }
 }
 

@@ -1,10 +1,12 @@
 // Host test of the lines of the decode step that give several chats at once their copied drafts (DS41_EDIT_COPY_CHATS,
 // DS41_COPY_DRAFT_CHATS), and of the guard against drafts that do not exist. tests/extract_methods.py cuts them out of the engine, so the lines that ship run here.
 #include "../include/ds41_c1_adaptive_depth.hpp"
+#include "../include/ds41_copy_compete.hpp"
 #include "../include/ds41_corpus_suffix.hpp"
 #include "../include/ds41_draft_end.hpp"
 #include "../include/ds41_dspark_adapt_blk.hpp"
 #include "../include/ds41_edit_copy.hpp"
+#include "../include/ds41_edit_copy_multisplit.hpp"
 #include "../include/ds41_fast.h"
 #include "../include/ds41_numeric_guard.hpp"
 #include "../include/ds41_profiled_budget.hpp"
@@ -15,6 +17,7 @@
 #include "../include/ds41_spec_trace.hpp"
 #include "../include/ds41_staged_swa.hpp"
 #include "../include/ds41_stochastic_sam.hpp"
+#include "../include/ds41_token_list.hpp"
 #include "../include/ds41_tp2_cold_shield.hpp"
 #include "../include/ds41_tp2_dynamic_k.hpp"
 #include "edit_copy_toy.hpp"
@@ -120,7 +123,7 @@ static void test_steps(int steps, uint32_t seed) {
         const bool budget_prices = tp2_gov_step && one_in(2), tree_v2_step_planned = false;
         const struct { bool stream_prices = false; } step_tree_cost_v2;
         engine->tp2_dynamic_k.dead.enabled = true;
-        engine->tp2_dynamic_k.dead.tau = one_in(2) ? 0.25 : 0.9;
+        engine->tp2_dynamic_k.dead.tau = one_in(2) ? 0.25 : (one_in(2) ? 0.9 : 0.97);
         const int pre_partition_elig_count = chats;
         const int probe = one_in(10) ? pick(0, chats - 1) : -1;
         const auto is_tp2_probe = [&](const auto& sds) { return static_cast<int>(sds.req_id) == probe; };
@@ -179,6 +182,10 @@ static void test_steps(int steps, uint32_t seed) {
         // The chances. What the chat should get is what offer() says for its own text and its own drafts.
         std::vector<std::vector<float>> cg_surv_probs;
         int longest_copy = 0, longest = 0;
+        const int verify_limit = one_in(4) ? 512 : ds41::staged_swa::kMaxStagedRows;
+        const int want_offer_k_cap = (verify_limit > ds41::staged_swa::kMaxStagedRows)
+            ? std::min(engine->edit_copy_cfg.max_k, ds41::kv_layout::kMaxCopyK)
+            : engine->edit_copy_cfg.max_k;
         for (auto& sds : dec_slots) {
             Want& w = want[sds.req_id];
             std::vector<float> surv, chances;
@@ -188,7 +195,7 @@ static void test_steps(int steps, uint32_t seed) {
             w.tokens = w.drafted;
             if (sds.offer_copy && profiled_budget_multi) {
                 std::vector<int32_t> copy;
-                w.offer = ds41::edit_copy::offer(engine->reqs.at(sds.req_id).edit_copy, std::min(engine->edit_copy_cfg.max_k, w.room),
+                w.offer = ds41::edit_copy::offer(engine->reqs.at(sds.req_id).edit_copy, std::min(want_offer_k_cap, w.room),
                                                  w.drafted.empty() ? nullptr : w.drafted.data(), chances, copy);
                 if (w.offer == Offer::kInstead) w.tokens = copy;
                 if (w.offer == Offer::kBehind) w.tokens.insert(w.tokens.end(), copy.begin(), copy.end());
@@ -319,6 +326,7 @@ struct Tails {
     struct Chat {
         ds41::RequestSpecState spec_state;
         ds41::c1::C1AdaptiveDepthState c1_adapt_state;
+        ds41::AdaptiveWideCopyPolicy wide_copy_policy;
         ds41::CopyPredictionDrafter copy_drafter;
         std::unique_ptr<EditCopy> edit_copy;
         std::unique_ptr<ds41::pld::PromptLookup> pld_index;
@@ -328,6 +336,7 @@ struct Tails {
         int32_t last_token = 0;
         bool ignore_eos = true;
         struct { float temperature = 0.f; int max_tokens = 0; } params;
+        struct { bool on() const noexcept { return false; } } filter;
         struct { void append_token(int32_t, uint64_t) {} } kv;
         void on_committed_token(int32_t t) { pld_index->append(t); if (sam) sam->append_tokens(&t, 1); history.push_back(t); }
     };
@@ -344,7 +353,7 @@ struct Tails {
         std::vector<std::vector<int32_t>> slot_history;
         ds41::spec_mem::PersistentSpecMemory spec_memory;
         std::unique_ptr<ds41::tage_ras::TageRasPredictor> tage_ras;
-        bool sam_chain_enabled = true, spec_mem_enabled = false, use_tp4_runtime = true;
+        bool sam_chain_enabled = true, spec_mem_enabled = false, use_tp4_runtime = true, copy_compete_enabled = false;
         int sam_chain_max = 4, copy_draft_min_len = 2;
     };
     long renamed = 0, renamed_held = 0; // from earlier text with other names
@@ -496,17 +505,16 @@ struct Tails {
                 int step_emit_n = 0, accepted_primary = 0;
                 bool took_sibling = false;
                 int32_t hit_fork_idx = -1, cut_hit = 0, end_hit = 0;
-                // No draft of the GPU pipeline, no fork, no block verify.
-                struct Packet { int accepted_primary, hit, count; int32_t tokens[16]; int reason; };
-                const Packet* packet = nullptr;
+                // No fork, no block verify.
                 struct { int accepted_primary, num_emitted; bool took_sibling; int32_t emitted_tokens[16]; } fork_vr{};
                 struct Block { int accepted_drafts, fork_took_sib_idx; int32_t final_token, fork_sib_bonus_tok, fork_sib_bonus_tok2; };
                 const std::vector<Block> bv_outs;
-                const bool is_fork_slot0 = false, used_fork_exact_fp64 = false, used_bv = false, bv_sparse_fork_active = false;
+                const bool is_fork_slot0 = false, used_fork_exact_fp64 = false, used_bv = false, bv_sparse_fork_active = false, fork0_is_union_copy = false, fork0_union_extended_alt0 = false;
                 const int fork_active_count = 0;
-                const int32_t fork_depths[4]{}, fork_alt_toks[4]{}, fork_lens[4]{}, fork_sib_batch_rows[4]{}, fork_cont_toks[8]{};
+                const int32_t fork_depths[4]{}, fork_alt_toks[4]{}, fork_lens[4]{}, fork_sib_batch_rows[4]{}, fork_cont_toks[14]{};
 #include "live.inc"
 #include "accept.inc"
+                (void)hit_fork_idx;
                 const bool grammar_inc_check = false, quarantined = false;
                 const auto check_sampled_row = [](const Chat&, uint64_t, const Drawn&) { return true; };
                 const auto advance_req_grammar_locked = [](const Chat&, uint64_t, int32_t, bool&) { return true; };
@@ -563,9 +571,9 @@ static void test_guard() {
 #include "slot.inc"
     ;
     const int fork_active_count = 0;
-    int32_t fork_lens[4]{}, fork_alt_toks[4]{}, fork_cont_toks[8]{};
+    int32_t fork_lens[4]{}, fork_alt_toks[4]{}, fork_cont_toks[14]{};
     const int32_t fork_sib_batch_rows[4]{};
-    struct { int32_t alt_tok[4], cont_tok[8]; } pending_prepare_fork_cmd{};
+    struct { int32_t alt_tok[4], cont_tok[14]; } pending_prepare_fork_cmd{};
     for (int depth = 1; depth <= kLong; ++depth) for (const bool behind : {false, true}) for (const int32_t bad : {ds41::kVocabSize, -1}) {
         if (behind && depth > ds41::runtime::kMaxSpecK) continue; // a copy behind the drafter ends there
         state.reqs = {{0u, {}}, {1u, {}}};
@@ -627,7 +635,7 @@ int main() {
     test_guard();
     test_lookup();
     test_tails();
-    test_steps(1200, 1);
+    test_steps(3600, 1);
     if (g_fail) std::printf("%ld checks failed\n", g_fail);
     else std::printf("copies in the step: all checks passed\n");
     return g_fail != 0;

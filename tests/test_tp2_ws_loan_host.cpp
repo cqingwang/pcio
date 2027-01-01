@@ -193,7 +193,99 @@ void test_sp_scratch() {
     CHECK(owner.next(1, false) == ws::Step::Keep && owner.next(1, false) == ws::Step::Lend);
     auto faulty = owner;
     CHECK(faulty.next(ws::claim_rows(640, false, false), false) == ws::Step::Keep && faulty.lent);
+    CHECK(ws::sp_conflicts_with_loan(true, faulty.lent, true));
+    CHECK(!ws::sp_conflicts_with_loan(true, faulty.lent, false));
     CHECK(owner.next(ws::claim_rows(640, true, false), false) == ws::Step::TakeBack && !owner.lent);
+    CHECK(!ws::sp_conflicts_with_loan(true, owner.lent, true));
+
+    // Null or inverted SP output spans must never advertise loan pages or mutate tails/loan.
+    const size_t full_bytes = a[0].end - a[0].begin;
+    const ws::SpOutputs null_first{{{0u, full_bytes}, a[1]}};
+    const ws::SpOutputs null_second{{a[0], {0u, full_bytes}}};
+    const ws::SpOutputs inverted{{a[0], {a[1].end, a[1].begin}}};
+    const ws::SpOutputs short_second{{a[0], {a[1].begin, a[1].begin + kLayoutW2.stride_bytes / 2u}}};
+    for (const auto& bad : {null_first, null_second, inverted}) {
+        CHECK(ws::sp_vote("2", true, bad) == (uint64_t{1u} << 48));
+        uint64_t bad_votes[] = {base | ws::sp_vote("2", true, a), base | ws::sp_vote("2", true, bad)};
+        std::vector<ws::Span> tails;
+        uint32_t loan = 7u;
+        CHECK(ws::sp_agreed(2, bad_votes, a, kLayoutW2.stride_bytes, tails, loan) && tails.empty() && loan == 7u);
+    }
+    // Even if votes claimed a larger span, sp_agreed must fail closed without partial mutation on bad local spans.
+    {
+        uint64_t hi_votes[] = {both, both};
+        for (const auto& bad : {null_first, null_second, inverted, short_second}) {
+            std::vector<ws::Span> tails;
+            uint32_t loan = 11u;
+            CHECK(!ws::sp_agreed(2, hi_votes, bad, kLayoutW2.stride_bytes, tails, loan));
+            CHECK(tails.empty() && loan == 11u);
+        }
+    }
+
+    // Claim vs sp_active agreement across M = 1..2048 with and without kSplit256 (M = 256..639).
+    for (const bool short_split : {false, true}) {
+        const int sp_min = ws::sp_claim_min_rows(640, short_split, 256);
+        CHECK(sp_min == (short_split ? 256 : 640));
+        for (const int m : {1, 6, 24, 96, 210, 255, 256, 274, 480, 639, 640, 960, 1466, 2048}) {
+            ws::Owner o;
+            CHECK(o.next(6, false) == ws::Step::Keep && o.next(6, false) == ws::Step::Lend && o.lent);
+            const bool sp_active = (m >= sp_min);
+            const int claimed = ws::claim_rows(m, sp_active, false);
+            const ws::Step st = o.next(claimed, false);
+            CHECK(st == (sp_active ? ws::Step::TakeBack : ws::Step::Keep));
+            CHECK(!ws::sp_conflicts_with_loan(sp_active, o.lent, true));
+            // Without short_split propagated to claim_rows, M in [256, 639] would leave lent == true while SP runs!
+            if (short_split && m >= 256 && m < 640) {
+                ws::Owner stale;
+                CHECK(stale.next(6, false) == ws::Step::Keep && stale.next(6, false) == ws::Step::Lend);
+                CHECK(stale.next(ws::claim_rows(m, m >= 640, false), false) == ws::Step::Keep);
+                CHECK(ws::sp_conflicts_with_loan(sp_active, stale.lent, true));
+            }
+        }
+    }
+
+    // Two-rank (W=2) symmetric & asymmetric SP scratch lifetime across C=1, longctx, C=4, C=8, C=16 waves.
+    for (const bool asymmetric : {false, true}) {
+        const auto r0_out = outputs(18432, 0);
+        const auto r1_out = asymmetric ? outputs(16384, 256) : outputs(18432, 0);
+        const uint64_t r_votes[] = {
+            base | ws::sp_vote("2", true, r0_out),
+            base | ws::sp_vote("2", true, r1_out),
+        };
+        std::vector<ws::Span> tails0, tails1;
+        uint32_t loan0 = 0u, loan1 = 0u;
+        CHECK(ws::sp_agreed(2, r_votes, r0_out, kLayoutW2.stride_bytes, tails0, loan0));
+        CHECK(ws::sp_agreed(2, r_votes, r1_out, kLayoutW2.stride_bytes, tails1, loan1));
+        const uint32_t expected_loan = asymmetric ? 18u : 20u;
+        CHECK(loan0 == expected_loan && loan1 == expected_loan);
+        const auto reg0 = ws::cut_slots(tails0, kLayoutW2.stride_bytes);
+        const auto reg1 = ws::cut_slots(tails1, kLayoutW2.stride_bytes);
+        CHECK(ws::count_slots(reg0) == expected_loan && ws::count_slots(reg1) == expected_loan);
+        for (size_t i = 0; i < 2; ++i) {
+            CHECK(reg0[i].first >= r0_out[i].begin && reg0[i].first % ws::kSlotAlign == 0 &&
+                  reg0[i].first + reg0[i].slots * kLayoutW2.stride_bytes <= r0_out[i].end);
+            CHECK(reg1[i].first >= r1_out[i].begin && reg1[i].first % ws::kSlotAlign == 0 &&
+                  reg1[i].first + reg1[i].slots * kLayoutW2.stride_bytes <= r1_out[i].end);
+        }
+        // Lockstep Owner progression across C=1, longctx (1466/1981/2736), C=4 (210, 24..6, 274), C=8 (480, 48), C=16 (960, 96).
+        ws::Owner o0, o1;
+        const int wave_rows[] = {
+            46, 6, 6, 1466, 1, 6, 6, 1981, 1, 6, 6, 2736, 1, 6, 6,
+            210, 210, 24, 24, 20, 18, 12, 6,
+            274, 274, 24, 22, 16, 6,
+            480, 48, 48, 32,
+            960, 96, 96, 64, 640, 1, 6, 6
+        };
+        for (const int m : wave_rows) {
+            const bool sp_on = (m >= 640);
+            const int claim = ws::claim_rows(m, sp_on, false);
+            const ws::Step s0 = o0.next(claim, false);
+            const ws::Step s1 = o1.next(claim, false);
+            CHECK(s0 == s1 && o0.lent == o1.lent);
+            CHECK(!ws::sp_conflicts_with_loan(sp_on, o0.lent, true));
+            CHECK(!ws::sp_conflicts_with_loan(sp_on, o1.lent, true));
+        }
+    }
 }
 
 void test_arena() {

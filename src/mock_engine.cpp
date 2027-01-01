@@ -1,5 +1,6 @@
 #include "ds41_fast.h"
 #include "ds41_config.h"
+#include "ds41_ctrl_fastpath.hpp"
 #include "ds41_dual_glp.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
@@ -34,6 +35,8 @@ struct MockReq {
     std::vector<int32_t> prompt;
     int32_t generated = 0;
     int32_t prefill_done = 0;
+    uint32_t prefill_wait_turns = 0;
+    uint64_t admit_serial = 0;
     bool cancelled = false;
     bool ignore_eos = false;
     bool glp_active = false;
@@ -80,12 +83,15 @@ struct ds41_engine_t {
     std::optional<uint64_t> work_ended_ns;
     uint32_t idle_began_ms = UINT32_MAX;
     std::unordered_map<uint64_t, MockReq> reqs;
+    ds41::PrefillFairness prefill_fairness{};
+    uint64_t next_admit_serial = 1ULL;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
     std::deque<MockPrefixEntry> parked;
     ds41_prefix_stats_t prefix_stats{};
     // DS41_VISION_ASYNC: the scheduler of the real engine on an encoder that only counts units.
     bool vision_async_enabled = false;
+    bool vision_dp_auto_enabled = false;
     int vision_async_quantum_ms = ds41::vision_job::kQuantumDefaultMs;
     ds41::vision_job::JobTable vision_jobs;
     ds41::vision_job::CostModel vision_job_cost;
@@ -173,6 +179,14 @@ ds41_status_t ds41_mock_vision_async(ds41_engine_t* engine, const ds41_mock_visi
     std::lock_guard<std::mutex> lk(engine->mu);
     engine->vision_mock = *set;
     if (set->enable != 0u) mock_enable_vision_async(engine);
+    return DS41_OK;
+}
+
+// Not in ds41_fast.h: toggles DS41_CAP_VISION_DP_AUTO on the mock engine for frontend routing tests.
+ds41_status_t ds41_mock_vision_dp_auto(ds41_engine_t* engine, uint32_t on) {
+    if (!engine || engine->cfg.enable_vision == 0u) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    engine->vision_dp_auto_enabled = (on != 0u);
     return DS41_OK;
 }
 
@@ -313,7 +327,8 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_PER_REQ_GLP |
                              DS41_CAP_GRAMMAR_MASK | DS41_CAP_TOKEN_FILTER |
                              (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
-                             (engine->vision_async_enabled ? DS41_CAP_VISION_ASYNC : 0ULL);
+                             (engine->vision_async_enabled ? DS41_CAP_VISION_ASYNC : 0ULL) |
+                             (engine->cfg.enable_vision && engine->vision_dp_auto_enabled ? DS41_CAP_VISION_DP_AUTO : 0ULL);
     out_info->startup_digest = engine->startup_digest;
     out_info->cache_namespace_id = engine->cache_namespace_id;
     out_info->max_model_len = engine->cfg.max_model_len ? engine->cfg.max_model_len : ds41::kMaxCtx;
@@ -500,9 +515,17 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     }
     std::lock_guard<std::mutex> lk(engine->mu);
     if (engine->lost_submit != 0u && params->request_id == engine->lost_submit) return DS41_ERR_INTERNAL;
-    const uint32_t max_active = std::min<uint32_t>(
-        engine->cfg.max_slots, static_cast<uint32_t>(ds41::kMaxActiveRequests));
+    const uint32_t max_active = ds41::ctrl::resolve_max_active_requests(
+        engine->cfg.max_slots, ds41::ctrl::env_max_active_requests_override(),
+        static_cast<int>(engine->cfg.world_size));
     if (engine->reqs.size() >= max_active) return DS41_ERR_ADMISSION;
+    // Mirror the real engine's logical KV budget independently of the slot cap.
+    if (engine->cfg.kv_pool_tokens) {
+        uint64_t tokens = prompt_len + req_max_tok;
+        for (const auto& entry : engine->reqs)
+            tokens += entry.second.prompt.size() + entry.second.params.max_tokens;
+        if (tokens > engine->cfg.kv_pool_tokens) return DS41_ERR_ADMISSION;
+    }
     if (engine->reqs.count(params->request_id)) return DS41_ERR_INVALID_ARG;
 
     const uint64_t req_salt_id = opts ? opts->cache_salt_hash : 0ULL;
@@ -830,17 +853,20 @@ ds41_status_t ds41_engine_step_early(
     if (const ds41_status_t vst = mock_vision_quantum(engine); vst != DS41_OK) return vst;
     if (engine->reqs.empty()) return DS41_OK;
 
-    // 1. Interleaved short-prefill pass
+    // 1. Interleaved short-prefill pass (persisting per-request wait & fairness as in production)
     std::vector<ds41::PrefillQueueItem> pf_q;
-    for (const auto& [id, r] : engine->reqs) {
+    for (auto& [id, r] : engine->reqs) {
         if (!r.cancelled && r.prefill_done < static_cast<int32_t>(r.prompt.size())) {
+            if (r.admit_serial == 0ULL) r.admit_serial = engine->next_admit_serial++;
             pf_q.push_back({id, static_cast<int32_t>(r.prompt.size()) - r.prefill_done,
-                            static_cast<int32_t>(r.prompt.size())});
+                            static_cast<int32_t>(r.prompt.size()), r.prefill_wait_turns, 0, r.admit_serial});
+            r.prefill_wait_turns = ds41::ultralong::saturating_add_u32(r.prefill_wait_turns, 1u);
         }
     }
-    auto pf_plan = ds41::plan_interleaved_prefill(pf_q, 2048);
+    auto pf_plan = ds41::plan_interleaved_prefill(pf_q, 2048, 256, 4, &engine->prefill_fairness);
     for (const auto& sl : pf_plan) {
         auto& r = engine->reqs.at(sl.request_id);
+        r.prefill_wait_turns = 0u;
         r.stepped = true;
         for (int32_t i = 0; i < sl.chunk_tokens; ++i) {
             int32_t tok = r.prompt[r.prefill_done++];

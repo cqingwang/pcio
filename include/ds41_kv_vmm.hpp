@@ -65,6 +65,9 @@ inline constexpr int      kDefaultHeadroomSlabs      = 2;    // ~89 MiB warm hea
 inline constexpr int      kDefaultShrinkHysteresis   = 4;    // avoid map/unmap thrash between consecutive requests
 inline constexpr int      kDefaultShrinkCooldownMs   = 30000;
 inline constexpr uint64_t kDefaultPressureMarginMiB  = 1024ULL;
+// Unloaded lazy Vision encoder reserve on W=1/W=2 (DS41_VISION=1): covers 926 MiB weights +
+// <=212 MiB max workspace/stage + 64 MiB reload cushion + ~24 MiB job staging (~1,226 MiB).
+inline constexpr uint64_t kLazyVisionKvReserveMiB    = 1280ULL;
 inline constexpr int      kForkReservePages          = 64;   // covers F<=4 COW forks + partial tail copy + rollback
 inline constexpr uint32_t kMaxWireSlabs              = 16384u;
 inline constexpr size_t   kDefaultEngramReserveMiB   = 4096u;
@@ -277,6 +280,85 @@ constexpr size_t compute_vmm_engram_hard_cap_mib(
     const uint64_t total_reserve = engine_floor_mib + reserve;
     if (static_cast<uint64_t>(avail_mib) <= total_reserve) return 0u;
     return static_cast<size_t>(static_cast<uint64_t>(avail_mib) - total_reserve);
+}
+
+// Reserve kept for an unloaded lazy Vision encoder on this rank (0 when lazy Vision is
+// inactive or already loaded in VRAM).
+constexpr uint64_t lazy_vision_kv_reserve_mib(bool vision_offload_lazy, bool vision_encoder_ready) noexcept {
+    return (vision_offload_lazy && !vision_encoder_ready) ? kLazyVisionKvReserveMiB : 0ULL;
+}
+
+// Effective KV VMM pressure margin: raises empty-slab shrink pressure above the unloaded lazy
+// Vision reload threshold so empty slabs are returned promptly instead of holding min_slabs.
+constexpr uint64_t effective_kv_pressure_margin_mib(
+    uint64_t base_margin_mib,
+    uint64_t lazy_vision_reserve_mib
+) noexcept {
+    return std::max(base_margin_mib, lazy_vision_reserve_mib);
+}
+
+// Effective pressure threshold for a rank voting on a VMM command whose wire floor
+// (`eff_floor_mib`) may already include the lazy-vision reserve: never double-count the
+// reserve on top of `eff_floor_mib`.
+constexpr uint64_t effective_kv_pressure_threshold_mib(
+    uint64_t eff_floor_mib,
+    uint64_t local_floor_mib,
+    uint64_t base_margin_mib,
+    uint64_t lazy_vision_reserve_mib
+) noexcept {
+    const uint64_t margin_mib = effective_kv_pressure_margin_mib(base_margin_mib, lazy_vision_reserve_mib);
+    const uint64_t local_thresh = (local_floor_mib > std::numeric_limits<uint64_t>::max() - margin_mib)
+        ? std::numeric_limits<uint64_t>::max()
+        : (local_floor_mib + margin_mib);
+    return std::max(eff_floor_mib, local_thresh);
+}
+
+// Effective KV VMM grow floor: protects the unloaded lazy Vision reserve from opportunistic
+// soft/headroom growth and from growth while stale parked prompts can be evicted and reused,
+// while still allowing hard active-request growth down to `base_floor_mib` once no evictable
+// parked prompts remain.
+constexpr uint64_t effective_kv_grow_floor_mib(
+    uint64_t base_floor_mib,
+    uint64_t lazy_vision_reserve_mib,
+    bool protect_lazy_vision
+) noexcept {
+    if (!protect_lazy_vision || lazy_vision_reserve_mib == 0ULL) return base_floor_mib;
+    return (base_floor_mib > std::numeric_limits<uint64_t>::max() - lazy_vision_reserve_mib)
+        ? std::numeric_limits<uint64_t>::max()
+        : (base_floor_mib + lazy_vision_reserve_mib);
+}
+
+// Rank-local KV VMM grow floor enforced during CMD_KV_VMM_SYNC (kKvVmmOpGrow):
+// applies this rank's own unloaded lazy Vision reserve when `protect_lazy_vision` is signaled
+// on the wire (e.g. L5-Rebal Rank 1 holds 1,280 MiB while Rank 0 holds 0 MiB), without
+// double-counting `cmd_floor_mib` when the coordinator already added its own reserve.
+constexpr uint64_t effective_kv_rank_grow_floor_mib(
+    uint64_t cmd_floor_mib,
+    uint64_t local_floor_mib,
+    uint64_t local_lazy_vision_reserve_mib,
+    bool protect_lazy_vision
+) noexcept {
+    const uint64_t local_grow_floor = effective_kv_grow_floor_mib(
+        local_floor_mib, local_lazy_vision_reserve_mib, protect_lazy_vision);
+    return (cmd_floor_mib > local_grow_floor) ? cmd_floor_mib : local_grow_floor;
+}
+
+// Reclaimable MiB from unmapping `mapped_slabs - keep_slabs` KV VMM slabs without per-slab
+// floor truncation.
+constexpr uint64_t kv_vmm_reclaimable_mib(
+    size_t physical_mapped_bytes,
+    int mapped_slabs,
+    int keep_slabs
+) noexcept {
+    if (mapped_slabs <= 0 || physical_mapped_bytes == 0u) return 0ULL;
+    const int clamped_keep = std::max(0, keep_slabs);
+    if (mapped_slabs <= clamped_keep) return 0ULL;
+    const uint64_t free_slabs = static_cast<uint64_t>(mapped_slabs - clamped_keep);
+    const uint64_t total_slabs = static_cast<uint64_t>(mapped_slabs);
+    const uint64_t q = static_cast<uint64_t>(physical_mapped_bytes) / total_slabs;
+    const uint64_t r = static_cast<uint64_t>(physical_mapped_bytes) % total_slabs;
+    const uint64_t reclaim_bytes = q * free_slabs + (r * free_slabs) / total_slabs;
+    return reclaim_bytes >> 20u;
 }
 
 // ============================================================================

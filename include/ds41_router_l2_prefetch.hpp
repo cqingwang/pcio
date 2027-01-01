@@ -34,14 +34,15 @@ namespace ds41::p20bd {
 // ============================================================================
 // Constants
 // ============================================================================
-inline constexpr int      kAttnL2pfDefaultMaxM      = 12;
+inline constexpr int      kAttnL2pfDefaultMaxM      = 16;
+inline constexpr int      kAttnL2pfDefaultMaxMNonW4 = 12;
 inline constexpr int      kAttnL2pfHardMaxM         = 32;
 inline constexpr double   kAttnL2pfDefaultMb        = 2.0;  // v0.7.9 (was 9.0)
 inline constexpr double   kAttnL2pfHardMaxMb        = 20.0; // Below GB10's 24 MiB L2
 inline constexpr int      kAttnL2pfDefaultCtas      = 1;    // v0.7.9 (was 2)
 inline constexpr uint32_t kAttnL2pfDefaultPaceNs    = 128u; // v0.7.9 (was 0)
-// Two and four nodes (TpFeaturePolicy::long_core_l2pf): the attention core leaves DRAM idle long enough for most of wo_a
-// (16.8 MB per node with two), or all of it and the start of wo_b (four). One CTA would take longer than the core, four do not.
+// Multi-rank rings (W in {2, 3, 4}, TpFeaturePolicy::long_core_l2pf): the attention core leaves DRAM idle long enough for
+// most of wo_a (16.8 MB with two, 12.6 MB on ranks 0/1 with three), or all of it and the start of wo_b (four). One CTA would take longer than the core, four do not.
 inline constexpr double   kAttnL2pfLongMb           = 12.0;
 inline constexpr int      kAttnL2pfLongCtas         = 4;
 
@@ -90,7 +91,7 @@ static_assert(kRouterBlocks == 48 && kFusedBlocks == 4 * 48);
 
 inline constexpr bool router_ldg256_shape(int m, int intermediate, int k,
                                          uintptr_t addresses) noexcept {
-    return m >= 1 && m <= 8 && intermediate == kMoeInterPerRank &&
+    return m >= 1 && m <= 16 && intermediate == kMoeInterPerRank &&
            k == kHiddenSize && (addresses & 31u) == 0;
 }
 
@@ -112,15 +113,16 @@ inline bool env_z2b_bulk_l2_prefetch() noexcept {
     return v && std::strcmp(v, "1") == 0;
 }
 
-inline int env_attn_l2pf_max_m() noexcept {
+// `max_m16` = TpFeaturePolicy::attn_l2pf_max_m16 (16 on four nodes, 12 on one to three nodes).
+inline int env_attn_l2pf_max_m(bool max_m16 = true) noexcept {
     const char* v = std::getenv("DS41_ATTN_L2PF_MAX_M");
-    if (!v || v[0] == '\0') return kAttnL2pfDefaultMaxM;
+    if (!v || v[0] == '\0') return max_m16 ? kAttnL2pfDefaultMaxM : kAttnL2pfDefaultMaxMNonW4;
     const int m = std::atoi(v);
     if (m <= 0) return 0;
     return std::min(m, kAttnL2pfHardMaxM);
 }
 
-// `long_core` = TpFeaturePolicy::long_core_l2pf: two and four nodes have their own defaults.
+// `long_core` = TpFeaturePolicy::long_core_l2pf: two, three and four nodes have their own defaults.
 inline size_t env_attn_l2pf_cap_bytes(bool long_core = false) noexcept {
     const char* v = std::getenv("DS41_ATTN_L2PF_MB");
     double mb = long_core ? kAttnL2pfLongMb : kAttnL2pfDefaultMb;

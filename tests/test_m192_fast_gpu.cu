@@ -290,13 +290,19 @@ struct Attention {
             direct ? scratch : ag + size_t(rank) * m * Packet, m, R, V, H, rank * R, rank * V, S, -1, sink));
     }
     // ranks: 4 = the shards of all ranks, 1 = only the work of one rank (timing).
-    void launch(unsigned mask, int m, int l, int ranks, bool direct = false) {
+    void launch(unsigned mask, int m, int l, int ranks, bool direct = false, int m_first_override = -1) {
         if (fused(mask, m192::kQkv, m)) {
             const int local = m / 16 % 4;
             for (int r = 0; r < ranks; ++r) shard(m, l, r, direct && r == local);
             GPU(df::launch_fused_qkv_post_norms_p12(direct ? nullptr : ag, qr, kv, qn, pack::DTYPE_BF16, kn, pack::DTYPE_BF16,
                 pos, freq, qa, qs, m, kRmsNormEps, S, -1, nullptr, direct ? rds : nullptr));
-            GPU(df::launch_wq_b_rope_p12(qa, qs, wq_b.weight(l), wq_b.scale(l), q, m, N, Q, 0, pos, freq, S));
+            const bool qb_m_first = (m_first_override >= 0)
+                ? (m_first_override != 0)
+                : ds41::runtime::use_sharded_qb_m_first(m, N, Q, false, false, 0);
+            GPU(df::launch_wq_b_rope_p12(
+                qa, qs, wq_b.weight(l), wq_b.scale(l), q, m, N, Q, 0, pos, freq, S,
+                /*pdl_override=*/-1, df::dense_load_mode(), ds41::m32_fast::mask(),
+                /*c_row_stride=*/0, /*m_first=*/qb_m_first));
             return;
         }
         GPU(launch_linear_fp8_prequant(a, sa, wkv.view(l), kv, true, m, D, H, 0, 0, S));
@@ -307,7 +313,7 @@ struct Attention {
         rt_prefill_rope_tail64_bf16_kernel<<<(m + 7) / 8, dim3(32, 8), 0, S>>>(q, pos, freq, m, Heads, D, false);
         GPU(cudaGetLastError());
     }
-    Out run(unsigned mask, int m, int salt, bool direct) {
+    Out run(unsigned mask, int m, int salt, bool direct, int m_first_override = -1) {
         const int poison = 0x31 + salt;
         direct = direct && fused(mask, m192::kQkv, m);
         if (direct) {
@@ -329,7 +335,7 @@ struct Attention {
         GPU(cudaMemsetAsync(q, poison, size_t(Mmax) * N * 2, S));
         GPU(cudaMemsetAsync(qa, poison, size_t(Mmax) * Q, S));
         GPU(cudaMemsetAsync(qs, poison, Mmax * Q / 32, S));
-        launch(mask, m, 1, 4, direct);
+        launch(mask, m, 1, 4, direct, m_first_override);
         GPU(cudaStreamSynchronize(S));
         if (direct) {
             comm::GpuRingDevState st{};
@@ -344,6 +350,12 @@ struct Attention {
         parity("attn", m192::kQkv, [&](unsigned mask, int m, int salt) { return run(mask, m, salt, false); });
         for (int m : ParityMs) require(run(m192::kQkv, m, 3, true) == run(0u, m, 4, false), "attn: Direct-MR packet bytes", m);
         std::puts("PASS attn    bit 2 : the same with the packet in the Direct-MR send slot");
+        for (int m : {65, 80, 96, 127, 128}) {
+            require(run(0u, m, 5, false, /*m_first_override=*/1) ==
+                    run(0u, m, 6, false, /*m_first_override=*/0),
+                    "attn: wq_b M_FIRST=true bytes differ from M_FIRST=false", m);
+        }
+        std::puts("PASS attn    bit 2 : wq_b M_FIRST=true byte-identical to M_FIRST=false at M = 65, 80, 96, 127, 128");
     }
 };
 

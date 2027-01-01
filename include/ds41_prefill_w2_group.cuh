@@ -18,7 +18,7 @@ struct Csr {
     const uint8_t* slot   = nullptr;
 };
 
-// One block per active expert.
+// One block per active expert: primary key = rarest expert of each row.
 static __global__ void rt_w2_group_key_kernel(Csr c, Tables t) {
     const int i = static_cast<int>(blockIdx.x);
     if (i >= *c.active) return;
@@ -26,7 +26,64 @@ static __global__ void rt_w2_group_key_kernel(Csr c, Tables t) {
     for (int j = lo + static_cast<int>(threadIdx.x); j < hi; j += static_cast<int>(blockDim.x)) atomicMin(t.key + c.rows[j], key);
 }
 
-// Counting sort, stable: how many rows of each strip have which rarest expert, and the place of a row among them.
+// One block per active expert: secondary key = second rarest expert of each row (strictly > primary key).
+static __global__ void rt_w2_group_key2_kernel(Csr c, Tables t) {
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= *c.active) return;
+    const int lo = c.offs[i], hi = c.offs[i + 1], key = expert_key(hi - lo, c.eids[i]);
+    for (int j = lo + static_cast<int>(threadIdx.x); j < hi; j += static_cast<int>(blockDim.x)) {
+        const int row = c.rows[j];
+        if (key > t.key[row]) atomicMin(t.key2 + row, key);
+    }
+}
+
+// Secondary counting sort pass (stable): counts per strip by secondary_key(k1, k2) over original rank places.
+// One block of 256 threads per strip of a rank.
+static __global__ void rt_w2_group_count2_kernel(Layout l, Tables t) {
+    constexpr int kWarps = kStrip / 32;
+    __shared__ int cnt[kWarps][kNumRoutedExperts];
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int strips = static_cast<int>(Tables::strips(static_cast<size_t>(l.own)));
+    const int rank = static_cast<int>(blockIdx.x) / strips, i = (static_cast<int>(blockIdx.x) % strips) * kStrip + tid;
+    for (int k = tid; k < kWarps * kNumRoutedExperts; k += kStrip) cnt[k / kNumRoutedExperts][k % kNumRoutedExperts] = 0;
+    __syncthreads();
+    const bool     on   = i < l.live(rank);
+    const uint32_t live = __ballot_sync(0xffffffffu, on);
+    int row = 0, e = 0;
+    uint32_t same = 0u;
+    if (on) {
+        row  = l.old_row(rank, i);
+        e    = key_expert_safe(secondary_key(t.key[row], t.key2[row]));
+        same = __match_any_sync(live, e);
+        if (lane == __ffs(same) - 1) cnt[warp][e] = __popc(same);
+    }
+    __syncthreads();
+    if (on) {
+        int at = __popc(same & ((1u << lane) - 1u));
+        for (int w = 0; w < warp; ++w) at += cnt[w][e];
+        t.order[row] = at;
+    }
+    int32_t* const hist = t.hist + static_cast<size_t>(blockIdx.x) * kNumRoutedExperts;
+    for (int k = tid; k < kNumRoutedExperts; k += kStrip) {
+        int n = 0;
+        for (int w = 0; w < kWarps; ++w) n += cnt[w][k];
+        hist[k] = n;
+    }
+}
+
+// Secondary placement pass: writes original rank-local place indices into t.tmp in secondary-key order.
+static __global__ void rt_w2_group_place2_kernel(Layout l, Tables t) {
+    const int strips = static_cast<int>(Tables::strips(static_cast<size_t>(l.own)));
+    const int rank = static_cast<int>(blockIdx.x) / strips;
+    const int i = (static_cast<int>(blockIdx.x) % strips) * kStrip + static_cast<int>(threadIdx.x);
+    if (i >= l.live(rank)) return;
+    const int row = l.old_row(rank, i);
+    const int e   = key_expert_safe(secondary_key(t.key[row], t.key2[row]));
+    const int to  = t.order[row] + t.hist[static_cast<size_t>(blockIdx.x) * kNumRoutedExperts + e];
+    t.tmp[static_cast<size_t>(rank) * static_cast<size_t>(l.own) + static_cast<size_t>(to)] = i;
+}
+
+// Primary counting sort pass (stable): counts per strip by primary key, reading rank places in t.tmp order.
 // One block of 256 threads per strip of a rank.
 static __global__ void rt_w2_group_count_kernel(Layout l, Tables t) {
     constexpr int kWarps = kStrip / 32;
@@ -41,8 +98,9 @@ static __global__ void rt_w2_group_count_kernel(Layout l, Tables t) {
     int row = 0, e = 0;
     uint32_t same = 0u;
     if (on) {
-        row  = l.old_row(rank, i);
-        e    = key_expert(t.key[row]);
+        const int src_i = t.tmp[static_cast<size_t>(rank) * static_cast<size_t>(l.own) + static_cast<size_t>(i)];
+        row  = l.old_row(rank, src_i);
+        e    = key_expert_safe(t.key[row]);
         same = __match_any_sync(live, e);
         if (lane == __ffs(same) - 1) cnt[warp][e] = __popc(same);
     }
@@ -92,25 +150,27 @@ static __global__ void rt_w2_group_place_kernel(Layout l, Tables t, int self) {
         if (rank == self) t.own[i] = i;
         return;
     }
-    const int row = l.old_row(rank, i);
-    const int to  = t.order[row] + t.hist[static_cast<size_t>(blockIdx.x) * kNumRoutedExperts + key_expert(t.key[row])];
-    const int now = l.new_row(rank, to);
+    const int src_i = t.tmp[static_cast<size_t>(rank) * static_cast<size_t>(l.own) + static_cast<size_t>(i)];
+    const int row   = l.old_row(rank, src_i);
+    const int to    = t.order[row] + t.hist[static_cast<size_t>(blockIdx.x) * kNumRoutedExperts + key_expert_safe(t.key[row])];
+    const int now   = l.new_row(rank, to);
     t.new_of[row] = now;
     t.old_of[now] = row;
-    if (rank == self) t.own[to] = i;
+    if (rank == self) t.own[to] = src_i;
 }
 
-// quarters(): rows of the first part leave the last set, for the last rows of the set before that are not from it. One
-// block of 256 threads per rank.
+// quarters(): rows of the first part leave the last set, exchanged in deterministic reverse order
+// with non-first-part rows from the preceding `swap_span(l) = max(F1, A2)` places. One block of
+// 256 threads per rank.
 static __global__ void rt_w2_group_free_first_kernel(Layout l, Tables t, int self) {
     constexpr int kWarps = kMaxTail / 32;
     __shared__ int before[kWarps], late, spare;
-    __shared__ uint16_t pick[2][kMaxTail]; // places of a rank, last one first: in the last set, in the set before
+    __shared__ uint16_t pick[2][kMaxTail]; // places of a rank, last one first: in the last set, then preceding span
     const int rank = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x), lane = tid & 31;
-    const int last = l.to[3].stride, tail = last + l.to[2].stride;
+    const int last = l.to[3].stride, span = swap_span(l);
     const auto row_at = [&](int i) { return t.old_of[l.new_row(rank, i)]; };
-    for (int in = 0; in < 2; ++in) { // the last set, then the one before
-        const int from = in == 0 ? 0 : last, n = in == 0 ? last : tail - last;
+    for (int in = 0; in < 2; ++in) { // the last set, then the preceding `span` places
+        const int from = in == 0 ? 0 : last, n = in == 0 ? last : span;
         if (tid < kWarps) before[tid] = 0;
         __syncthreads();
         for (int k = tid; k < n; k += kStrip) {
@@ -136,7 +196,8 @@ static __global__ void rt_w2_group_free_first_kernel(Layout l, Tables t, int sel
         }
         __syncthreads();
     }
-    const int swaps = late < spare ? late : spare; // quarters() makes sure that `late` is the smaller one
+    if (tid == 0 && spare < late) atomicExch(t.fault, 1); // fail closed to identity if invariant ever violated
+    const int swaps = late < spare ? late : spare;    // quarters() guarantees spare >= late by pigeonhole
     for (int k = tid; k < swaps; k += kStrip) {
         const int a = pick[0][k], b = pick[1][k], na = l.new_row(rank, a), nb = l.new_row(rank, b);
         const int oa = t.old_of[na], ob = t.old_of[nb];
@@ -152,31 +213,75 @@ static __global__ void rt_w2_group_free_first_kernel(Layout l, Tables t, int sel
     }
 }
 
-// quarters(): counts the visits before and after. One block per active expert.
+// quarters(): counts post-swap visits saved (dV), M128 tiles saved (dT), and added noncontiguous
+// W1/W3 source-part runs (dR) using warp ballots and integer sums. One block of 256 threads per active expert.
 static __global__ void rt_w2_group_judge_kernel(Csr c, Layout l, Tables t) {
-    __shared__ uint32_t sets[2];
-    const int e = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
+    __shared__ int      was_cnt[kMaxGroups];
+    __shared__ int      now_cnt[kMaxGroups];
+    __shared__ uint32_t sg_mask;
+    const int e = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x), lane = tid & 31;
     if (e >= *c.active) return;
-    if (tid < 2) sets[tid] = 0u;
-    __syncthreads();
-    uint32_t was = 0u, now = 0u;
-    for (int j = c.offs[e] + tid, hi = c.offs[e + 1]; j < hi; j += static_cast<int>(blockDim.x)) {
-        const int row = c.rows[j];
-        was |= 1u << Layout::range(l.from, l.n_from, row);
-        now |= 1u << l.group(t.new_of[row]);
+    if (tid < kMaxGroups) {
+        was_cnt[tid] = 0;
+        now_cnt[tid] = 0;
     }
-    if (was) {
-        atomicOr(sets, was);
-        atomicOr(sets + 1, now);
+    if (tid == 0) sg_mask = 0u;
+    __syncthreads();
+    const int lo = c.offs[e], hi = c.offs[e + 1];
+    int local_was[kMaxGroups]{};
+    int local_now[kMaxGroups]{};
+    uint32_t local_sg = 0u;
+    for (int base = lo; base < hi; base += static_cast<int>(blockDim.x)) {
+        const int  j  = base + tid;
+        const bool on = j < hi;
+        int s = -1, g = -1;
+        if (on) {
+            const int row = c.rows[j];
+            s = Layout::range(l.from, l.n_from, row);
+            g = l.group(t.new_of[row]);
+            local_sg |= 1u << (g * kMaxGroups + s);
+        }
+        for (int k = 0; k < kMaxGroups; ++k) {
+            const uint32_t wb = __ballot_sync(0xffffffffu, s == k);
+            const uint32_t nb = __ballot_sync(0xffffffffu, g == k);
+            if (lane == 0) {
+                local_was[k] += __popc(wb);
+                local_now[k] += __popc(nb);
+            }
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) local_sg |= __shfl_down_sync(0xffffffffu, local_sg, offset);
+    if (lane == 0) {
+        for (int k = 0; k < kMaxGroups; ++k) {
+            if (local_was[k] > 0) atomicAdd(was_cnt + k, local_was[k]);
+            if (local_now[k] > 0) atomicAdd(now_cnt + k, local_now[k]);
+        }
+        if (local_sg) atomicOr(&sg_mask, local_sg);
     }
     __syncthreads();
-    if (tid == 0) atomicAdd(t.saved, __popc(sets[0]) - __popc(sets[1]));
+    if (tid == 0) {
+        int v_was = 0, v_now = 0, t_was = 0, t_now = 0;
+        for (int k = 0; k < kMaxGroups; ++k) {
+            const int wc = was_cnt[k], nc = now_cnt[k];
+            v_was += wc > 0;
+            v_now += nc > 0;
+            t_was += (wc + 127) / 128;
+            t_now += (nc + 127) / 128;
+        }
+        const int dv = v_was - v_now;
+        const int dt = t_was - t_now;
+        const int dr = __popc(sg_mask) - v_was;
+        atomicAdd(t.saved, dv);
+        atomicAdd(t.delta_tiles, dt);
+        atomicAdd(t.delta_runs, dr);
+    }
 }
 
-// quarters(): if that is not enough, every row goes back to its old place. The kernels behind it then do what they do
-// without a map, in the same order, and no launch depends on the answer.
-static __global__ void rt_w2_group_settle_kernel(Layout l, Tables t, int least) {
-    if (*t.saved >= least) return;
+// quarters(): if the post-swap route-aware score is not positive (or any swap invariant faulted), every row goes
+// back to its old place. The kernels behind it then do what they do without a map, in the same order, and no launch
+// depends on the answer.
+static __global__ void rt_w2_group_settle_kernel(Layout l, Tables t, int least, int64_t min_score) {
+    if (*t.fault == 0 && quarters_accept(*t.saved, *t.delta_tiles, *t.delta_runs, least, min_score)) return;
     for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < l.places(); i += static_cast<int>(gridDim.x * blockDim.x)) {
         t.new_of[i] = t.old_of[i] = i;
         if (i < l.own) t.own[i] = i;
@@ -262,20 +367,27 @@ static __global__ void rt_w2_group_shared_kernel(
     }
 }
 
-// `least` > 0: the layout of quarters(), and the least number of saved visits.
-inline cudaError_t launch_map(const Csr& c, const Layout& l, const Tables& t, int self, cudaStream_t stream, int least = 0) {
+// `least` > 0: the layout of quarters(), with post-swap route-aware scoring (`quarters_accept(dV, dT, dR, least, min_score)`).
+inline cudaError_t launch_map(const Csr& c, const Layout& l, const Tables& t, int self, cudaStream_t stream,
+                              int least = 0, int64_t min_score = kMinQuarterScore) {
     const int strips = l.world * static_cast<int>(Tables::strips(static_cast<size_t>(l.own)));
     static_assert((kNoKey & 0xff) * 0x01010101 == kNoKey);
-    if (const cudaError_t e = cudaMemsetAsync(t.key, kNoKey & 0xff, static_cast<size_t>(l.places()) * sizeof(int32_t), stream)) return e;
+    const size_t key_bytes = static_cast<size_t>(l.places()) * sizeof(int32_t);
+    if (const cudaError_t e = cudaMemsetAsync(t.key,  kNoKey & 0xff, key_bytes, stream)) return e;
+    if (const cudaError_t e = cudaMemsetAsync(t.key2, kNoKey & 0xff, key_bytes, stream)) return e;
     rt_w2_group_key_kernel<<<kNumRoutedExperts, 256, 0, stream>>>(c, t);
+    rt_w2_group_key2_kernel<<<kNumRoutedExperts, 256, 0, stream>>>(c, t);
+    rt_w2_group_count2_kernel<<<strips, kStrip, 0, stream>>>(l, t);
+    rt_w2_group_scan_kernel<<<l.world, kNumRoutedExperts, 0, stream>>>(c, l, t);
+    rt_w2_group_place2_kernel<<<strips, kStrip, 0, stream>>>(l, t);
     rt_w2_group_count_kernel<<<strips, kStrip, 0, stream>>>(l, t);
     rt_w2_group_scan_kernel<<<l.world, kNumRoutedExperts, 0, stream>>>(c, l, t);
     rt_w2_group_place_kernel<<<strips, kStrip, 0, stream>>>(l, t, self);
     if (least > 0) {
-        if (const cudaError_t e = cudaMemsetAsync(t.saved, 0, sizeof(int32_t), stream)) return e;
+        if (const cudaError_t e = cudaMemsetAsync(t.saved, 0, 4u * sizeof(int32_t), stream)) return e;
         rt_w2_group_free_first_kernel<<<l.world, kStrip, 0, stream>>>(l, t, self);
         rt_w2_group_judge_kernel<<<kNumRoutedExperts, 256, 0, stream>>>(c, l, t);
-        rt_w2_group_settle_kernel<<<(l.places() + 255) / 256, 256, 0, stream>>>(l, t, least);
+        rt_w2_group_settle_kernel<<<(l.places() + 255) / 256, 256, 0, stream>>>(l, t, least, min_score);
     }
     rt_w2_group_pairs_kernel<<<kNumRoutedExperts, kStrip, 0, stream>>>(c, l, t);
     return cudaGetLastError();

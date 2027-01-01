@@ -595,8 +595,8 @@ static void test_env_and_startup_agreement() {
             REQUIRE((pr::startup_proto_tag(level, share, park, true) != off) == (level > 0));
         }
     }
-    REQUIRE(pr::startup_proto_tag(2, true, true) == 0x5052534D02300800ULL);
-    REQUIRE(pr::startup_proto_tag(2, true, true, true) == 0x5052534D02700800ULL);
+    REQUIRE(pr::startup_proto_tag(2, true, true) == 0x5052534D02300900ULL);
+    REQUIRE(pr::startup_proto_tag(2, true, true, true) == 0x5052534D02700900ULL);
 
     // One rank with another setting: the cluster refuses to start.
     auto cluster_agrees = [](int odd_rank, std::string* err) {

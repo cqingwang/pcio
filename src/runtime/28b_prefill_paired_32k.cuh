@@ -142,7 +142,7 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
     if (p32k_scratch_ready_) return true;
 
     const bool shape_ok =
-        (cfg_.max_batch_tokens == ds41::paired_32k::kFullChunkTokens) &&
+        (cfg_.max_batch_tokens == ds41::paired_32k::max_chunk1_tokens(cfg_.max_batch_tokens, sp_ranks())) &&
         (p32k_inter_rank_ > 0) && (p32k_shared_inter_max_ > 0) &&
         p32k_w2_smem_ready_ &&
         static_cast<bool>(comm_.allgather_host_small);
@@ -172,7 +172,7 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
         };
 
         const size_t max_m      = static_cast<size_t>(cfg_.max_batch_tokens);
-        const size_t max_m_pad  = static_cast<size_t>(sp_pad(cfg_.max_batch_tokens));
+        const size_t pm_a_rows  = ds41::paired_32k::pre_mix_a_alloc_rows(cfg_.max_batch_tokens, sp_ranks());
         const size_t max_m_sp   = static_cast<size_t>(sp_stride(cfg_.max_batch_tokens));
         const size_t pairs_2x   = 2u * max_m * static_cast<size_t>(kTopK);
         const size_t i_rank     = static_cast<size_t>(p32k_inter_rank_);
@@ -183,7 +183,7 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
             alloc_z(&txn.moe_ag, sb.moe_ag_bytes, "d_p32k_moe_ag") &&
             alloc_z(&txn.sh_fp8, max_m * i_sh, "d_p32k_shared_act_fp8") &&
             alloc_z(&txn.sh_sc, max_m * (i_sh / 32u), "d_p32k_shared_act_sc") &&
-            alloc_z(&txn.pm_a, max_m_pad * kHcMult * sizeof(float), "d_p32k_pre_mix_a") &&
+            alloc_z(&txn.pm_a, pm_a_rows * kHcMult * sizeof(float), "d_p32k_pre_mix_a") &&
             alloc_z(&txn.pm_b, max_m * kHcMult * sizeof(float), "d_p32k_pre_mix_b") &&
             alloc_z(&txn.hc_post, max_m * kHcMult * sizeof(float), "d_p32k_hc_post") &&
             alloc_z(&txn.hc_comb, max_m * 16u * sizeof(float), "d_p32k_hc_comb") &&
@@ -337,7 +337,6 @@ void Ds41Tp4Runtime::init_p32k_groups() {
     const size_t places = 2u * static_cast<size_t>(cfg_.max_batch_tokens);
     const char* why = nullptr;
     if (!comm_.w2_direct_mr_wait_reduce_to_rows) why = "the ring cannot store rows in another order";
-    else if (ds41::prefill_p16b::env_h16_hoist_shared_w2_a()) why = "DS41_H16_HOIST_SHARED_W2_A computes rows of the shared expert in the old order";
     else if (cudaMalloc(&d_p32k_group_mem_, wg::Tables::bytes(places)) != cudaSuccess ||
              cudaHostAlloc(reinterpret_cast<void**>(&h_p32k_group_saved_), kNumEncoderLayers * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -347,7 +346,7 @@ void Ds41Tp4Runtime::init_p32k_groups() {
     if (p32k_group_ready_) p32k_group_tab_ = wg::Tables::in(d_p32k_group_mem_, places);
     else release_p32k_groups(/*preserve_gpu_bufs=*/false);
     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W2_GROUP=1: %s%s\n", weights_->rank(),
-                 p32k_group_ready_ ? "W2 of full 32K pairs in four groups of rows" : "off, ",
+                 p32k_group_ready_ ? "W2 of eligible paired chunks in four groups of rows" : "off, ",
                  p32k_group_ready_ ? "" : why ? why : "another rank cannot");
 }
 
@@ -1093,6 +1092,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 ds41::prefill_cqsp64::prepare_swa_bf16(
                     mb.qkv_ag_buf, mb.kv_win_cur, static_cast<int>(mb.ro_local), mb.m_sp, stream_);
             }
+            const float2* inv_rope_tab = get_or_build_cqsp64_inv_rope_tab(
+                dev_pos + mb.ro_global, mb.m_sp, freqs32);
             if (!check_cuda(ds41::prefill_cqsp64::launch_prefill_csa2_flash_attn_cqsp64(
                 d_q_local_, mb.qkv_ag_buf, nullptr, kv_pool_.d_win_ring(), nullptr,
                 kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_page_tables(),
@@ -1102,7 +1103,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 nullptr, mb.act_fp8, mb.act_sc, attn_scale,
                 mb.m_sp, L, kv_pool_.num_layers(), src_idx, ratio,
                 kv_pool_.max_pages_per_slot(), stream_, 0, mb.inline_p0, cq_phys_ptr,
-                -999, contiguous ? mb.kv_win_cur : nullptr, rope_in_flash), "p32k CQSP64 flash", err_out)) return false;
+                -999, contiguous ? mb.kv_win_cur : nullptr, rope_in_flash, -1, inv_rope_tab), "p32k CQSP64 flash", err_out)) return false;
         }
 
         l20_tap_window(L, slot_ids + mb.global_off, positions + mb.global_off, mb.m, mb.qkv_ag_buf, nullptr);
@@ -1444,24 +1445,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         }
 
         // Wait for B1 moe_ag (already complete during A2/B2 attn!) -> shared_w1w3(B1)
-        // AND hoist shared_w2(A1) into d_shared_out_[0..Ma1*H) while B2 moe_ag is in flight on comm_stream_!
-        const bool h16_sh_a1_precomputed =
-            run_shared && (d_shared_out_ != nullptr) &&
-            ds41::prefill_p16b::env_h16_hoist_shared_w2_a();
         if (!wait_moe_ag(mbB1, "p32k wait B1 moe_ag")) return false;
         if (run_shared) {
             run_shared_w1w3(mbB1, d_shared_act_fp8_ + static_cast<size_t>(Ma1) * I_sh,
                             d_shared_act_sc_ + static_cast<size_t>(Ma1) * (I_sh / 32));
-            if (h16_sh_a1_precomputed) {
-                PpScope sg_hoist(pp_prof, L, PpStage::kHoistSharedW2, stream_, mbA1.mb4);
-                if (pp_prof.active()) ++pp_prof.gates().hoist_shared_layers;
-                if (!check_cuda(launch_linear_fp8_prequant(
-                                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
-                                    Ma1, H, I_sh, 0, 0, stream_),
-                                "p32k hoist shared_w2 A1", err_out)) {
-                    return false;
-                }
-            }
         }
         // Wait for B2 moe_ag -> shared_w1w3(B2)
         if (!wait_moe_ag(mbB2, "p32k wait B2 moe_ag")) return false;
@@ -1592,8 +1579,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
 
         // ---- STAGE 3: Production Stock Split W2 Per Chunk (Chunk 0, then Chunk 1) ----
         // Dual-MB W2 (`run_p24a`) is unsafe inside Paired-32K; always use production Split W2 here.
-        // Restores full production Split W2 overlap: per-half StreamL2PolicyGuard, hoisted
-        // shared_w2(A1), early TX credit reservation, and deferred A-reduction drain into B0!
+        // Restores full production Split W2 overlap: per-half StreamL2PolicyGuard,
+        // early TX credit reservation, and deferred A-reduction drain into B0!
         const bool h16_use_discard = env_prefill_opt_enabled() && env_prefill_discard_l2();
         const bool band_sh_inline = run_shared && ((I_sh & 31) == 0) &&
                                     ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
@@ -1669,7 +1656,6 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                                 const int32_t* c_starts, const int32_t* c_mids, const int32_t* c_ends,
                                 int tok_sub,
                                 const uint8_t* sh_act_fp8, const uint8_t* sh_act_sc,
-                                bool sh_a_precomputed,
                                 const ds41::prefill_dual_mb::Plan& /*unused_reuse*/) -> bool {
             // Consume the immutable cluster-agreed per-chunk transport plan computed during
             // the step vote (zero live env re-reading or local recomputation).
@@ -1718,7 +1704,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 : nullptr;
 
             auto run_half = [&](const PairedMbView& mb, const int32_t* h_starts, const int32_t* h_ends,
-                                int h_tok_sub, int sh_tok_off, bool sh_precomputed,
+                                int h_tok_sub, int sh_tok_off,
                                 float* local_q_base,
                                 const ds41::prefill_p16b::W2DirectMrBandPlan& dmr_plan,
                                 PendingH16DmrDrain* prev_drain,
@@ -1735,7 +1721,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 sg_tiles.stop();
                 const uint8_t* sh_fp8 = sh_act_fp8 + static_cast<size_t>(sh_tok_off) * I_sh;
                 const uint8_t* sh_sc  = sh_act_sc  + static_cast<size_t>(sh_tok_off) * (I_sh / 32);
-                const bool half_sh_inline = band_sh_inline && !sh_precomputed;
+                const bool half_sh_inline = band_sh_inline;
                 if (!w2_width_ok(I_rank, dmr_plan.valid && !resw2 && ds41::prefill_p24a::env_w2_p24a_enabled())) return false;
 
                 if (dmr_plan.valid) {
@@ -1750,9 +1736,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                     const bool h16_discard = ds41::prefill_p16b::env_w2_band_discard_l2();
                     const auto* ring_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.w2_direct_mr_ring_ds);
                     const float* sh_ptr = nullptr;
-                    if (run_shared && sh_precomputed) {
-                        sh_ptr = d_shared_out_;
-                    } else if (run_shared && !half_sh_inline) {
+                    if (run_shared && !half_sh_inline) {
                         PpScope sg_sh(pp_prof, L, PpStage::kW2Shared, stream_, mb.mb4);
                         if (!check_cuda(launch_linear_fp8_prequant(sh_fp8, sh_sc, lw.shared_w2, d_shared_out_, false,
                                                                    mb.m, H, I_sh, 0, 0, stream_),
@@ -2112,9 +2096,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 }
                 sg_prs.stop();
                 const float* sh_ptr = nullptr;
-                if (run_shared && sh_precomputed) {
-                    sh_ptr = d_shared_out_;
-                } else if (run_shared) {
+                if (run_shared) {
                     PpScope sg_sh(pp_prof, L, PpStage::kW2Shared, stream_, mb.mb4);
                     if (!check_cuda(launch_linear_fp8_prequant(sh_fp8, sh_sc, lw.shared_w2, d_shared_out_, false,
                                                                mb.m, H, I_sh, 0, 0, stream_),
@@ -2169,13 +2151,13 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             PendingH16DmrDrain pending_a_drain{};
             PendingH16DmrDrain* prev_a_drain = (chunk_idx == 1 && pair_unblocked_coupled) ? &pending_c0_drain : nullptr;
             PendingH16DmrDrain* defer_b_out  = (chunk_idx == 0 && pair_unblocked_coupled) ? &pending_c0_drain : nullptr;
-            if (!run_half(mbA, c_starts, c_mids, tok_sub, 0, sh_a_precomputed, a_local_q, wire_a,
+            if (!run_half(mbA, c_starts, c_mids, tok_sub, 0, a_local_q, wire_a,
                           prev_a_drain,
                           chunk_use_decoupled_tx ? nullptr : &pending_a_drain,
                           dec_global_bd_ptr)) {
                 return false;
             }
-            if (!run_half(mbB, c_mids, c_ends, tok_sub + Ma, Ma, false, b_local_q, wire_b,
+            if (!run_half(mbB, c_mids, c_ends, tok_sub + Ma, Ma, b_local_q, wire_b,
                           chunk_use_decoupled_tx ? nullptr : &pending_a_drain, defer_b_out,
                           dec_global_bd_ptr)) {
                 return false;
@@ -2186,12 +2168,12 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
 
         if (!run_chunk_w2(0, mbA1, mbB1, M1, Ma1, Mb1,
                           w2_starts[0], w2_starts[1], w2_starts[2], 0,
-                          sh_fp8_of[0], sh_sc_of[0], h16_sh_a1_precomputed, reuse1)) {
+                          sh_fp8_of[0], sh_sc_of[0], reuse1)) {
             return false;
         }
         if (!run_chunk_w2(1, mbA2, mbB2, M2, Ma2, Mb2,
                           w2_starts[2], w2_starts[3], w2_starts[4], M1,
-                          sh_fp8_of[1], sh_sc_of[1], false, reuse2)) {
+                          sh_fp8_of[1], sh_sc_of[1], reuse2)) {
             return false;
         }
         if (pending_c0_drain.active && !drain_h16_pending(pending_c0_drain)) return false;

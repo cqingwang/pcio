@@ -158,6 +158,32 @@ inline int decode_max_m(const char* raw) noexcept {
     return kMaxVerifyRows;
 }
 
+inline constexpr int kWideDecodeMaxM = 512;
+
+// Resolve decode verify row ceiling for the configured active request cap.
+// When effective_max_active <= 64 (default), preserves decode_max_m(raw) verbatim (<= 192).
+// When effective_max_active > 64, defaults to 512 and honors documented explicit buckets
+// {96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 448, 512} clamped >= effective_max_active.
+inline int resolve_decode_max_m(const char* raw, uint32_t effective_max_active) noexcept {
+    if (effective_max_active <= static_cast<uint32_t>(kMaxActiveRequests)) {
+        return decode_max_m(raw);
+    }
+    const int min_m = static_cast<int>(effective_max_active);
+    int resolved = kWideDecodeMaxM;
+    if (raw && *raw) {
+        char* end = nullptr;
+        const long n = std::strtol(raw, &end, 10);
+        if (end && end != raw && *end == '\0') {
+            if (n == 96L || n == 128L || n == 160L ||
+                n == 192L || n == 224L || n == 256L || n == 288L ||
+                n == 320L || n == 352L || n == 384L || n == 448L || n == 512L) {
+                resolved = static_cast<int>(n);
+            }
+        }
+    }
+    return resolved < min_m ? min_m : resolved;
+}
+
 inline int resolve_profiled_budget_max_m(bool conc_unify, const char* env_val) noexcept {
     const int cap = conc_unify ? kMaxVerifyRows : kCertInt8DefaultMaxM;
     if (!env_val || !*env_val) return cap;
@@ -200,8 +226,8 @@ struct CopyOnlySlot {
 // match: one draft per slot and round, longest match first (ties: lower index). Writes every slot's
 // draft count to `k_out` and returns their sum; 0 = run the plain target-only step. Rank 0 only.
 inline int plan_copy_only_drafts(const CopyOnlySlot* in, int slots, int row_cap, int* k_out) noexcept {
-    if (!in || !k_out || slots <= 0 || slots > ds41::kMaxActiveRequests) return 0;
-    int order[ds41::kMaxActiveRequests];
+    if (!in || !k_out || slots <= 0 || slots > ds41::kMaxSlots) return 0;
+    int order[ds41::kMaxSlots];
     int n = 0;
     for (int i = 0; i < slots; ++i) {
         k_out[i] = 0;

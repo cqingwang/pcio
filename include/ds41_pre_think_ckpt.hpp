@@ -61,10 +61,9 @@ static_assert(kCkptId == ds41::prefix_resume::kCkptPreThink, "ckpt id mismatch w
 static_assert(kCarryBytesPerRank == 12288u, "pre-think carry delta must be 12 KiB");
 static_assert(kAllGatherBytesPerRank == 4096u, "pre-think SP allgather chunk must be 4 KiB");
 
-// DS41_PRE_THINK_CKPT: "1" = on, any other value = off. Unset or empty: on with one, two and four nodes, off with three,
-// where it has not run yet.
+// DS41_PRE_THINK_CKPT: "1" = on, any other value = off. Unset or empty: on across W in 1..4.
 inline bool enabled(const char* v, int world_size) noexcept {
-    if (v == nullptr || v[0] == '\0') return world_size == 1 || world_size == 2 || world_size == 4;
+    if (v == nullptr || v[0] == '\0') return world_size >= 1 && world_size <= 4;
     return std::strcmp(v, "1") == 0;
 }
 
@@ -129,28 +128,32 @@ inline constexpr std::array<int32_t, ds41::kNumKvSources> comp_lens_for_seq_len(
     };
 }
 
-// Adjusted DSpark window metadata when restoring `ckpt 0` (at P) back to `P - 1`.
+// Adjusted DSpark window metadata when restoring a checkpoint at an earlier position.
 struct DsparkWindowRewind {
     int32_t last_pos    = -1;
     int32_t valid_count = 0;
 };
 
+inline constexpr DsparkWindowRewind dspark_window_at(
+    int32_t seq_len,      // the new position, below ckpt_seq_len
+    int32_t ckpt_seq_len,
+    int32_t ckpt_last_pos,
+    int32_t ckpt_valid_count
+) noexcept {
+    if (seq_len <= 0 || seq_len > ckpt_seq_len || ckpt_valid_count <= 0 || ckpt_last_pos < 0) return {};
+    const int32_t max_valid = ds41::kSwaWindow - (ckpt_seq_len - seq_len); // places of [seq_len, ckpt_seq_len) are gone
+    const int32_t dropped = std::max(0, ckpt_last_pos - (seq_len - 1));
+    const int32_t v = std::min(max_valid, ckpt_valid_count - dropped);
+    return v > 0 ? DsparkWindowRewind{ckpt_last_pos - dropped, v} : DsparkWindowRewind{};
+}
+
+// Adjusted DSpark window metadata when restoring `ckpt 0` (at P) back to `P - 1`.
 inline constexpr DsparkWindowRewind dspark_window_for_pre_think(
     int32_t ckpt0_seq_len,
     int32_t ckpt0_last_pos,
     int32_t ckpt0_valid_count
 ) noexcept {
-    const int32_t pre_len = ckpt0_seq_len - 1;
-    if (pre_len <= 0 || ckpt0_valid_count <= 0 || ckpt0_last_pos < 0) return {};
-    constexpr int32_t kMaxPreThinkValid = ds41::kSwaWindow - 1; // slot (P - 1) & 127 excluded
-    if (ckpt0_last_pos >= pre_len) {
-        const int32_t dropped = ckpt0_last_pos - (pre_len - 1);
-        const int32_t v = std::min(kMaxPreThinkValid, ckpt0_valid_count - dropped);
-        if (v <= 0) return {};
-        return {pre_len - 1, v};
-    }
-    const int32_t v = std::min(kMaxPreThinkValid, ckpt0_valid_count);
-    return v > 0 ? DsparkWindowRewind{ckpt0_last_pos, v} : DsparkWindowRewind{};
+    return dspark_window_at(ckpt0_seq_len - 1, ckpt0_seq_len, ckpt0_last_pos, ckpt0_valid_count);
 }
 
 // Compact pre-<think> carry delta stored inside `SlotStateCheckpoint` (`ckpt 0`).

@@ -71,9 +71,10 @@ def wait_for_residents(signals, jobs):
     deadline = time.monotonic() + 45
     while True:
         pending = next((s for s in signals if not s.is_set()), None)
-        for job in jobs:
+        for i, (signal, job) in enumerate(zip(signals, jobs)):
             if job.done():
                 job.result()  # Propagate the underlying stream error.
+                check(signal.is_set(), f"resident {i} finished before the ready barrier")
         if pending is None:
             return
         remaining = deadline - time.monotonic()

@@ -44,7 +44,7 @@ using ds41::runtime::P24aRawTx;
 using ds41::runtime::ref_shared_w2_band_kernel;
 using ds41::runtime::rt_prefill_moe_w2_p24a_kernel;
 
-constexpr int kRows[] = {385, 593, 768, 1017, 1525, 2033, 2541, 2732, 4096, 5460, 5462, 7168, 8192, 16384};
+constexpr int kRows[] = {385, 593, 768, 1017, 1525, 2033, 2541, 2732, 4096, 5460, 5462, 7168, 8192, 10240, 10241, 12288, 16384};
 constexpr int kTestM = 16384, kSms = 48;
 constexpr size_t kTestPairs = size_t(kTestM) * 6;
 static_assert(ds41::prefill_moe::has_tile_kernels(kI));
@@ -95,16 +95,17 @@ void p24d(World& W, const Csr& c, int ma, bool p43a, bool queue_ready) {
 }
 
 // The launches of run_moe_sublayer for 160..2560 rows. `in` holds the rows of the last reference run.
-void hybrid(World& W, W1W3Ref& in, const Csr& c, int cutoff) {
+void hybrid(World& W, W1W3Ref& in, const Csr& c, int cutoff, bool whole_small_only = false) {
     const uint8_t none[128]{};
     CHECK_TRUE(w::use_sized_queues(c.m, kI, kCap, false, true), "no room for the sized queues");
     w::rt_p24d_build_work_96_kernel<<<1, kE>>>(c.offs, c.n, kI / 192, kCap, false, W.items, W.jobs, true, cutoff,
-        in.sparse.p, in.num_sparse.p, in.ctr.p, 1);
+        in.sparse.p, in.num_sparse.p, in.ctr.p, 1, /*p43a=*/false, whole_small_only);
     CHECK_CUDA(opt::launch_decode_w1w3_p13c(in.x.p, in.xs.p, c.rows, W.rw, c.offs, c.act, W.w1.wp, W.w1.sp, W.w1.op,
         W.w3.wp, W.w3.sp, W.w3.op, W.out, W.sc, c.m, kH, kI, kSms, in.num_sparse.p, in.ctr.p, nullptr, -1, in.sparse.p));
     w::launch_prefill_moe_w1w3_p24d(in.x.p, in.xs.p, c.rows, W.rw, c.offs, c.act, c.n, W.items, W.jobs, kCap, c.m,
         W.w1.tm, W.w1.sp, W.w1.op, W.w3.tm, W.w3.sp, W.w3.op, none, none, false, W.out, W.sc, kH, kI, nullptr,
-        nullptr, 0, 0, 0, true, true, cutoff);
+        nullptr, 0, 0, 0, true, true, cutoff,
+        /*prime_tma=*/false, /*request_p43a=*/false, /*wave_blocks=*/0, /*joined=*/nullptr, whole_small_only);
     CHECK_CUDA(cudaGetLastError());
 }
 
@@ -124,9 +125,13 @@ int w1w3_case(World& W, W1W3Ref& ref_run, const Csr& c, const char* route) {
     expect(ref, "P43A", [&] { build_queue<kI>(W, c, true); p24d(W, c, ma, true, true); });
     if (w::use_p43a(m, kH, kI, false, 1, -1))   // the launcher picks and builds the queue itself
         expect(ref, "P43A from the launcher", [&] { p24d(W, c, ma, true, false); });
-    if (m <= 2560)
-        for (const int cutoff : {32, 16}) expect(ref, "p13c + sized P24D", [&] { hybrid(W, ref_run, c, cutoff); });
-    // The runtime takes the pipe for one chunk from 14,336 rows. The kernel has no such limit.
+    if (m <= 2560) {
+        for (const int cutoff : {32, 16}) {
+            expect(ref, "p13c + sized P24D", [&] { hybrid(W, ref_run, c, cutoff, false); });
+            expect(ref, "p13c + sized P24D whole_small_only", [&] { hybrid(W, ref_run, c, cutoff, true); });
+        }
+    }
+    // The runtime takes the pipe for one chunk from 10,240 rows. The kernel has no such limit.
     CHECK_TRUE(W.pipe_gate(c) == (m >= w::kPipeSingleMinRows), "PIPE_SINGLE gate");
     expect(ref, "PIPE_SINGLE", [&] { build_queue<kI>(W, c, true); W.launch_pipe(c); });
 
@@ -341,20 +346,26 @@ std::vector<T> read(const T* p, size_t n) {
 }
 
 struct Quarters {
-    static constexpr int kPair = 32768;
-    const std::array<int, 4> parts{9216, 7168, 9216, 7168};
-    const wg::Layout l = wg::quarters(parts, 4);
-    Buf<int32_t> mem{wg::Tables::bytes(size_t(kPair)) / 4 + 1};
-    wg::Tables t = wg::Tables::in(mem.p, size_t(kPair));
-    Buf<uint8_t> old_x{size_t(kPair) * kI}, old_xs{size_t(kPair) * kKBlks}, new_x{size_t(kPair) * kI}, new_xs{size_t(kPair) * kKBlks};
+    static constexpr int kMaxPair = 32768;
+    const std::array<int, 4> parts;
+    const int pair_rows;
+    const wg::Layout l;
+    Buf<int32_t> mem{wg::Tables::bytes(size_t(kMaxPair)) / 4 + 1};
+    wg::Tables t = wg::Tables::in(mem.p, size_t(kMaxPair));
+    Buf<uint8_t> old_x{size_t(kMaxPair) * kI}, old_xs{size_t(kMaxPair) * kKBlks}, new_x{size_t(kMaxPair) * kI}, new_xs{size_t(kMaxPair) * kKBlks};
     Tiles tiles;
     // The receive slots and the outputs of one rank, whose four parts lie apart.
     Buf<ds41::comm::GpuRingDevState> ring{1};
     Buf<float> own, wire;
     std::array<std::unique_ptr<Buf<uint16_t>>, 4> out;
 
-    Quarters() : own(size_t(l.to[0].stride) * 512), wire(size_t(l.to[0].stride) * 512 * 3) {
-        CHECK_TRUE(l.world == 4, "no layout for the pair");
+    explicit Quarters(std::array<int, 4> p = {9216, 7168, 9216, 7168})
+        : parts(p),
+          pair_rows(p[0] + p[1] + p[2] + p[3]),
+          l(wg::quarters(p, 4)),
+          own(size_t(std::max({p[0], p[1], p[2], p[3]}) / 4) * 512),
+          wire(size_t(std::max({p[0], p[1], p[2], p[3]}) / 4) * 512 * 3) {
+        CHECK_TRUE(l.world == 4 && pair_rows <= kMaxPair, "no layout for the pair");
         for (size_t i = 0; i < 4; ++i) out[i] = std::make_unique<Buf<uint16_t>>(size_t(l.from[i].stride) * kH);
     }
 
@@ -363,7 +374,8 @@ struct Quarters {
         CHECK_CUDA(wg::launch_map({c.offs, c.act, c.n, c.rows, rw, c.slot}, l, t, self, nullptr, least));
         CHECK_CUDA(cudaDeviceSynchronize());
         int saved = 0;
-        const auto want = refmap::make_quarters(l, h, self, least, &saved);
+        wg::JudgeCounts jc{};
+        const auto want = refmap::make_quarters(l, h, self, least, &saved, &jc);
         const size_t n = h.rows.size(), places = size_t(l.places());
         refmap::HostMap got{read(t.new_of, places), read(t.old_of, places), read(t.own, size_t(l.own)), read(t.bounds, 5u * kE),
                             read(t.row13, n), read(t.row2, n), read(t.rw, n), read(t.slot, n)};
@@ -371,10 +383,16 @@ struct Quarters {
         const std::string wrong = refmap::check_map(l, h, got, self);
         CHECK_TRUE(wrong.empty(), (what + ": " + wrong).c_str());
         CHECK_TRUE(read(t.saved, 1)[0] == saved, (what + ": visits that the order saves").c_str());
+        CHECK_TRUE(read(t.delta_tiles, 1)[0] == jc.dt, (what + ": tiles that the order saves").c_str());
+        CHECK_TRUE(read(t.delta_runs, 1)[0] == jc.dr, (what + ": added W1/W3 source-part runs").c_str());
+        CHECK_TRUE(read(t.fault, 1)[0] == 0, (what + ": unexpected swap-invariant fault").c_str());
         CHECK_TRUE(got.new_of == want.new_of && got.old_of == want.old_of && got.own == want.own && got.bounds == want.bounds &&
                    got.row13 == want.row13 && got.row2 == want.row2 && got.rw == want.rw && got.slot == want.slot, (what + ": the map").c_str());
-        if (saved < least) CHECK_TRUE(got.row13 == h.rows && got.row2 == h.rows && got.rw == h.rw && got.slot == h.slot, (what + ": not the plain order").c_str());
-        else CHECK_TRUE(!refmap::first_part_in_last_set(l, got), (what + ": a row of the first part in the last set").c_str());
+        if (!wg::quarters_accept(jc.dv, jc.dt, jc.dr, least)) {
+            CHECK_TRUE(got.row13 == h.rows && got.row2 == h.rows && got.rw == h.rw && got.slot == h.slot, (what + ": not the plain order").c_str());
+        } else {
+            CHECK_TRUE(!refmap::first_part_in_last_set(l, got), (what + ": a row of the first part in the last set").c_str());
+        }
         return got;
     }
 
@@ -402,7 +420,7 @@ struct Quarters {
         using namespace ds41::comm;
         using BF = __nv_bfloat16;
         constexpr int kCols = RingRowsToParts::kBandCols;
-        const auto operand = [&](int rank, int row) { return want.data() + size_t((row + rank * 4099) % kPair) * kH; };
+        const auto operand = [&](int rank, int row) { return want.data() + size_t((row + rank * 4099) % pair_rows) * kH; };
         int checks = 0;
         for (int self = 0; self < 4; ++self) {
             const auto m = refmap::make_quarters(l, h, self, least);
@@ -482,8 +500,7 @@ struct Quarters {
         return checks;
     }
 
-    int run(World& W, W1W3Ref& p13c, W2& w2, const Csr& csr, int self, const std::string& what, bool stores) {
-        Csr& c = const_cast<Csr&>(csr); // the pairs of W1/W3 are exchanged for a moment
+    int run(World& W, W1W3Ref& p13c, W2& w2, Csr& c, int self, const std::string& what, bool stores) {
         refmap::HostCsr h{c.h_offs, read(c.act, size_t(c.active)), c.h_rows, read(W.rw, c.h_rows.size()), read(c.slot, c.h_rows.size())};
         W.split(parts[0], parts[0] + parts[1], parts[2]);
         p13c.run(W, c);
@@ -498,7 +515,7 @@ struct Quarters {
             const auto m = map(h, c, W.rw, self, least, what);
             put(old_x.p, w2.sh_x.get()); put(old_xs.p, w2.sh_xs.get());
             new_x.fill(0x55); new_xs.fill(0x55);
-            const size_t half = size_t(kPair / 2);
+            const size_t half = size_t(parts[0] + parts[1]);
             CHECK_CUDA(wg::launch_shared_rows(l, t, old_x.p, old_xs.p, new_x.p, new_xs.p, kI, nullptr, old_x.p + half * kI, old_xs.p + half * kKBlks, int(half)));
             CHECK_CUDA(cudaDeviceSynchronize());
             old_x.fill(0x7f); old_xs.fill(0x7f); // nobody may read the old place now
@@ -517,10 +534,23 @@ struct Quarters {
                 CHECK_CUDA(cudaDeviceSynchronize());
             }
             const auto got = w2.out.get();
-            for (int row = 0; row < kPair; ++row) {
+            for (int row = 0; row < pair_rows; ++row) {
                 if (std::memcmp(got.data() + size_t(row) * kH, want.data() + size_t(m.old_of[size_t(row)]) * kH, size_t(kH) * 4) != 0) {
                     std::printf("MISMATCH %s: W2 of sorted row %d, before row %d\n", what.c_str(), row, m.old_of[size_t(row)]);
                     std::exit(1);
+                }
+            }
+            // Verify no out-of-bounds write touched the unused FP32 suffix past shorter pairs.
+            constexpr uint32_t kFillSentinel = 0x55555555u;
+            for (int row = pair_rows; row < kMaxPair; ++row) {
+                for (int k = 0; k < kH; ++k) {
+                    uint32_t bits = 0u;
+                    std::memcpy(&bits, &got[size_t(row) * kH + size_t(k)], sizeof(bits));
+                    if (bits != kFillSentinel) {
+                        std::printf("OOB WRITE %s: unused suffix row %d col %d got 0x%08x (want 0x%08x)\n",
+                                    what.c_str(), row, k, bits, kFillSentinel);
+                        std::exit(1);
+                    }
                 }
             }
             const auto left = w2.ticket.get();
@@ -546,13 +576,22 @@ Tokens four_topics(int m, unsigned seed) {
     return all;
 }
 
-int four_ranks(World& W) {
-    constexpr int m = Quarters::kPair;
+struct FourRanksResult {
+    int numerical = 0;
+    int maps      = 0;
+};
+
+FourRanksResult four_ranks(World& W) {
+    constexpr int m = Quarters::kMaxPair;
     W1W3Ref p13c(m);
     W2 w2(m);
     Quarters q;
-    int checks = 0, self = 0;
-    const auto one = [&](const std::string& name, const Tokens& tok, bool stores) { const Csr c(tok); checks += q.run(W, p13c, w2, c, self++ & 3, name, stores); };
+    FourRanksResult res{};
+    int self = 0;
+    const auto one = [&](const std::string& name, const Tokens& tok, bool stores) {
+        Csr c(tok);
+        res.numerical += q.run(W, p13c, w2, c, self++ & 3, name, stores);
+    };
     one("topics", four_topics(m, 31), true);
     one("equal experts", sample_weights(m, std::vector<double>(kE, 1.0), 32), true);
     one("six experts", hot_six(m, 0), false);
@@ -562,7 +601,42 @@ int four_ranks(World& W) {
         const auto& r = routes[i];
         one(r.text + " " + std::to_string(r.layer), realize_counts(m, r.cnt, 90u + unsigned(i)), i == 0);
     }
-    return checks;
+    // Extended quarters() GPU parity on decimal 32,000 ({9216, 7168, 8704, 6912}),
+    // partial-tile 32,752 ({9216, 7168, 9088, 7280}, 128 exchanges before A2 + partial 128-row tail),
+    // 128,000 tail pair 29,696 ({9216, 7168, 7424, 5888}), and adversarial A1-sorts-last
+    // 24,580 ({9216, 7168, 4096, 4100}) requiring picks before A2.
+    const auto run_ext = [&](const char* name, std::array<int, 4> parts, bool adversarial, bool run_numerical) {
+        const int tot = parts[0] + parts[1] + parts[2] + parts[3];
+        Quarters qe(parts);
+        Tokens tok(static_cast<size_t>(tot));
+        if (adversarial) {
+            for (int r = 0; r < tot; ++r) {
+                if (r < parts[0]) tok[size_t(r)] = {0, 1, 2, 3, 4, 5};
+                else {
+                    const int t = r - parts[0];
+                    for (int j = 0; j < 6; ++j) tok[size_t(r)][size_t(j)] = 6 + (6 * t + j) % 378;
+                }
+            }
+        } else {
+            tok = four_topics(tot, 73);
+        }
+        Csr ce(tok);
+        const refmap::HostCsr h{ce.h_offs, read(ce.act, size_t(ce.active)), ce.h_rows,
+                                read(W.rw, ce.h_rows.size()), read(ce.slot, ce.h_rows.size())};
+        for (int r = 0; r < 4; ++r) {
+            (void)qe.map(h, ce, W.rw, r, 1, std::string(name) + " r=" + std::to_string(r));
+            ++res.maps;
+        }
+        if (run_numerical) {
+            res.numerical += qe.run(W, p13c, w2, ce, self++ & 3, name, /*stores=*/true);
+        }
+    };
+    run_ext("ext-32000-topics", {9216, 7168, 8704, 6912}, false, false);
+    run_ext("ext-32000-adv", {9216, 7168, 8704, 6912}, true, true);
+    run_ext("ext-32752-adv", {9216, 7168, 9088, 7280}, true, true);
+    run_ext("ext-29696-adv", {9216, 7168, 7424, 5888}, true, true);
+    run_ext("ext-24580-adv", {9216, 7168, 4096, 4100}, true, false);
+    return res;
 }
 
 template <bool FUSED, bool FRESH, bool ONE_FENCE, class Tx = P24aRawTx> void p24a_smem() {
@@ -590,16 +664,17 @@ int main(int argc, char** argv) {
     World W;
     W.w1.synth(1, 0.4, 0.05);
     W.w3.synth(2, 0.4, 0.05);
-    int w2_group_checks = 0;
+    FourRanksResult w2_group{};
     if constexpr (kI == 576) {
-        w2_group_checks = four_ranks(W);
-        std::printf("width %d, sorted rows of a pair of chunks: %d comparisons, 0 ULP\n", kI, w2_group_checks);
+        w2_group = four_ranks(W);
+        std::printf("width %d, sorted rows of a pair of chunks: %d numerical comparisons (0 ULP), %d map comparisons\n",
+                    kI, w2_group.numerical, w2_group.maps);
         if (argc > 1 && std::strcmp(argv[1], "--sorted") == 0) return 0;
     }
     W1W3Ref ref;
     W2 w2;
     unsigned seed = 700;
-    int w1w3_checks = 0, w2_checks = w2_group_checks;
+    int w1w3_checks = 0, w2_checks = w2_group.numerical;
     for (const int m : kRows) {
         const std::pair<const char*, Tokens> routes[] = {
             {"uniform", sample_weights(m, std::vector<double>(kE, 1.0), ++seed)}, {"zipf 1.2", zipf(m, 1.2, ++seed)},
@@ -611,6 +686,27 @@ int main(int argc, char** argv) {
             w2_checks += w2.run(W, c, name);
         }
         std::printf("width %d, M=%5d: equal to p13c on %zu routings\n", kI, m, std::size(routes));
+    }
+    // Wide-Verify M=193..384 production whole_small_only=true coverage against p13c reference.
+    for (const int m : {193, 256, 384}) {
+        const std::pair<const char*, Tokens> routes[] = {
+            {"uniform", sample_weights(m, std::vector<double>(kE, 1.0), ++seed)}, {"zipf 1.2", zipf(m, 1.2, ++seed)},
+            {"six experts", hot_six(m, 0)}, {"six + single rows", hot_six(m, 130)}};
+        for (const auto& [name, tok] : routes) {
+            const Csr c(tok);
+            const int ma = (m / 2) & ~7;
+            W.split_single(ma, m);
+            const auto expected = ref.run(W, c);
+            for (const int cutoff : {32, 16}) {
+                W.clear(0x55);
+                hybrid(W, ref, c, cutoff, /*whole_small_only=*/true);
+                const std::string what = std::string("p13c + sized P24D whole_small_only, ") + name;
+                require_equal(expected, W.read(), what.c_str(), m);
+                ++w1w3_checks;
+            }
+        }
+        std::printf("width %d, M=%5d (wide whole_small_only): equal to p13c on %zu routings\n",
+                    kI, m, std::size(routes));
     }
     std::printf("PASS test_prefill_moe_width_gpu: width %d, %d W1/W3 and %d W2 comparisons, 0 ULP\n", kI, w1w3_checks, w2_checks);
     return 0;

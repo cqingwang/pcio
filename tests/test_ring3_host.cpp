@@ -143,14 +143,16 @@ void check_alltoall(Cluster3& c, size_t rows, uint32_t row_bytes, uint64_t seed)
     });
 }
 
-void check_bcast(Cluster3& c, size_t bytes, uint64_t seed) {
+void check_bcast(Cluster3& c, size_t bytes, uint64_t seed, int root = 0) {
+    const auto op = ring_bcast_root_op(root);
     on_ranks([&](int r) {
-        const Held held = run_op(c, r, GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP, bytes, 1, [&](uint8_t* tx) {
-            for (size_t i = 0; r == 0 && i < bytes; ++i) tx[i] = byte_value(seed, 0, 3, i);
+        const Held held = run_op(c, r, op, bytes, 1, [&](uint8_t* tx) {
+            for (size_t i = 0; r == root && i < bytes; ++i) tx[i] = byte_value(seed + uint64_t(root), root, 3, i);
         });
-        if (r == 0) return;
-        const uint8_t* rx = held.slot.rx_buf[ring_peer_index(r, 0, 3)];
-        for (size_t i = 0; i < bytes; ++i) CHECK(rx[i] == byte_value(seed, 0, 3, i), "bcast rank %d i %zu", r, i);
+        if (r == root) return;
+        const uint8_t* rx = held.slot.rx_buf[ring_peer_index(r, root, 3)];
+        for (size_t i = 0; i < bytes; ++i)
+            CHECK(rx[i] == byte_value(seed + uint64_t(root), root, 3, i), "bcast root %d rank %d i %zu", root, r, i);
     });
 }
 
@@ -189,10 +191,16 @@ void test_routing() {
           !ring_world_supported(1) && !ring_world_supported(5),
           "worlds");
     // One-to-all ops: who sends, and which world has them. The first part in rank 2's send slot is for rank 0.
-    for (uint32_t op = 0; op <= 15; ++op) {
+    for (uint32_t op = 0; op <= 18; ++op) {
         const auto o = static_cast<GpuDirectRingOp>(op);
-        const bool bcast = o == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP, qtail = o == GpuDirectRingOp::QTAIL_ROOT2_BF16;
-        CHECK(ring_op_root(o) == (bcast ? 0 : qtail ? 2 : -1), "root of op %u", op);
+        const bool qtail = o == GpuDirectRingOp::QTAIL_ROOT2_BF16;
+        const int want_root =
+            o == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP ? 0 :
+            o == GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP ? 1 :
+            o == GpuDirectRingOp::BCAST_ROOT2_BYTES_1HOP ? 2 :
+            o == GpuDirectRingOp::BCAST_ROOT3_BYTES_1HOP ? 3 :
+            qtail ? 2 : -1;
+        CHECK(ring_op_root(o) == want_root, "root of op %u", op);
         const bool two_wave = o == GpuDirectRingOp::MESH3_2WAVE_F32_1HOP;
         CHECK(ring_op_needs_three_ranks(o) == (qtail || two_wave) && !(ring_op_needs_three_ranks(o) && ring_op_needs_four_ranks(o)), "world of op %u", op);
     }
@@ -454,7 +462,9 @@ void test_wire_volume() {
     CHECK(sent([&] { check_allreduce_f32(c, n, 1); }) == 2u * n * 4u, "one-hop volume");
     // Round 1 sends two FP32 thirds, round 2 sends the own BF16 third twice.
     CHECK(sent([&] { check_rsag(c, n, 2); }) == 2u * (n / 3u) * 4u + 2u * (n / 3u) * 2u, "rsag volume");
-    CHECK(sent([&] { check_bcast(c, 90000, 3); }) == 2u * 90000u / 3u, "bcast volume");
+    for (int root : {0, 1, 2}) {
+        CHECK(sent([&] { check_bcast(c, 90000, 3, root); }) == 2u * 90000u / 3u, "bcast volume root %d", root);
+    }
     CHECK(sent([&] { check_qtail(c, 6 * 512 * 6, 4); }) == 2u * (6u * 512u * 6u) * 2u / 3u, "qtail volume");
     std::printf("[PASS] test_wire_volume\n");
 }

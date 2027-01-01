@@ -68,8 +68,8 @@ __global__ void rt_early_l2_prefetch_kernel(
 bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     const char* env = std::getenv("DS41_EARLY_WORK");
     early_mask_ = ew::mask();
-    // With these non-default kernels a row's bits are not known to be independent of the batch size.
-    if (!tc_decode_gemv_ || dspark_dense_fp4_want_)
+    // With this non-default kernel a row's bits are not known to be independent of the batch size.
+    if (!tc_decode_gemv_)
         early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide);
     if (!weights_->has_dspark())
         early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide | ew::kSeamL2);
@@ -110,7 +110,7 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
             dev(reinterpret_cast<void**>(&d_early_act_fp8_), rows * kEngramFlatDim, "d_early_act_fp8") &&
             dev(reinterpret_cast<void**>(&d_early_act_sc_), rows * (kEngramFlatDim / 32), "d_early_act_sc") &&
             dev(reinterpret_cast<void**>(&d_engram_kv_l14_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l14") &&
-            (ew::engram_in_wait_level(world, early_mask_, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")) != 2 ||
+            (ew::engram_in_wait_level(world, early_mask_, std::getenv("DS41_TP2_ENGRAM_IN_WAIT"), tp_policy_.compact_engram) != 2 ||
              dev(reinterpret_cast<void**>(&d_engram_kv_l1_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l1")) &&
             dev(reinterpret_cast<void**>(&d_seed_stage_), kDsparkLayers * static_cast<size_t>(ew::kSeedMaxRows) * kHeadDim * sizeof(__nv_bfloat16), "d_seed_stage") &&
             host(reinterpret_cast<void**>(&h_early_tx_), rows * l14_slot * sizeof(__nv_bfloat16), "h_early_tx") &&
@@ -343,7 +343,10 @@ void Ds41Tp4Runtime::clear_seed_graphs() noexcept {
 }
 
 void Ds41Tp4Runtime::destroy_early_work() noexcept {
-    if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+    if (h_early_stop_) {
+        __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
     if (s_early_) { (void)cudaStreamSynchronize(s_early_); (void)cudaStreamDestroy(s_early_); s_early_ = nullptr; }
     clear_seed_graphs();
     staged_seed_.clear();
@@ -374,7 +377,10 @@ bool Ds41Tp4Runtime::start_early_prefetch(const ew::PfSpan (&s)[3], std::string*
 }
 
 void Ds41Tp4Runtime::stop_early_prefetch() noexcept {
-    if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+    if (h_early_stop_) {
+        __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
 }
 
 bool Ds41Tp4Runtime::join_early_work(std::string* err_out) {

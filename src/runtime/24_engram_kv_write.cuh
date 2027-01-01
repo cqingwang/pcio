@@ -340,6 +340,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         // Local-1:1 356 B/row comp_kv + idx_k (2.88x smaller wire than 1024 B BF16 AG,
         // 4x less idx_wk/RoPE/FP4 compute, and deletes rt_lctx_pack_idx_k_slot_pages_kernel, 0-ULP exact!)
         const bool use_local_r1_356b =
+            !wide_forward_in_progress_ &&
             env_prefill_opt_enabled() &&
             (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
             ds41::prefill_cqsp64::can_use_local_r1_comp_kv(
@@ -453,6 +454,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         // L in {2, 8, 14}: 2:1 softmax-pooled compression with exact odd-token carry!
         const int wg_rows = lw.comp_wgate.rows;
         const bool use_local_pair_356b =
+            !wide_forward_in_progress_ &&
             enc_cqsp64_enabled_ &&
             env_enc_cqsp64() &&
             lw.comp_wgate.valid() && wg_rows > 0 &&
@@ -926,30 +928,46 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 pre_think_carry_mask_[static_cast<size_t>(sl)] |= static_cast<uint8_t>(1u << src_idx);
             }
         }
-        rt_csa2_pool_2to1_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
-            d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_pair_even,
-            kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
-            d_comp_latent_, M, src_idx, wg_rows);
-        if (kv_fault != nullptr) {
-            launch_check_even_carry(
-                M, s, d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, M, wg_rows);
-        }
-        rt_csa2_save_even_carry_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
-            d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_save_even,
-            kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
-            M, src_idx, wg_rows);
-        if (kv_pool_.staged_spec_active()) {
-            rt_csa2_record_staged_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
-                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
-                kv_pool_.d_staged_even_ckv(), kv_pool_.d_staged_even_cscore(),
-                kv_pool_.d_staged_even_pos(), kv_pool_.d_staged_even_slot(),
-                M, src_idx, wg_rows, ds41::staged_swa::kMaxStagedRows);
-        } else if (kv_pool_.has_any_spec_snapshot()) {
-            rt_csa2_record_spec_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
-                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
-                kv_pool_.d_slot_snap_base(),
-                kv_pool_.d_spec_even_ckv(), kv_pool_.d_spec_even_cscore(), kv_pool_.d_spec_even_pos(),
+        if (wide_forward_in_progress_) {
+            rt_csa2_pool_2to1_readonly_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
+                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_pair_even,
+                kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
+                d_comp_latent_, M, src_idx, wg_rows,
+                kv_fault, kv_fault_pos, fault_seq_,
+                wide_fault ? kMaxSlots : kMaxActiveRequests);
+            if (kv_fault != nullptr) {
+                launch_check_even_carry(
+                    M, s, d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, M, wg_rows);
+            }
+            rt_wide_stage_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
+                d_comp_ckv_, d_comp_cscore_, d_wide_runs_, d_wide_row_run_idx_,
+                d_wide_even_ckv_, d_wide_even_cscore_, M, src_idx, wg_rows, wide_even_cap_);
+        } else {
+            rt_csa2_pool_2to1_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
+                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_pair_even,
+                kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
+                d_comp_latent_, M, src_idx, wg_rows);
+            if (kv_fault != nullptr) {
+                launch_check_even_carry(
+                    M, s, d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, M, wg_rows);
+            }
+            rt_csa2_save_even_carry_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
+                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_save_even,
+                kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
                 M, src_idx, wg_rows);
+            if (kv_pool_.staged_spec_active()) {
+                rt_csa2_record_staged_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
+                    d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
+                    kv_pool_.d_staged_even_ckv(), kv_pool_.d_staged_even_cscore(),
+                    kv_pool_.d_staged_even_pos(), kv_pool_.d_staged_even_slot(),
+                    M, src_idx, wg_rows, ds41::staged_swa::kMaxStagedRows);
+            } else if (kv_pool_.has_any_spec_snapshot()) {
+                rt_csa2_record_spec_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
+                    d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
+                    kv_pool_.d_slot_snap_base(),
+                    kv_pool_.d_spec_even_ckv(), kv_pool_.d_spec_even_cscore(), kv_pool_.d_spec_even_pos(),
+                    M, src_idx, wg_rows);
+            }
         }
         launch_rmsnorm_fault(
             M, s, d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M,
@@ -969,9 +987,12 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     // kept rows alone, at every M: a batch of short prompts and a continuation equal the sharded chunk or
     // the single prompt they stand for. One node has no sharded chunk: there all rows, those of decode
     // steps too, get the bytes of the third writer.
-    const auto form = kv_layout::kv_write_form(weights_->world_size(), M, force_prefill_class_active_,
-                                               kv_pool_.has_active_fork());
-    // Force the sequential decode byte writer on speculative passes so M >= 129 never repacks committed prefix pages.
+    // Pin writer bytes in wide verification to serial single-row form (never prefix-repack!);
+    // also force the sequential decode byte writer on speculative passes so M >= 129 never repacks committed prefix pages.
+    const auto form = wide_forward_in_progress_
+        ? kv_layout::kv_write_form(weights_->world_size(), 1, false, false)
+        : kv_layout::kv_write_form(weights_->world_size(), M, force_prefill_class_active_,
+                                   kv_pool_.has_active_fork());
     bool comp_contig = form.eight_rows && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
                        (ratio == 1 || ratio == 2) &&

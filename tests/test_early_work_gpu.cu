@@ -197,7 +197,6 @@ struct Rig {
     // commit), for the shards of 2, 3 and 4 ranks, then the engine's own two paths with everything up to the quantised
     // input of the three KV projections. The weights are plain MXFP8 in every pack: the compressed copies hold other matrices.
     int check_main_proj() {
-        if (rt.dspark_seed_fp4_main()) { std::printf("main_proj: DS41_DSPARK_DENSE_FP4 is on, not covered here FAIL\n"); return 1; }
         const auto& mp = w.dspark().main_proj;
         const int H = kHiddenSize, tap = mp.cols;
         if (mp.packed_only || !mp.weight || mp.rows != H) DIE("main_proj is not a plain matrix");

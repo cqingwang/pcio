@@ -210,7 +210,13 @@ inline StagedCarryPlan compute_staged_carry_source(
 // avoiding the 3.63 ms/row M>9 linear extrapolation cliff on long copy runs.
 // ============================================================================
 
-inline constexpr double kDefaultTp4LongCopyMarginalMs = 0.85; // calibrated GB10 high-M marginal row cost
+// Live 4x DGX Spark Ring4 calibrated M > 16 staged-SWA cost model:
+// Crossing M = 16 (K = 15) -> M >= 17 exits the M <= 16 fast paths (sharded mHC,
+// LDG.256 router, W1/Attn L2PF) and enters has_spec_snapshot=3 staged-SWA
+// (measured: M=16 ~47 ms, M=20 ~67 ms, M=32 ~85 ms, M=48 ~110 ms, M=64 ~135 ms, M=128 ~220 ms;
+//  model:    M=16 44.7 ms, M=20 62.3 ms, M=32 79.1 ms, M=48 101.5 ms, M=64 123.9 ms, M=128 213.5 ms).
+inline constexpr double kDefaultTp4StagedEntryMs      = 12.0; // M=16 -> M>=17 fast-path cliff + staged-SWA transition
+inline constexpr double kDefaultTp4LongCopyMarginalMs = 1.40; // calibrated GB10 M=17..192 marginal row cost (ms/row)
 
 inline double long_copy_step_ms(
     const c1::TreeCostV2Config& cost_v2,
@@ -220,23 +226,24 @@ inline double long_copy_step_ms(
 ) noexcept {
     const double kv = (std::isfinite(kv_delta_ms) && kv_delta_ms > 0.0) ? kv_delta_ms : 0.0;
     const double saved = (std::isfinite(drafter_saved_ms) && drafter_saved_ms > 0.0) ? drafter_saved_ms : 0.0;
-    const int m = std::max(1, 1 + k);
+    const int eff_k = std::max(0, k);
     double verify_ms = 0.0;
-    if (m <= c1::TreeCostV2Config::kMaxM) {
-        verify_ms = cost_v2.primary_ms(k);
+    if (eff_k <= kv_layout::kMaxCopyK) {
+        // K <= 15 uses the exact legacy in-place verify path; match primary_ms(k) bit-for-bit
+        // so enabling DS41_EDIT_COPY_LONG is strictly monotonic and never alters K <= 15 selection.
+        verify_ms = cost_v2.primary_ms(eff_k);
     } else {
-        // Scale high-M copy marginal slope smoothly by the active rank configuration's M=8 anchor.
-        const double raw_slope = std::max(0.25, cost_v2.step_ms[c1::TreeCostV2Config::kMaxM] -
-                                                cost_v2.step_ms[c1::TreeCostV2Config::kMaxM - 1]);
+        // Scale high-M (>16) staged-SWA entry cliff and marginal slope by the active rank's M=8
+        // anchor, anchored monotonically above primary_ms(kMaxCopyK) (K=15, M=16).
         const double ref_m8 = c1::TreeCostV2Config::kDefaultStepMs[8];
         const double scale = (ref_m8 > 0.0 && cost_v2.step_ms[8] > 0.0)
-            ? (cost_v2.step_ms[8] / ref_m8)
+            ? std::max(1.0, cost_v2.step_ms[8] / ref_m8)
             : 1.0;
-        const double base_marginal = kDefaultTp4LongCopyMarginalMs * std::max(1.0, scale);
-        const double marginal_ms = std::min(raw_slope, base_marginal);
-        // Anchor smoothly at M=8 (the last measured dense anchor) to avoid any M=9 conservative prior jump.
-        const double m9_eff = std::min(cost_v2.step_ms[9], cost_v2.step_ms[8] + marginal_ms);
-        verify_ms = m9_eff + static_cast<double>(m - c1::TreeCostV2Config::kMaxM) * marginal_ms;
+        const double entry_ms = kDefaultTp4StagedEntryMs * scale;
+        const double marginal_ms = kDefaultTp4LongCopyMarginalMs * scale;
+        verify_ms = cost_v2.primary_ms(kv_layout::kMaxCopyK) +
+                    entry_ms +
+                    static_cast<double>(eff_k - kv_layout::kMaxCopyK) * marginal_ms;
     }
     return std::max(5.0, verify_ms + kv - saved);
 }
@@ -300,15 +307,16 @@ inline FrontCopyPlanSummary plan_front_multislot_copies(
 
     // 1. Identify front-of-step copy winners whose useful copy prefix beats neural drafting.
     std::vector<uint8_t> is_winner(static_cast<size_t>(B), 0u);
-    int reserved_neural_rows = 0;
+    std::vector<int> max_useful(static_cast<size_t>(B), 0);
+    int total_planned_neural = 0;
     for (int i = 0; i < B; ++i) {
         const auto& c = cands[static_cast<size_t>(i)];
+        total_planned_neural += std::max(0, c.planned_neural_k);
         const int avail = std::min<int>({
             c.room,
             static_cast<int>(c.tokens.size()),
             static_cast<int>(c.cum_survival.size())
         });
-        bool win = false;
         if (c.eligible && avail >= min_copy_k) {
             double copy_useful = 0.0;
             int good_prefix = 0;
@@ -323,44 +331,65 @@ inline FrontCopyPlanSummary plan_front_multislot_copies(
                 std::min(static_cast<double>(std::max(0, c.planned_neural_k)),
                          static_cast<double>(std::max(0.0f, c.expected_neural_acc))));
             if (good_prefix >= min_copy_k && copy_useful >= neural_baseline + front_margin) {
-                win = true;
+                is_winner[static_cast<size_t>(i)] = 1u;
+                max_useful[static_cast<size_t>(i)] = good_prefix;
             }
         }
-        if (win) {
-            is_winner[static_cast<size_t>(i)] = 1u;
-        } else {
-            reserved_neural_rows += std::max(0, c.planned_neural_k);
+    }
+
+    // 2. Atomically admit copy winners at `min_copy_k` rows while preserving full `planned_neural_k`
+    //    for every non-admitted slot and `B + sum_admitted(alloc_k) + sum_rest(planned_neural_k) <= verify_limit`.
+    //    Winners whose net delta `(min_copy_k - planned_neural_k) <= 0` free or preserve rows;
+    //    positive-delta winners are ranked by first-`min_copy_k` survival sum with epoch-rotated tie-break.
+    const int row_budget = verify_limit - B;
+    const int rot = (B > 0) ? static_cast<int>(epoch % static_cast<uint64_t>(B)) : 0;
+    std::vector<uint8_t> admitted(static_cast<size_t>(B), 0u);
+    std::vector<int> alloc_k(static_cast<size_t>(B), 0);
+    int reserved_rows = total_planned_neural;
+
+    struct SeedCand {
+        int    idx;
+        int    delta;
+        double seed_surv;
+        int    tie;
+    };
+    std::vector<SeedCand> seed_cands;
+    seed_cands.reserve(static_cast<size_t>(B));
+    for (int i = 0; i < B; ++i) {
+        if (!is_winner[static_cast<size_t>(i)]) continue;
+        double ssum = 0.0;
+        for (int j = 0; j < min_copy_k; ++j) ssum += static_cast<double>(cands[static_cast<size_t>(i)].cum_survival[static_cast<size_t>(j)]);
+        const int delta = min_copy_k - std::max(0, cands[static_cast<size_t>(i)].planned_neural_k);
+        seed_cands.push_back({i, delta, ssum, (i - rot + B) % B});
+    }
+    // Admit row-saving / row-neutral winners first so they release headroom for others.
+    std::sort(seed_cands.begin(), seed_cands.end(), [](const SeedCand& a, const SeedCand& b) {
+        const bool a_nonpos = (a.delta <= 0);
+        const bool b_nonpos = (b.delta <= 0);
+        if (a_nonpos != b_nonpos) return a_nonpos;
+        if (std::fabs(a.seed_surv - b.seed_surv) > 1e-4) return a.seed_surv > b.seed_surv;
+        return a.tie < b.tie;
+    });
+    for (const auto& sc : seed_cands) {
+        // Row-saving/row-neutral swaps (delta <= 0) strictly reduce or preserve total reserved rows,
+        // so always admit them even when the initial neural reservation exceeded row_budget.
+        if (sc.delta <= 0 || reserved_rows + sc.delta <= row_budget) {
+            admitted[static_cast<size_t>(sc.idx)] = 1u;
+            alloc_k[static_cast<size_t>(sc.idx)] = min_copy_k;
+            reserved_rows += sc.delta;
         }
     }
 
-    // 2. Allocate remaining verify rows (after mandatory B roots and non-winner neural caps)
-    //    across copy winners by highest next-token survival, with epoch-rotated fairness tie-break.
-    int spare_rows = verify_limit - B - reserved_neural_rows;
-    if (spare_rows < 0) spare_rows = 0;
-
-    std::vector<int> alloc_k(static_cast<size_t>(B), 0);
-    std::vector<int> max_useful(static_cast<size_t>(B), 0);
-    for (int i = 0; i < B; ++i) {
-        if (!is_winner[static_cast<size_t>(i)]) continue;
-        const auto& c = cands[static_cast<size_t>(i)];
-        const int avail = std::min<int>({
-            c.room,
-            static_cast<int>(c.tokens.size()),
-            static_cast<int>(c.cum_survival.size())
-        });
-        int g = 0;
-        while (g < avail && c.cum_survival[static_cast<size_t>(g)] >= row_worth) ++g;
-        max_useful[static_cast<size_t>(i)] = g;
-    }
-
-    const int rot = (B > 0) ? static_cast<int>(epoch % static_cast<uint64_t>(B)) : 0;
+    // 3. Distribute remaining spare rows across admitted copy winners by highest next-token
+    //    survival, with shallower-depth then epoch-rotated tie-break.
+    int spare_rows = std::max(0, row_budget - reserved_rows);
     while (spare_rows > 0) {
         int best_i = -1;
         float best_s = -1.0f;
         int best_k = kMaxStagedRows + 1;
         int best_tie = B + 1;
         for (int i = 0; i < B; ++i) {
-            if (!is_winner[static_cast<size_t>(i)]) continue;
+            if (!admitted[static_cast<size_t>(i)]) continue;
             const int cur = alloc_k[static_cast<size_t>(i)];
             if (cur >= max_useful[static_cast<size_t>(i)]) continue;
             const float s = cands[static_cast<size_t>(i)].cum_survival[static_cast<size_t>(cur)];
@@ -383,11 +412,10 @@ inline FrontCopyPlanSummary plan_front_multislot_copies(
         --spare_rows;
     }
 
-    // 3. Finalize winners that received at least min_copy_k drafts; any winner squeezed below
-    //    min_copy_k cleanly falls back to neural drafting.
+    // 4. Finalize admitted winners; non-admitted slots keep their neural budget cleanly.
     for (int i = 0; i < B; ++i) {
         const int k = alloc_k[static_cast<size_t>(i)];
-        if (is_winner[static_cast<size_t>(i)] && k >= min_copy_k) {
+        if (admitted[static_cast<size_t>(i)] && k >= min_copy_k) {
             const auto& c = cands[static_cast<size_t>(i)];
             auto& d = out_decisions[static_cast<size_t>(i)];
             d.bypass_neural = true;
@@ -397,6 +425,125 @@ inline FrontCopyPlanSummary plan_front_multislot_copies(
             ++summary.winners;
             summary.total_copy_rows += k;
         } else {
+            ++summary.remaining_neural;
+        }
+    }
+    summary.all_slots_bypass = (summary.winners == B && B > 0);
+    return summary;
+}
+
+// Materialize already-previewed read-only copies onto slots that `plan_before_draft` left
+// unselected (`neural_slot_k[i] == 0`), guaranteeing preview == compaction == execution and
+// `B + sum(neural_slot_k) + sum(chosen_k) <= verify_limit`.
+inline FrontCopyPlanSummary materialize_unselected_copy_previews(
+    const std::vector<FrontCopyCandidate>& previews,
+    const std::vector<int>& neural_slot_k,
+    int verify_limit,
+    int min_copy_k,
+    float row_worth,
+    uint64_t epoch,
+    std::vector<FrontCopyDecision>& out_decisions
+) {
+    const int B = static_cast<int>(previews.size());
+    out_decisions.assign(static_cast<size_t>(B), FrontCopyDecision{});
+    FrontCopyPlanSummary summary{};
+    if (B <= 0 || static_cast<int>(neural_slot_k.size()) != B || verify_limit <= B) {
+        summary.remaining_neural = B;
+        return summary;
+    }
+
+    int used_neural_rows = 0;
+    std::vector<uint8_t> cand_ok(static_cast<size_t>(B), 0u);
+    std::vector<int> max_useful(static_cast<size_t>(B), 0);
+    for (int i = 0; i < B; ++i) {
+        const int nk = std::max(0, neural_slot_k[static_cast<size_t>(i)]);
+        used_neural_rows += nk;
+        if (nk > 0) continue;
+        const auto& c = previews[static_cast<size_t>(i)];
+        const int avail = std::min<int>({
+            c.room,
+            static_cast<int>(c.tokens.size()),
+            static_cast<int>(c.cum_survival.size())
+        });
+        if (!c.eligible || avail < min_copy_k) continue;
+        int g = 0;
+        while (g < avail && c.cum_survival[static_cast<size_t>(g)] >= row_worth) ++g;
+        if (g >= min_copy_k) {
+            cand_ok[static_cast<size_t>(i)] = 1u;
+            max_useful[static_cast<size_t>(i)] = g;
+        }
+    }
+
+    int spare_rows = std::max(0, verify_limit - B - used_neural_rows);
+    const int rot = static_cast<int>(epoch % static_cast<uint64_t>(B));
+
+    struct SeedCand {
+        int    idx;
+        double seed_surv;
+        int    tie;
+    };
+    std::vector<SeedCand> seeds;
+    seeds.reserve(static_cast<size_t>(B));
+    for (int i = 0; i < B; ++i) {
+        if (!cand_ok[static_cast<size_t>(i)]) continue;
+        double ssum = 0.0;
+        for (int j = 0; j < min_copy_k; ++j) ssum += static_cast<double>(previews[static_cast<size_t>(i)].cum_survival[static_cast<size_t>(j)]);
+        seeds.push_back({i, ssum, (i - rot + B) % B});
+    }
+    std::sort(seeds.begin(), seeds.end(), [](const SeedCand& a, const SeedCand& b) {
+        if (std::fabs(a.seed_surv - b.seed_surv) > 1e-4) return a.seed_surv > b.seed_surv;
+        return a.tie < b.tie;
+    });
+
+    std::vector<uint8_t> admitted(static_cast<size_t>(B), 0u);
+    std::vector<int> alloc_k(static_cast<size_t>(B), 0);
+    for (const auto& sc : seeds) {
+        if (spare_rows < min_copy_k) break;
+        admitted[static_cast<size_t>(sc.idx)] = 1u;
+        alloc_k[static_cast<size_t>(sc.idx)] = min_copy_k;
+        spare_rows -= min_copy_k;
+    }
+
+    while (spare_rows > 0) {
+        int best_i = -1;
+        float best_s = -1.0f;
+        int best_k = kMaxStagedRows + 1;
+        int best_tie = B + 1;
+        for (int i = 0; i < B; ++i) {
+            if (!admitted[static_cast<size_t>(i)]) continue;
+            const int cur = alloc_k[static_cast<size_t>(i)];
+            if (cur >= max_useful[static_cast<size_t>(i)]) continue;
+            const float s = previews[static_cast<size_t>(i)].cum_survival[static_cast<size_t>(cur)];
+            const int tie = (i - rot + B) % B;
+            const bool better =
+                (best_i < 0) ||
+                (s > best_s + 1e-4f) ||
+                (std::fabs(s - best_s) <= 1e-4f &&
+                 (cur < best_k || (cur == best_k && tie < best_tie)));
+            if (better) {
+                best_i = i;
+                best_s = s;
+                best_k = cur;
+                best_tie = tie;
+            }
+        }
+        if (best_i < 0) break;
+        ++alloc_k[static_cast<size_t>(best_i)];
+        --spare_rows;
+    }
+
+    for (int i = 0; i < B; ++i) {
+        const int k = alloc_k[static_cast<size_t>(i)];
+        if (admitted[static_cast<size_t>(i)] && k >= min_copy_k) {
+            const auto& c = previews[static_cast<size_t>(i)];
+            auto& d = out_decisions[static_cast<size_t>(i)];
+            d.bypass_neural = true;
+            d.chosen_k = k;
+            d.tokens.assign(c.tokens.begin(), c.tokens.begin() + k);
+            d.cum_survival.assign(c.cum_survival.begin(), c.cum_survival.begin() + k);
+            ++summary.winners;
+            summary.total_copy_rows += k;
+        } else if (neural_slot_k[static_cast<size_t>(i)] > 0) {
             ++summary.remaining_neural;
         }
     }

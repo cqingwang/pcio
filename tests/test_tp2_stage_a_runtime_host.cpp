@@ -226,12 +226,14 @@ static void test_stage_a_gates_and_env_resolution() {
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(4, false));
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(4, true));
 
-    // Stage A CUDA graph gate: W=3/W=4 untouched, W=2 offload eager by default, opt-in via env
+    // Stage A CUDA graph gate: W=3/W=4 untouched, W<=2 offload CUDA Graph on by default ("0" forces eager)
     REQ_CHECK(sa::effective_cuda_graph_enabled(true, false, nullptr));
     REQ_CHECK(!sa::effective_cuda_graph_enabled(false, false, "1"));
-    REQ_CHECK(!sa::effective_cuda_graph_enabled(true, true, nullptr));
+    REQ_CHECK(sa::effective_cuda_graph_enabled(true, true, nullptr));
+    REQ_CHECK(sa::effective_cuda_graph_enabled(true, true, ""));
     REQ_CHECK(!sa::effective_cuda_graph_enabled(true, true, "0"));
     REQ_CHECK(sa::effective_cuda_graph_enabled(true, true, "1"));
+    REQ_CHECK(!sa::effective_cuda_graph_enabled(false, true, nullptr));
     REQ_CHECK(!sa::effective_cuda_graph_enabled(false, true, "1"));
 
     // Defaults and clamping
@@ -246,6 +248,17 @@ static void test_stage_a_gates_and_env_resolution() {
     REQ_CHECK(sa::resolve_tp2_avg_cap("999") == 384u);
     REQ_CHECK(sa::resolve_tp2_avg_cap("240") == 240u);
     REQ_CHECK(sa::resolve_tp2_avg_cap("notanumber") == 267u);
+
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", nullptr) == 0u);
+    for (const char* raw : {"", "0", "-1", " -1", "2048MiB"}) {
+        REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", raw) == 0u);
+    }
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "AUTO", "2048") == 2048u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", "8192") == 8192u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", "8193") == 8192u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "252", "2048") == 0u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, nullptr, "2048") == 0u);
+    for (int world : {1, 3, 4}) REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(world, "auto", "2048") == 0u);
 
     // Pool mode selector: Mode A (`HybridCudaMallocHostNuma`) default ON, Mode B clean fallback
     REQ_CHECK(sa::resolve_tp2_pool_mode(nullptr) == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
@@ -319,6 +332,9 @@ static void test_stage_a_gates_and_env_resolution() {
         REQ_CHECK(auto_cap == 255u);
         static_assert(sa::auto_headroom_mib(1) == 8704ULL && sa::auto_headroom_mib(2) == 9728ULL);
         static_assert(sa::auto_headroom_mib(1, true) == 8832ULL && sa::auto_headroom_mib(2, true) == 9728ULL && sa::auto_headroom_mib(4, true) == 8704ULL);
+        static_assert(sa::auto_headroom_mib(2, false, false) == 8704ULL && sa::auto_headroom_mib(2, true, false) == 8704ULL);
+        static_assert(sa::auto_headroom_mib(1, false, false) == 7680ULL && sa::auto_headroom_mib(1, true, false) == 7808ULL);
+        static_assert(sa::auto_headroom_mib(4, false, false) == 8704ULL);
         // Two nodes leave 1 GiB more: three places of 9 MiB per layer fewer.
         REQ_CHECK(auto_cap - sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b, sa::auto_headroom_mib(2)) <= 3u);
         const uint64_t auto_res_b = static_cast<uint64_t>(auto_cap) * 40ULL * slot_b;
@@ -753,6 +769,15 @@ static void test_budget_counts_engram_buffers() {
         const auto total = sa::solve_common_auto_total_slots(now.data(), world, profile, writable);
         REQ_CHECK(total == sa::solve_common_auto_total_slots(old.data(), world, profile, writable));
         REQ_CHECK(total > sa::solve_common_auto_total_slots(raised.data(), world, profile, writable));
+
+        // With the same admission floor, only the two-node plan gives up slots for extra headroom.
+        auto extra = now;
+        for (int rank = 0; rank < world; ++rank) {
+            extra[rank].target_headroom_mib += sa::resolve_tp2_extra_headroom_mib(world, "auto", "2048");
+        }
+        const auto fewer = sa::solve_common_auto_total_slots(extra.data(), world, profile, writable);
+        REQ_CHECK(world == 2 ? fewer > 0u && fewer < total : fewer == total);
+        if (world == 2) REQ_CHECK(extra[0].fits(fewer, profile) && extra[1].fits(fewer, profile));
     }
     // With DS41_TP1_ROTATE_SLOTS, 8 slots of each layer lie in slabs of their own. The slabs of the layers are shorter, so others of them
     // fit into the display memory. An automatic plan knows that. A fixed cap that starts without these slots may not start with them:
@@ -1136,6 +1161,139 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
     sa_pair[1] = make_base_agreement(2u);
     ds41::apply_tp2_residency_startup_agreement(sa_pair[1], dig_r1_rev);
     REQ_CHECK(!ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
+
+    // Verify pipelined ping-pong Mode A preload matches non-pipelined Mode A bit-for-bit,
+    // enforces wait-before-reuse across halves, handles 1-slot fallback, and always drains on error.
+    {
+        auto run_pipelined = [&](uint32_t staging_slots, uint32_t fail_on_copy_call) {
+            constexpr uint64_t kSlotBytes = 65536ULL;
+            const auto idx = make_synthetic_expb_index(0u, 2u, kSlotBytes, false);
+            std::array<uint32_t, tp2::kNumLayers> caps{};
+            for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) caps[l] = (l % 3u == 0u) ? 13u : 7u;
+
+            tp2::Tp2HostNumaSlab stg_ref{}, stg_pipe{}, pad_slab{};
+            REQ_CHECK(stg_ref.alloc(static_cast<size_t>(staging_slots * kSlotBytes), false, true));
+            REQ_CHECK(stg_pipe.alloc(static_cast<size_t>(staging_slots * kSlotBytes), false, true));
+            REQ_CHECK(pad_slab.alloc(tp2::kPageBytes, true, true));
+
+            std::array<std::vector<uint8_t>, tp2::kNumLayers> res_ref{}, res_pipe{};
+            auto make_backing = [&](std::array<std::vector<uint8_t>, tp2::kNumLayers>& res,
+                                    tp2::Tp2HostNumaSlab& stg) {
+                tp2::Tp2PoolBacking b{};
+                b.mode                   = tp2::PoolBackingMode::HybridCudaMallocHostNuma;
+                b.slot_bytes             = kSlotBytes;
+                b.file_data_offset       = idx.hdr.data_offset;
+                b.demand_staging_base    = stg.bytes_ptr();
+                b.demand_staging_slots   = staging_slots;
+                b.demand_staging_buf_idx = sa::kModeAStagingBufIdx;
+                b.resident_is_device_mem = false;
+                for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
+                    res[l].assign(static_cast<size_t>(caps[l]) * static_cast<size_t>(kSlotBytes), 0u);
+                    b.resident_layer_bases[l] = res[l].data();
+                }
+                return b;
+            };
+
+            auto sim_read = [&](uint64_t file_off, void* dst, uint32_t len) -> bool {
+                REQ_CHECK(len == kSlotBytes);
+                const uint64_t rel = (file_off - idx.hdr.data_offset) / kSlotBytes;
+                const uint32_t l = static_cast<uint32_t>(rel / tp2::kNumExperts);
+                const uint32_t ds = static_cast<uint32_t>(rel % tp2::kNumExperts);
+                const uint8_t tag = static_cast<uint8_t>(((l * 29u) ^ (ds * 13u) ^ 0x5Au) & 0xFFu);
+                std::memset(dst, tag, len);
+                return true;
+            };
+
+            auto init_uring = [&](tp2::Tp2NvmeUringEngine& u, tp2::Tp2HostNumaSlab& stg) {
+                std::vector<tp2::RegisteredBufDesc> bufs;
+                REQ_CHECK(sa::build_mode_a_registered_buffers(stg, pad_slab, bufs));
+                tp2::Tp2NvmeEngineConfig ucfg{};
+                ucfg.enable_apst_keepalive = false;
+                REQ_CHECK(u.init(ucfg, std::make_unique<tp2::SimUringBackend>(sim_read),
+                                 bufs, sa::kModeAPadBufIdx, pad_slab.data()));
+            };
+
+            tp2::Tp2PoolBacking b_ref = make_backing(res_ref, stg_ref);
+            tp2::Tp2PoolBacking b_pipe = make_backing(res_pipe, stg_pipe);
+            tp2::Tp2NvmeUringEngine u_ref{}, u_pipe{};
+            init_uring(u_ref, stg_ref);
+            init_uring(u_pipe, stg_pipe);
+
+            auto st_ref = std::make_unique<tp2::Tp2SplitSlotTable>();
+            auto st_pipe = std::make_unique<tp2::Tp2SplitSlotTable>();
+            tp2::Tp2ExpertCacheDir cd_ref{}, cd_pipe{};
+            uint64_t dig_ref = 0ULL, dig_pipe = 0ULL;
+            std::string err;
+
+            REQ_CHECK(sa::preload_mode_a_residency_from_expb(
+                idx, caps, 4096u, u_ref, b_ref, *st_ref, cd_ref, dig_ref,
+                [](uint8_t* dst, const uint8_t* src, size_t n) -> bool {
+                    std::memcpy(dst, src, n);
+                    return true;
+                },
+                &err));
+
+            const uint32_t halves = staging_slots >= 2u ? 2u : 1u;
+            const uint32_t half_slots = std::min<uint32_t>(staging_slots, 16u) / halves;
+            bool busy[2] = {false, false};
+            std::vector<uint32_t> marked_halves;
+            uint32_t waits = 0u, drains = 0u, copies = 0u;
+
+            const bool ok = sa::preload_mode_a_residency_from_expb_pipelined(
+                idx, caps, 4096u, u_pipe, b_pipe, *st_pipe, cd_pipe, dig_pipe,
+                [&](uint8_t* dst, const uint8_t* src, size_t n) -> bool {
+                    ++copies;
+                    if (fail_on_copy_call != 0u && copies == fail_on_copy_call) return false;
+                    // Verify `src` belongs to a half that is NOT currently busy (wait ran before overwrite).
+                    const uintptr_t off = static_cast<uintptr_t>(src - stg_pipe.bytes_ptr());
+                    const uint32_t slot_idx = static_cast<uint32_t>(off / kSlotBytes);
+                    const uint32_t h = slot_idx / half_slots;
+                    REQ_CHECK(h < halves && !busy[h]);
+                    std::memcpy(dst, src, n);
+                    return true;
+                },
+                [&](uint32_t h) -> bool {
+                    REQ_CHECK(h < halves && busy[h]);
+                    busy[h] = false;
+                    ++waits;
+                    return true;
+                },
+                [&](uint32_t h) -> bool {
+                    REQ_CHECK(h < halves && !busy[h]);
+                    busy[h] = true;
+                    marked_halves.push_back(h);
+                    return true;
+                },
+                [&]() -> bool {
+                    REQ_CHECK(!busy[0] && !busy[1]);
+                    ++drains;
+                    return true;
+                },
+                &err);
+
+            if (fail_on_copy_call == 0u) {
+                REQ_CHECK(ok && dig_pipe == dig_ref && res_pipe == res_ref);
+                REQ_CHECK(drains == 1u && waits == marked_halves.size());
+                if (halves == 2u) {
+                    REQ_CHECK(marked_halves.size() >= 4u);
+                    for (size_t i = 0u; i < marked_halves.size(); ++i) {
+                        REQ_CHECK(marked_halves[i] == static_cast<uint32_t>(i & 1u));
+                    }
+                }
+            } else {
+                REQ_CHECK(!ok && dig_pipe == 0ULL);
+                // Even on mid-stream error, any previously marked half must be waited and drained!
+                REQ_CHECK(!busy[0] && !busy[1] && drains == 1u);
+            }
+            u_ref.shutdown();
+            u_pipe.shutdown();
+        };
+
+        run_pipelined(16u, 0u);  // standard 16-slot staging -> 2 x 8 ping-pong
+        run_pipelined(8u, 0u);   // 8-slot staging -> 2 x 4 ping-pong
+        run_pipelined(1u, 0u);   // degenerate 1-slot staging -> 1 x 1 fallback
+        run_pipelined(16u, 15u); // injected mid-stream failure after half 0 marked -> must drain!
+    }
 }
 
 static void test_compact_votes_and_split_row_limit() {

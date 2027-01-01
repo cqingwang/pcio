@@ -33,6 +33,20 @@ def fixture(group, lane, turn):
     return prefix + f"The assigned lot number is {number}." + tail + " Respond with just the assigned lot number.", number
 
 
+OUTCOMES = ("exact", "checkpoint", "resume", "miss")
+
+
+def prefix_delta(before, after):
+    keys = {name: f'prefix_requests_total{{outcome="{name}"}}' for name in OUTCOMES}
+    if not any(k in before or k in after for k in keys.values()):
+        return None  # Engines without the optional prefix statistics API.
+    check(all(k in before and k in after for k in keys.values()), "incomplete prefix counters")
+    delta = {name: after[k] - before[k] for name, k in keys.items()}
+    check(min(delta.values()) >= 0, "prefix counter reset")
+    check(sum(delta.values()) == 4, "expected four prefix outcomes per batch")
+    return delta
+
+
 def batch(args, group, turn):
     questions = [fixture(group, i, turn) for i in range(4)]
     before = metrics(args.port)
@@ -54,7 +68,7 @@ def batch(args, group, turn):
     after = metrics(args.port)
     check(after["emitted_tokens_total"] - before["emitted_tokens_total"] ==
           sum(r["tokens"] for r in rows), "unexpected work during trial")
-    return rows
+    return rows, prefix_delta(before, after)
 
 
 def summarize(rows):
@@ -68,15 +82,25 @@ def summarize(rows):
 
 def main(args):
     phases = {"seed": [], "edit": [], "revisit": []}
+    outcomes = {phase: [] for phase in phases}
     digest = hashlib.sha256()
     for group, turns in [(0, (0, 1, 2)), (1, (0, 1, 2)), (2, (0, 1, 2)), (0, (3,))]:
         for turn in turns:
-            rows = batch(args, group, turn)
-            phases[("seed", "edit", "edit", "revisit")[turn]].extend(rows)
+            rows, counts = batch(args, group, turn)
+            phase = ("seed", "edit", "edit", "revisit")[turn]
+            phases[phase].extend(rows)
+            outcomes[phase].append(counts)
             for r in rows:
                 digest.update(hashlib.sha256(r["text"].encode()).digest())
     report = {phase: summarize(rows) for phase, rows in phases.items()}
     for phase, rows in phases.items():
+        batches = outcomes[phase]
+        # Aggregate counters cannot identify which concurrent lane had a checkpoint.
+        if all(b is not None for b in batches):
+            report[phase]["prefix_outcomes"] = {k: sum(b[k] for b in batches) for k in OUTCOMES}
+        else:
+            check(all(b is None for b in batches), "prefix reporting changed during run")
+            report[phase]["prefix_outcomes"] = None
         # pool.map preserves lane order in every four-request batch.
         report[phase]["lanes"] = [summarize(rows[i::4]) for i in range(4)]
     edits = report["edit"]

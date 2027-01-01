@@ -208,7 +208,7 @@ struct MultislotSyncStats {
 // digest tag is folded. When A1 is on,
 // all TP4 ranks must agree on A1 plus every effective policy that determines
 // early-seed eligibility, coalesced P17F prologue selection, commit bucket
-// size, sharded main_proj collectives, and dense FP4 readiness.
+// size, and sharded main_proj collectives.
 struct A1StartupAgreementConfig {
     bool prologue_commit_fix_on = false;
     bool p17f_fast_on = false;
@@ -217,8 +217,6 @@ struct A1StartupAgreementConfig {
     bool tc_decode_gemv_on = false;
     bool dspark_win_kv_on = false;
     bool shard_main_proj_on = false;
-    bool dspark_dense_fp4_want = false;
-    bool dspark_dense_fp4_ready = false;
     bool defer_dspark_seed_on = false;
     bool dspark_mtp2_demand_prune_on = false;
     bool graph_ring_argmax_on = false;
@@ -244,8 +242,7 @@ inline uint64_t fold_a1_startup_agreement(
         (cfg.tc_decode_gemv_on ? (1u << 3) : 0u) |
         (cfg.dspark_win_kv_on ? (1u << 4) : 0u) |
         (cfg.shard_main_proj_on ? (1u << 5) : 0u) |
-        (cfg.dspark_dense_fp4_want ? (1u << 6) : 0u) |
-        (cfg.dspark_dense_fp4_ready ? (1u << 7) : 0u) |
+        /* bits 6..7 reserved */
         (cfg.defer_dspark_seed_on ? (1u << 8) : 0u) |
         (cfg.dspark_mtp2_demand_prune_on ? (1u << 9) : 0u) |
         (cfg.graph_ring_argmax_on ? (1u << 10) : 0u);
@@ -292,7 +289,7 @@ inline uint64_t fold_dspark_fast_p17f_agreement(
 
 // Unconditional startup agreement for runtime collective-schedule flags that can
 // alter TP4 collective participation or comm_seq_ independently of A1:
-//   - early_work_effective_mask (may drop kDsparkSeed under TC GEMV / dense FP4)
+//   - early_work_effective_mask (may drop kDsparkSeed under TC GEMV)
 //   - graph_engram_split_on (selects host allgather vs GPU-ring allgather on L14)
 //   - graph_ring_argmax_on (selects GPU-ring argmax vs host allreduce_argmax)
 //   - cuda_graph_on (determines graph capture/replay vs eager collective schedule)
@@ -308,10 +305,7 @@ struct RuntimeCollectiveAgreeConfig {
     bool dspark_mtp2_demand_prune_on = true;
     int32_t dspark_mk_int8_tristate = -1; // -1=unset, 0=off, 1=explicit on
     bool dspark_mk_int8_ready = false;
-    bool dspark_mk_shortlist_1ag_ready = false;
     bool dspark_direct_mr_on = true;
-    bool dspark_dense_fp4_want = false;
-    bool dspark_dense_fp4_ready = false;
     bool tc_decode_gemv_on = true;
     bool decode_fused_on = true;
     int32_t c16_short_blk = 0;
@@ -338,9 +332,7 @@ inline uint64_t fold_runtime_collective_agreement(
         (cfg.dspark_graph_on ? (1u << 3) : 0u) |
         (cfg.dspark_ring_graph_on ? (1u << 4) : 0u) |
         (cfg.dspark_mtp2_demand_prune_on ? (1u << 5) : 0u) |
-        (cfg.dspark_mk_shortlist_1ag_ready ? (1u << 6) : 0u) |
-        (cfg.dspark_dense_fp4_want ? (1u << 7) : 0u) |
-        (cfg.dspark_dense_fp4_ready ? (1u << 8) : 0u) |
+        /* bits 6..8 reserved */
         (cfg.dspark_direct_mr_on ? (1u << 9) : 0u) |
         ((mk_tri_enc & 3u) << 10) |
         (cfg.dspark_mk_int8_ready ? (1u << 12) : 0u) |

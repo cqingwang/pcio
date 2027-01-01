@@ -31,7 +31,8 @@
 // "multi:1,16,50,128,129,150,126" prefills each of these prompts alone, then all of them in one batch
 // (600 rows here) with the head and prompt-length arguments the engine uses for batches of short
 // prompts. Rings of all layers, compressed KV, index keys, pending 2:1 rows, last hidden state, logits
-// and sampled tokens must match byte for byte (one BINV=1 prefill class, up to 2,048 rows).
+// and sampled tokens must match byte for byte (one BINV=1 prefill class, up to 2,048 rows by default,
+// up to 4,096 rows when DS41_FOLLOWUP_SHARED=1, or up to DS41_PREFILL_BATCH_CAP <= 8,192 when set).
 //
 // "sp:640,700,1024" is for the smallest sequence-parallel (SP) chunks. Each prompt runs alone with SP
 // and the CED trapezoid, then with DS41_SP_MIN_M above its length (every rank computes all rows), then
@@ -59,9 +60,11 @@
 #define main p24b_ced_tail_main
 #include "test_ced_tail_gpu.cu"
 #undef main
+#include "ds41_followup_pass.hpp"
 #include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_sched.hpp"
 #include "prefill_mock_agreement.hpp"
 
 #include <chrono>
@@ -1077,7 +1080,12 @@ std::vector<PromptState> run_prompts(Rig& rig, const std::vector<Prompt>& prompt
         tail.push_back(int(s.size()) - 1);
     }
     const int M = int(s.size());
-    CHECK_TRUE(M <= (n == 1 ? 16384 : ds41::kPrefillBatchMaxRows), "multi: more rows than the engine batches");
+    const int env_cap = ds41::followup_pass::runtime_batch_cap(
+        ds41::followup_pass::enabled_from_env(rig.ws[0].world_size()), ds41::prefill_batch_cap::from_env(), 16384);
+    const int batch_cap = ds41::prefill_batch_cap::effective_batch_cap(
+        env_cap, ds41::kPrefillBatchMaxRows, 16384,
+        ds41::prefill_batch_cap::runtime_tap_cap(env_cap, 16384), true);
+    CHECK_TRUE(M <= (n == 1 ? 16384 : batch_cap), "multi: more rows than the engine batches");
     const bool forced = n == 1 && from && M <= ds41::prefix_resume::kBinvSmallMaxM;
     rig.comm.reset_counters();
     rig.chunk_start = n == 1 ? pos[0] : 0;
@@ -1543,7 +1551,7 @@ int compare_shared(Rig& rig, const std::vector<int>& nums) {
         for (size_t r = 0; r < 4; ++r) d[r] = rig.rts[r].last_prefill_diag();
         for (const auto& x : d)
             CHECK_TRUE(x.sp_layers == d[0].sp_layers && (x.sp_layers > 0) == (rows >= sp_min), "shared: a pass took the wrong path");
-        CHECK_TRUE(cublaslt_gemms(d) == 0, "shared: a pass of <= 2,048 rows used cuBLASLt");
+        CHECK_TRUE(cublaslt_gemms(d) == 0, "shared: a pass within prefill_batch_max_tokens_ used cuBLASLt");
         return "sp=" + std::to_string(d[0].sp_layers) + " c4=" + std::to_string(d[0].c4_layers);
     };
     auto alone = [&](size_t k, const Prompt& p) { return std::move(run_prompts(rig, {p}, int(k), &base[k])[0]); };

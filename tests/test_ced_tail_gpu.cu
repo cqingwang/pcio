@@ -886,7 +886,6 @@ int main(int argc, char** argv) {
         const std::string path = "/tmp/ds41_p42d_" + std::to_string(getpid()) + ".bin";
         auto run = [&](bool candidate) {
             setenv("DS41_CED_P42D_FUSE_SHARED", candidate ? "1" : "0", 1);
-            setenv("DS41_CED_P42D_PERSIST_M32", candidate ? "1" : "0", 1);
             setenv("DS41_CED_W2_P24B_MIN_M", candidate ? "320" : "577", 1);
             setenv("DS41_PREFILL_INBAND_SHARED_W2", "1", 1);
             spawn_worker(argv[0], candidate ? "P42D" : "P24B", path.c_str(),

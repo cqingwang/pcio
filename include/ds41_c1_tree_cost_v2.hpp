@@ -40,6 +40,11 @@ struct TreeCostV2Config {
     static constexpr double kDefaultStepMs[kMaxM + 1] = {
         0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
     };
+    // Paired M=8 -> M=9 attention mHC sharding saving on TP4:
+    // 40 layers * (3/4) * 1,966,080 B = 58,982,400 B / 235,000 B/us = 251 us (0.251 ms).
+    static constexpr double kM9ShardedSavingMs     = 0.251;
+    // Incremental Stage A draft cost (K=7 -> K=8 body + rollout) already embedded in full-step step_ms[9].
+    static constexpr double kDefaultK8DraftMs      = 0.25;
     static constexpr double kDefaultSiblingMs      = 1.78;
     static constexpr double kDefaultContMs         = 1.89;
     static constexpr double kDefaultRenewalAlpha   = 1.00;
@@ -57,7 +62,7 @@ struct TreeCostV2Config {
     bool   closed_loop             = true;
     bool   bias_correct            = true;
     bool   plant_id                = false;
-    bool   k8_unlocked             = false; // DS41_C1_K8_UNLOCK_TP3 (three ranks): K=8 needs no 5% lead for its first try
+    bool   k8_unlocked             = false; // DS41_C1_K8_UNLOCK_TP3 (2/3 ranks) or DS41_W4_K8_UNLOCK (4 ranks): drops the untested K=8 option margin & uses the lower M=9 estimate
     bool   has_explicit_step_ms    = false; // True when DS41_C1_TREE_COST_V2_MS / DS41_C1_TREE_V2_STEP_MS parsed
     bool   has_explicit_sibling_ms = false; // True when DS41_C1_TREE_V2_SIBLING_MS parsed
     bool   has_explicit_cont_ms    = false; // True when DS41_C1_TREE_V2_CONT_MS parsed
@@ -257,6 +262,7 @@ struct TreeCostV2Config {
             if (parsed[i] < parsed[i - 1]) return false;
         }
         for (int i = 1; i <= kMaxM; ++i) step_ms[i] = parsed[i];
+        has_explicit_step_ms = true;
         return true;
     }
 
@@ -411,6 +417,42 @@ struct TreeCostV2Config {
         // cap copy-tail extrapolation by the measured M=7..8 increment so long copies are not cut short.
         const double tail_slope = std::max(0.25, std::min(tbl[kMaxM] - tbl[kMaxM - 1], tbl[kMaxM - 1] - tbl[kMaxM - 2]));
         return tbl[m] + extra * tail_slope;
+    }
+
+    // Paired incremental M=8 -> M=9 verify-only cost delta (excluding incremental draft cost `draft_ms`
+    // already embedded in full-step step_ms[9], and subtracting the 251 us attention mHC sharding
+    // saving when DS41_MHC_SHARDED_M9=1, step_ms[9] is not explicitly overridden, and no live
+    // plant_t_ms measurement is supplied).
+    double m9_verify_delta_ms(
+        bool m9_sharded = false,
+        double draft_ms = kDefaultK8DraftMs,
+        const double* plant_t_ms = nullptr
+    ) const noexcept {
+        const double t7 = primary_ms(7, plant_t_ms);
+        const double t8 = primary_ms(8, plant_t_ms);
+        const double raw_dt = std::max(0.25, t8 - t7);
+        const double d_sub = (std::isfinite(draft_ms) && draft_ms > 0.0)
+            ? std::min(draft_ms, std::max(0.0, raw_dt - 0.25))
+            : 0.0;
+        const double shard_sub = (m9_sharded && !has_explicit_step_ms && offload_world == 0 && plant_t_ms == nullptr)
+            ? kM9ShardedSavingMs
+            : 0.0;
+        return std::max(0.25, raw_dt - d_sub - shard_sub);
+    }
+
+    // Effective full-step M=9 duration for Stage B comparison (applies the 251 us mHC sharding
+    // saving when DS41_MHC_SHARDED_M9=1, step_ms[9] is not explicitly overridden, and no live
+    // plant_t_ms measurement is supplied).
+    double m9_verify_step_ms(
+        bool m9_sharded = false,
+        double kv_delta_ms = 0.0,
+        const double* plant_t_ms = nullptr
+    ) const noexcept {
+        const double kv = (std::isfinite(kv_delta_ms) && kv_delta_ms > 0.0) ? kv_delta_ms : 0.0;
+        const double shard_sub = (m9_sharded && !has_explicit_step_ms && offload_world == 0 && plant_t_ms == nullptr)
+            ? kM9ShardedSavingMs
+            : 0.0;
+        return std::max(1.0, primary_ms(8, plant_t_ms) - shard_sub + kv);
     }
 
     int64_t step_us(int k, int forks, int cont = 0, int64_t kv_delta_us = 0,

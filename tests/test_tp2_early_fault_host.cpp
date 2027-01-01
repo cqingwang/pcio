@@ -459,8 +459,9 @@ public:
     bool run_experts(int layer_id, const uint8_t* d_act_fp8, const uint8_t* d_act_scale, float* d_moe_out, int M, const int32_t* d_num_active,
                      std::string* err_out) {
         const bool use_eid_wave = true, one_w2 = false, run_shared = true;
+        const bool late_shared = late_shared_mode_, shared_beside = shared_beside_mode_;
         const int  I_rank = nvme_spec().inter_per_rank;
-        const auto finish_shared = [] { return true; };
+        const auto finish_shared = [&] { ++finish_shared_calls_; return !fail_finish_shared_; };
 #include "sweep_caller.inc"
         return false;
     }
@@ -470,6 +471,7 @@ public:
     struct {
         uint32_t* ring_fault_host = nullptr;
         std::function<void()> abort_transport, poison_ring;
+        std::function<bool()> ring_healthy_probe;
         void* tp2_wave_reset = nullptr;
         std::function<bool(bool, bool*, uint32_t, bool)> vote_bool;
         std::function<bool(const void*, void*, size_t, uint32_t)> allgather_host_small;
@@ -477,9 +479,11 @@ public:
     } comm_;
     uint32_t comm_seq_ = 0u;
     bool quarantined = false, forward_is_prefill_ = true;
+    bool late_shared_mode_ = false, shared_beside_mode_ = false, fail_finish_shared_ = false;
+    int  finish_shared_calls_ = 0;
     int  sm_count_ = 48, p16a_work_cap_ = 0;
-    FakeStream    main_stream, promo_stream;
-    cudaStream_t  stream_ = &main_stream, s_promo_ = &promo_stream;
+    FakeStream    main_stream, promo_stream, aux_stream;
+    cudaStream_t  stream_ = &main_stream, s_promo_ = &promo_stream, s_aux_ = &aux_stream;
     FakeEvent     bank_ev[2], promo_ev[4];
     cudaEvent_t   tp2_pf_bank_ev_[2] = {&bank_ev[0], &bank_ev[1]}, tp2_promo_ev_[4] = {&promo_ev[0], &promo_ev[1], &promo_ev[2], &promo_ev[3]};
     bool          tp2_promo_open_ = false;
@@ -575,6 +579,7 @@ struct Mesh {
     bool ring_healthy_probe() const { return *ring_fault == 0u; }
     bool retire_ar_gpu_read() { return true; }
     void mark_poisoned() { poisoned = true; }
+    void abort_after_vision_fault() { poisoned = true; }
     bool is_active() const { return true; }
     void note_collective_sync() {}
     bool hypercube_allgather_host_small(const void* mine, void* all, size_t bytes, uint32_t seq, bool allow_ring_fault, bool) {
@@ -595,6 +600,11 @@ struct ds41_engine_t {
     struct { uint32_t rank = 0u; } cfg;
     Mesh cluster;
     Ds41Tp4Runtime tp4_runtime;
+    struct {
+        bool has_bg_roce_pending_or_incomplete() const noexcept { return false; }
+        bool wait_bg_roce_done() noexcept { return true; }
+        void request_cancel_nonblocking() noexcept {}
+    } engram_store;
     bool fatal_faulted = false, terminal_fault = false;
     uint64_t nvme_offload_step_seq = 0u;
 };
@@ -911,11 +921,13 @@ struct End { // of one rank
     bool faulted = false, terminal = false, poisoned = false, refused = true, failed_read = false;
     std::vector<bool> answered;
     int      layers = 0;
+    int      shared_calls = 0;
     uint32_t seq    = 0u;
     uint64_t early  = 0u;
 };
 // `fault_at`: the request in which the plan strikes, -1 for none.
-std::array<End, 2> run(const Plan& p, const std::vector<Request>& requests, int fault_at) {
+std::array<End, 2> run(const Plan& p, const std::vector<Request>& requests, int fault_at,
+                       bool late_shared = false, bool shared_beside = false, bool fail_shared = false) {
     Wire wire;
     std::array<End, 2> end;
     std::vector<std::vector<uint64_t>> want;
@@ -923,6 +935,9 @@ std::array<End, 2> run(const Plan& p, const std::vector<Request>& requests, int 
     const auto node = [&](int me) {
         {
             Rank r(me, p, wire);
+            r.rt.late_shared_mode_ = late_shared;
+            r.rt.shared_beside_mode_ = shared_beside;
+            r.rt.fail_finish_shared_ = fail_shared;
             End& e = end[static_cast<size_t>(me)];
             for (size_t i = 0u; i < requests.size(); ++i) {
                 r.armed = static_cast<int>(i) == fault_at;
@@ -941,6 +956,7 @@ std::array<End, 2> run(const Plan& p, const std::vector<Request>& requests, int 
             e.terminal = r.engine.terminal_fault;
             e.poisoned = r.engine.cluster.poisoned;
             e.layers   = r.layers_done;
+            e.shared_calls = r.rt.finish_shared_calls_;
             e.seq      = r.rt.comm_seq_;
             e.early    = r.rt.tp2_early_w13_used_;
             e.failed_read = r.failed_read;
@@ -1011,6 +1027,25 @@ int main() {
         }
     }
     check("without a fault");
+
+    // Late shared completion (CSR-before-shared path in sweep_caller.inc): bit-exact answers and fail-closed on shared error.
+    for (const bool beside : {false, true}) {
+        Plan p{};
+        p.seed = 42u; p.early = false; p.beside = false; p.few = false;
+        const auto ok_end = run(p, {{42u, 100, 50}, {92u, 170, 800}}, -1, /*late_shared=*/true, beside, /*fail_shared=*/false);
+        for (const End& e : ok_end) {
+            if (e.faulted || !e.answered[0] || !e.answered[1] || e.shared_calls != 2 * kLayers) {
+                violation("late_shared normal run failed or miscounted finish_shared");
+            }
+        }
+        const auto fail_end = run(p, {{42u, 100, 50}}, -1, /*late_shared=*/true, beside, /*fail_shared=*/true);
+        for (const End& e : fail_end) {
+            if (e.answered[0] || e.shared_calls != 1) {
+                violation("late_shared failed finish_shared did not fail closed immediately");
+            }
+        }
+    }
+    check("late_shared");
 
     const auto all = plans(10u);
     int hits = 0;

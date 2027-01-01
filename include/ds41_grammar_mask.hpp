@@ -37,10 +37,10 @@ inline constexpr TokenFilter kRedrawTestFilters[] = {{0.95f, 0, 0.0f}, {0.9f, 0,
 
 // Rank 0 settles top_p, top_k and min_p from the eight best logits of a row where they are enough (DS41_FILTER_SHORTLIST=0: always
 // from the whole row). The tokens are the same, so the ranks need not agree on it.
-// Off by default with three nodes: it has not run there.
+// On by default across W in 1..4.
 inline bool env_filter_short_list(int world_size) noexcept {
     const char* v = std::getenv("DS41_FILTER_SHORTLIST");
-    return v && *v ? std::strcmp(v, "0") != 0 : world_size == 1 || world_size == 2 || world_size == 4;
+    return v && *v ? std::strcmp(v, "0") != 0 : (world_size >= 1 && world_size <= 4);
 }
 
 // StartupAgreement::settings: every rank draws rows again and gathers their logits, so all of them or none must be able to

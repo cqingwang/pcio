@@ -1,7 +1,9 @@
 #pragma once
 
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_rdma.hpp"
+#include "ds41_sched_fifo_guard.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <atomic>
@@ -115,7 +117,10 @@ inline constexpr size_t   kGpuDirectRingMoeAgRowBytes     = 5280u; // MoE x_fp8 
 inline constexpr size_t   kRingSlotTxBytes                = 36u * 1024u * 1024u; // 36 MiB/slot (3 x 12 MiB RS or 4 x 9 MiB A2A!)
 inline constexpr size_t   kRingSlotRxBytes                = 12u * 1024u * 1024u; // 12 MiB/peer/slot (single-chunk 4-band W2 & packed MoE AG!)
 inline constexpr size_t   kRingSlotAuxBytes               = 3u * 1024u * 1024u;  // 3 MiB own BF16 quarter aux (covers full 12 MiB slot!)
-inline constexpr size_t   kGpuDirectRing1CtaBytesMax      = 32768u;              // 32 KiB 1-CTA byte AllGather fast-path cap
+inline constexpr size_t   kGpuDirectRing1CtaBytesMax         = 32768u;              // 32 KiB 1-CTA byte AllGather fast-path cap
+inline constexpr size_t   kGpuDirectRing1CtaF32MaxElems      = 10240u;              // 40 KiB (M<=2 @ H=5120) 1-CTA FP32 AllReduce cap
+inline constexpr size_t   kGpuDirectRing1CtaBf16MaxElems     = 20480u;              // 40 KiB/rank 1-CTA BF16 AllGather cap
+inline constexpr size_t   kGpuDirectRing1CtaOverrideMaxBytes = 65536u;              // 64 KiB safe upper cap for opt-in override
 inline constexpr size_t   kGpuDirectRingWaitL2PfMaxBytes  = 8u * 1024u * 1024u;  // 8 MiB per wait-warp L2 prefetch span (<= 16 MiB across 2 spans)
 inline constexpr uint32_t kGpuDirectRingWaitL2PfPollLines = 64u;                 // Check wait flag every 64 cache lines (8 KiB) per warp
 // Native 4-Wave Cut-Through Wormhole RoCE geometry on H = 5120.
@@ -124,7 +129,10 @@ inline constexpr uint32_t kRingWormholeNumWaves           = 4u;
 inline constexpr uint32_t kRingWormholeWaveCols           = 1280u;
 inline constexpr uint32_t kRingWormholeSubQuarterCols     = 320u;
 inline constexpr uint32_t kRingWormholeLowMMaxM           = 8u;
-inline constexpr uint32_t kRingWormholeHighMMaxM          = 192u; // == ds41::kMaxVerifyRows, slot capacity checked in ds41_wormhole_roce.hpp
+// 4-Wave Wormhole High-M capacity decoupled from ds41::kMaxVerifyRows (192):
+// fits inside existing 36 MiB TX / 6 MiB half-RX / 3 MiB AUX ring buffers up to 512 rows.
+// 2-Wave Wormhole stays strictly at its validated limits below.
+inline constexpr uint32_t kRingWormholeHighMMaxM          = 512u;
 // 2-Wave LPT-1K Cut-Through Wormhole RoCE geometry on H = 5120.
 //   - Symmetric 2560 + 2560 (subq = 640 + 640 cols): default for M = 9..32
 //   - Asymmetric 4096 + 1024 (subq = 1024 + 256 cols): optional for M = 6..8 (Wave-0 RS = 24..32 KiB dual-rail!)
@@ -203,8 +211,104 @@ DS41_RING_HD inline constexpr size_t ring_wormhole_2wave_tx_index(
            static_cast<size_t>(c_in_q);
 }
 
+struct Ring1CtaPolicy {
+    bool   override_active = false; // false => exact shipped per-op caps (32 KiB byte AG, 40 KiB FP32 AR & BF16 AG)
+    size_t max_bytes       = 0u;    // active byte cap when override_active == true (0 => multi-CTA everywhere)
+};
+
+// Parses `DS41_RING_1CTA_MAX_BYTES`:
+//   - unset, empty, or "0": shipped per-op defaults (override_active = false)
+//   - "off", "none", "disable": disable 1-CTA fast-path (override_active = true, max_bytes = 0)
+//   - integer in [1, 65536]: override 1-CTA crossover byte limit across byte AG, FP32 AR, BF16 AG
+//   - invalid value: sets *valid_out = false and preserves shipped defaults.
+inline Ring1CtaPolicy parse_ring_1cta_max_bytes_str(const char* env, bool* valid_out = nullptr) noexcept {
+    if (valid_out) *valid_out = true;
+    Ring1CtaPolicy pol{};
+    if (!env || env[0] == '\0') return pol;
+    while (*env != '\0' && (*env == ' ' || *env == '\t')) ++env;
+    if (*env == '\0') return pol;
+
+    auto ieq_trimmed = [](const char* s, const char* target) noexcept {
+        while (*s != '\0' && *target != '\0') {
+            char a = *s;
+            char b = *target;
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+            if (a != b) return false;
+            ++s;
+            ++target;
+        }
+        if (*target != '\0') return false;
+        while (*s == ' ' || *s == '\t') ++s;
+        return *s == '\0';
+    };
+
+    if (ieq_trimmed(env, "off") || ieq_trimmed(env, "none") || ieq_trimmed(env, "disable")) {
+        pol.override_active = true;
+        pol.max_bytes       = 0u;
+        return pol;
+    }
+    if (env[0] < '0' || env[0] > '9') {
+        if (valid_out) *valid_out = false;
+        return pol;
+    }
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(env, &end, 10);
+    if (!end || end == env) {
+        if (valid_out) *valid_out = false;
+        return pol;
+    }
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' || val > static_cast<unsigned long long>(kGpuDirectRing1CtaOverrideMaxBytes)) {
+        if (valid_out) *valid_out = false;
+        return pol;
+    }
+    if (val == 0ull) return pol; // 0 = shipped per-op defaults
+    pol.override_active = true;
+    pol.max_bytes       = static_cast<size_t>(val);
+    return pol;
+}
+
+inline Ring1CtaPolicy ring_1cta_policy_from_env() noexcept {
+    static const Ring1CtaPolicy pol = []() noexcept {
+        const char* raw = std::getenv("DS41_RING_1CTA_MAX_BYTES");
+        bool valid = true;
+        const Ring1CtaPolicy p = parse_ring_1cta_max_bytes_str(raw, &valid);
+        if (!valid) {
+            std::fprintf(stderr,
+                "[ds41_ring] invalid DS41_RING_1CTA_MAX_BYTES='%s' (expected 0, off, or 1..%zu); keeping default\n",
+                raw ? raw : "", kGpuDirectRing1CtaOverrideMaxBytes);
+        }
+        return p;
+    }();
+    return pol;
+}
+
 DS41_RING_HD inline constexpr bool ring_use_1cta_bytes_fastpath(size_t byte_count) noexcept {
     return byte_count > 0u && byte_count <= kGpuDirectRing1CtaBytesMax;
+}
+
+DS41_RING_HD inline constexpr bool ring_use_1cta_bytes_fastpath(size_t byte_count, Ring1CtaPolicy pol) noexcept {
+    if (pol.override_active) {
+        return byte_count > 0u && byte_count <= pol.max_bytes;
+    }
+    return ring_use_1cta_bytes_fastpath(byte_count);
+}
+
+DS41_RING_HD inline constexpr bool ring_use_1cta_f32_reduce(size_t elem_count, Ring1CtaPolicy pol) noexcept {
+    if (elem_count == 0u) return false;
+    if (pol.override_active) {
+        return elem_count <= (pol.max_bytes / sizeof(float));
+    }
+    return elem_count <= kGpuDirectRing1CtaF32MaxElems;
+}
+
+DS41_RING_HD inline constexpr bool ring_use_1cta_bf16_ag(size_t elem_count, Ring1CtaPolicy pol) noexcept {
+    if (elem_count == 0u) return false;
+    if (pol.override_active) {
+        return elem_count <= (pol.max_bytes / sizeof(uint16_t));
+    }
+    return elem_count <= kGpuDirectRing1CtaBf16MaxElems;
 }
 
 DS41_RING_HD inline constexpr uint32_t ring_1cta_bytes_threads(size_t byte_count) noexcept {
@@ -312,11 +416,40 @@ enum class GpuDirectRingOp : uint32_t {
     // Wave 0 is columns 0..3839, wave 1 the rest. `slot.reserved0 = ring_wormhole_2wave_pack_meta(M, 3840)`.
     // Both waves of a peer use the same rails, in order, so peer_rx_flag of wave 1 covers both.
     MESH3_2WAVE_F32_1HOP           = 15u,
+    // Arbitrary-owner 1-to-all byte broadcasts (generalizing BCAST_ROOT0_BYTES_1HOP to ranks 1..3
+    // for zero-padding owner-run transfers such as compact Layer-20 checkpoint frontier gathers).
+    BCAST_ROOT1_BYTES_1HOP         = 16u,
+    BCAST_ROOT2_BYTES_1HOP         = 17u,
+    BCAST_ROOT3_BYTES_1HOP         = 18u,
 };
+
+DS41_RING_HD inline constexpr GpuDirectRingOp ring_bcast_root_op(int root) noexcept {
+    switch (root) {
+        case 0: return GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP;
+        case 1: return GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP;
+        case 2: return GpuDirectRingOp::BCAST_ROOT2_BYTES_1HOP;
+        case 3: return GpuDirectRingOp::BCAST_ROOT3_BYTES_1HOP;
+        default: return GpuDirectRingOp::NONE;
+    }
+}
+
+DS41_RING_HD inline constexpr bool ring_is_bcast_root_op(GpuDirectRingOp op) noexcept {
+    return op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP ||
+           op == GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP ||
+           op == GpuDirectRingOp::BCAST_ROOT2_BYTES_1HOP ||
+           op == GpuDirectRingOp::BCAST_ROOT3_BYTES_1HOP;
+}
 
 // The only sender of a one-to-all op, -1 if every rank sends.
 DS41_RING_HD inline constexpr int ring_op_root(GpuDirectRingOp op) noexcept {
-    return op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP ? 0 : (op == GpuDirectRingOp::QTAIL_ROOT2_BF16 ? 2 : -1);
+    switch (op) {
+        case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP: return 0;
+        case GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP: return 1;
+        case GpuDirectRingOp::BCAST_ROOT2_BYTES_1HOP: return 2;
+        case GpuDirectRingOp::BCAST_ROOT3_BYTES_1HOP: return 3;
+        case GpuDirectRingOp::QTAIL_ROOT2_BF16:       return 2;
+        default:                                      return -1;
+    }
 }
 
 inline constexpr uint32_t kRingVarSliceMagic = 0x56415231u; // "VAR1"
@@ -1095,7 +1228,7 @@ DS41_RING_HD inline bool ring3_rsag_fits(size_t num_elems, size_t rx_capacity_by
 
 // Outer-shareable DMA barrier for ARM64 Grace/GB10 host->GPU visibility.
 inline void ring_host_to_gpu_dma_fence() noexcept {
-#if defined(__aarch64__) && !defined(__CUDACC__)
+#if defined(__aarch64__) && !defined(__CUDA_ARCH__)
     asm volatile("dmb osh" ::: "memory");
 #else
     std::atomic_thread_fence(std::memory_order_release);
@@ -1109,6 +1242,7 @@ inline uint64_t ring_host_load_acquire(const uint64_t* ptr) noexcept {
 
 inline void ring_host_store_release(uint64_t* ptr, uint64_t val) noexcept {
     __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 }
 
 inline uint32_t ring_host_load_acquire_u32(const uint32_t* ptr) noexcept {
@@ -1117,10 +1251,13 @@ inline uint32_t ring_host_load_acquire_u32(const uint32_t* ptr) noexcept {
 
 inline void ring_host_store_release_u32(uint32_t* ptr, uint32_t val) noexcept {
     __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 }
 
 inline uint32_t ring_host_or_release_u32(uint32_t* ptr, uint32_t mask) noexcept {
-    return __atomic_fetch_or(ptr, mask, __ATOMIC_RELEASE);
+    const uint32_t prev = __atomic_fetch_or(ptr, mask, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
+    return prev;
 }
 
 // Latch the first non-zero fault code (1..5) atomically without bitwise-ORing distinct codes.
@@ -1128,10 +1265,50 @@ inline uint32_t ring_host_latch_fault_release_u32(uint32_t* ptr, uint32_t code) 
     if (code == 0u) return ring_host_load_acquire_u32(ptr);
     uint32_t expected = 0u;
     if (__atomic_compare_exchange_n(ptr, &expected, code, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        ds41::arm64_dsb_sy();
         return 0u;
     }
     return expected;
 }
+
+// ============================================================================
+// Overflow-Safe Transfer Bounds & SCHED_FIFO RT-Budget Guards
+// ============================================================================
+inline constexpr bool ring_span_fits(size_t cap, size_t off, size_t nbytes) noexcept {
+    return off <= cap && nbytes <= (cap - off);
+}
+
+inline constexpr bool ring_u64_span_fits(uint64_t cap, uint64_t off, uint64_t nbytes) noexcept {
+    return off <= cap && nbytes <= (cap - off);
+}
+
+inline constexpr bool ring_addr_span_valid(uint64_t base, uint64_t len) noexcept {
+    return base != 0u && len > 0u && (len - 1u) <= (std::numeric_limits<uint64_t>::max() - base);
+}
+
+struct RingTransferSpan {
+    size_t slab_bytes = 0u;
+    size_t local_off  = 0u;
+    size_t remote_off = 0u;
+    size_t data_bytes = 0u;
+    size_t flag_off   = 0u;
+};
+
+inline constexpr bool ring_transfer_span_valid(const RingTransferSpan& s) noexcept {
+    if (s.slab_bytes == 0u) return false;
+    if ((s.flag_off & (alignof(uint64_t) - 1u)) != 0u) return false;
+    if (!ring_span_fits(s.slab_bytes, s.flag_off, sizeof(uint64_t))) return false;
+    if (s.data_bytes == 0u) return true;
+    if (s.data_bytes > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) return false;
+    return ring_span_fits(s.slab_bytes, s.local_off, s.data_bytes) &&
+           ring_span_fits(s.slab_bytes, s.remote_off, s.data_bytes);
+}
+
+using ds41::sched_guard::SchedFifoGuardReason;
+using ds41::sched_guard::sched_fifo_guard_reason_name;
+using ds41::sched_guard::SchedFifoDecision;
+using ds41::sched_guard::evaluate_sched_rt_runtime_str;
+using ds41::sched_guard::check_sched_fifo_guard;
 
 inline void ring_cpu_pause() noexcept {
 #if defined(__aarch64__)
@@ -1263,6 +1440,9 @@ DS41_RING_HD inline bool ring_slot_uses_direct_peer_flags(
         case GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP:
         case GpuDirectRingOp::WORMHOLE_LOW_M_1HOP_AR:
         case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT2_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT3_BYTES_1HOP:
             return true;
         case GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16: {
             const size_t M = static_cast<size_t>(slot->reserved0);
@@ -1303,6 +1483,8 @@ DS41_RING_HD inline bool ring3_op_uses_direct_peer_flags(
         case GpuDirectRingOp::ALLTOALL_FP8_1HOP:
         case GpuDirectRingOp::PREFILL_RS_F32_TO_BF16:
         case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT2_BYTES_1HOP:
         case GpuDirectRingOp::QTAIL_ROOT2_BF16:
         case GpuDirectRingOp::MESH3_2WAVE_F32_1HOP:
             return true;
@@ -1333,6 +1515,7 @@ DS41_RING_HD inline bool ring2_op_uses_direct_peer_flags(
         case GpuDirectRingOp::ALLTOALL_FP8_1HOP:
         case GpuDirectRingOp::PREFILL_RS_F32_TO_BF16:
         case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP:
             return true;
         case GpuDirectRingOp::RS_F32_AG_BF16_2ROUND:
             return ring2_rsag_fits(elem_count, rx_capacity_bytes);
@@ -1946,6 +2129,25 @@ private:
 //   - Dispatches all collective ops over `IRingTransport` with 50/50 RSBAL
 //   - Supports clean RAII shutdown and full uint64_t sequence wraparound
 // ============================================================================
+// Default per-operation peer/slot/send-drain timeout (ms): 5 s baseline, raised to 30 s
+// under DS41_LINK_GUARD=1 so long NVMe expert stalls on TP2/TP1 never trip false ring timeouts.
+inline constexpr uint32_t kGpuDirectRingDefaultOpTimeoutMs   = 5000u;
+inline constexpr uint32_t kGpuDirectRingLinkGuardOpTimeoutMs = 30000u;
+inline constexpr uint32_t kGpuDirectRingDefaultSendCreditSpins = 30000000u;
+
+constexpr uint32_t ring_op_timeout_ms(bool link_guard) noexcept {
+    return link_guard ? kGpuDirectRingLinkGuardOpTimeoutMs : kGpuDirectRingDefaultOpTimeoutMs;
+}
+
+#if defined(__CUDACC__)
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+constexpr uint32_t send_credit_backoff_ns(uint32_t spins) noexcept {
+    return (spins < 4096u) ? 16u : ((spins < 16384u) ? 256u : 1024u);
+}
+
 struct GpuDirectRingProxyConfig {
     int      rank               = 0;
     int      world_size         = static_cast<int>(kGpuDirectRingWorldSize);
@@ -1954,6 +2156,7 @@ struct GpuDirectRingProxyConfig {
     uint64_t idle_spin_ns       = kGpuDirectRingEngineIdleSpinNs;
     uint64_t rsag_helper_spin_ns = kGpuDirectRingRsagHelperSpinNs;
     uint32_t idle_sleep_us      = kGpuDirectRingIdleSleepUs;
+    uint32_t op_timeout_ms      = kGpuDirectRingDefaultOpTimeoutMs;
     bool     rsbal_enabled      = true;
     size_t   rsbal_min_bytes    = kGpuDirectRingRsbalMinBytes;
     size_t   inline_max_bytes   = kGpuDirectRingInlineMaxBytes;
@@ -1964,8 +2167,9 @@ struct GpuDirectRingProxyConfig {
     // Switchless four-rank ring only (opt-in, default 0): decode AllReduce gathers from this size on go
     // without the opposite-rank CPU relay (3S per rank, 0-ULP bit-identical).
     size_t   ring4_decode_ar_min_bytes = 0u;
-    // Switchless four-rank ring only: relay-free Paired-RS for decode Wormhole / RSAG Round 1 (opt-in, default false).
-    bool     ring4_wormhole_paired_rs = false;
+    // Switchless four-rank ring only: relay-free Paired-RS minimum total FP32 TX bytes for decode Wormhole / RSAG Round 1
+    // (0 = off, 1 = all sizes, default 675,840 B = M >= 33 rows at H=5120 FP32).
+    size_t   ring4_wormhole_paired_rs_min_bytes = 0u;
     bool     enable_direct_mr   = true;
     uint64_t initial_seq        = 0ull;
     size_t   ring4_ag_min_bytes  = 0u; // Ring4AgConfig; both are ignored unless the transport is a ring4
@@ -1993,6 +2197,87 @@ struct GpuDirectRingProxyStats {
     uint64_t rsag_helper_parks   = 0; // Number of helper condvar parks after idle spin expiry
 };
 
+// Lock-free fast-path wake latch for an idle/napping RDMA proxy thread.
+// Uses a seq_cst store-load Dekker pair so a caller waking an active/spinning
+// proxy never acquires a mutex or issues a syscall, while a sleeping proxy is
+// guaranteed never to miss a wake signal.
+class ProxyWakeLatch {
+public:
+    void reset() noexcept {
+        sleeping_.store(false, std::memory_order_release);
+        wake_seq_.store(0u, std::memory_order_release);
+        last_observed_wake_seq_ = 0u;
+        early_wakes_.store(0u, std::memory_order_relaxed);
+    }
+
+    // Called from any producer thread before issuing imminent GPU/RDMA work.
+    // Zero mutex/syscall when the proxy is already awake and spinning.
+    void wake_if_sleeping() noexcept {
+        wake_seq_.fetch_add(1u, std::memory_order_seq_cst);
+        if (!sleeping_.load(std::memory_order_seq_cst)) return;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+        }
+        cv_.notify_one();
+    }
+
+    // Called by stop() after setting `stop_requested = true`.
+    void notify_stop() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+        }
+        cv_.notify_all();
+    }
+
+    // Called exclusively by the proxy thread on real work activity.
+    void note_activity() noexcept {
+        last_observed_wake_seq_ = wake_seq_.load(std::memory_order_acquire);
+    }
+
+    // Called exclusively by the proxy thread to nap up to `sleep_us` microseconds.
+    // Returns true iff woken early by wake_if_sleeping() (not timeout or stop).
+    template <class StopPred>
+    bool wait_for_us(uint32_t sleep_us, StopPred&& stop_requested) noexcept {
+        const uint64_t cur_wake = wake_seq_.load(std::memory_order_acquire);
+        if (cur_wake != last_observed_wake_seq_) {
+            last_observed_wake_seq_ = cur_wake;
+            early_wakes_.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+        bool woken = false;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            sleeping_.store(true, std::memory_order_seq_cst);
+            cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
+                if (stop_requested()) return true;
+                const uint64_t w = wake_seq_.load(std::memory_order_seq_cst);
+                if (w != last_observed_wake_seq_) {
+                    woken = true;
+                    return true;
+                }
+                return false;
+            });
+            sleeping_.store(false, std::memory_order_release);
+        }
+        if (woken) {
+            last_observed_wake_seq_ = wake_seq_.load(std::memory_order_acquire);
+            early_wakes_.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return woken;
+    }
+
+    bool is_sleeping() const noexcept { return sleeping_.load(std::memory_order_acquire); }
+    uint64_t early_wake_count() const noexcept { return early_wakes_.load(std::memory_order_acquire); }
+
+private:
+    std::atomic<bool>       sleeping_{false};
+    std::atomic<uint64_t>   wake_seq_{0};
+    uint64_t                last_observed_wake_seq_ = 0u;
+    std::atomic<uint64_t>   early_wakes_{0};
+    std::mutex              mtx_;
+    std::condition_variable cv_;
+};
+
 class GpuDirectRingProxy {
 public:
     GpuDirectRingProxy();
@@ -2011,7 +2296,18 @@ public:
     bool direct_mr_active() const noexcept { return direct_mr_used_atomic_.load(std::memory_order_acquire); }
     bool quad_rail_active() const noexcept { return quad_rail_active_atomic_.load(std::memory_order_acquire); }
     size_t pairwise_min_bytes() const noexcept { return cfg_.pairwise_min_bytes; }
-    bool wait_direct_sends_drained(uint32_t timeout_ms = 5000u) const noexcept;
+    void set_op_timeout_ms(uint32_t ms) noexcept {
+        op_timeout_ms_.store(ms > 0u ? ms : kGpuDirectRingDefaultOpTimeoutMs, std::memory_order_release);
+    }
+    uint32_t op_timeout_ms() const noexcept {
+        return op_timeout_ms_.load(std::memory_order_acquire);
+    }
+    bool wait_direct_sends_drained(uint32_t timeout_ms = 0u) const noexcept;
+    // Lock-free fast-path wake for an idle/napping proxy before imminent GPU work.
+    // Zero mutex/syscall when proxy is already awake and spinning.
+    void wake_if_sleeping() noexcept;
+    bool is_sleeping() const noexcept { return wake_latch_.is_sleeping(); }
+    uint64_t early_wake_count() const noexcept { return wake_latch_.early_wake_count(); }
 
     GpuDirectRingProxyStats stats() const noexcept;
 
@@ -2039,6 +2335,10 @@ private:
     std::unique_ptr<RsagPool> rsag_pool_;
     size_t rsag_min_elems_ = 16384u;
     void reduce_rsag(const float* const src[4], uint16_t* dst, size_t count) noexcept;
+    void reduce_pair_add_f32(const float* a, const float* b, float* dst, size_t count) noexcept;
+    void reduce_pair_cross_bf16(
+        const float* own_lo, const float* own_hi, const float* cross_sum,
+        bool own_is_01, uint16_t* dst, size_t count) noexcept;
 
     void thread_main();
     uint32_t dispatch_slot(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
@@ -2063,7 +2363,7 @@ private:
     bool     reap_single_rail_cq(int pidx, uint32_t rail, uint64_t& reaped_out) noexcept;
     bool     reap_direct_send_cqes() noexcept;
     bool     reap_peer_send_cqes(int pidx, bool dual) noexcept;
-    bool     wait_slot_sends_free(uint32_t slot_idx, uint32_t timeout_ms = 5000u) noexcept;
+    bool     wait_slot_sends_free(uint32_t slot_idx, uint32_t timeout_ms = 0u) noexcept;
     bool     post_direct_peer_split(
         uint32_t slot_idx, int peer_rank, size_t local_off, size_t remote_off,
         size_t nbytes, size_t flag0_off, size_t flag1_off,
@@ -2107,6 +2407,7 @@ private:
     enum class Ring4Gather : uint8_t { BF16_OP, TWO_WAVE, FOUR_WAVE };
     bool ring4_native_ag(size_t nbytes) const noexcept;
     bool ring4_native_decode_ar(size_t nbytes) const noexcept;
+    bool ring4_paired_rs_active(size_t total_tx_bytes) const noexcept;
     void ring4_add_gather(
         GpuDirectRingSlot& slot, Ring4Steps& steps, Ring4Gather kind, int wave,
         size_t rx_byte_off, size_t nbytes, bool dual
@@ -2137,7 +2438,7 @@ private:
     bool                     is_ring4_           = false;
     size_t                   ring4_ag_min_       = 0u; // effective ring4_bf16_ag_min_bytes, 0: off
     size_t                   ring4_decode_ar_min_ = 0u; // effective ring4_decode_ar_min_bytes, 0: off
-    bool                     ring4_wh_paired_rs_ = false; // effective DS41_RING4_WORMHOLE_PAIRED_RS
+    size_t                   ring4_wh_paired_rs_min_ = 0u; // effective DS41_RING4_WORMHOLE_PAIRED_RS min total FP32 TX bytes, 0: off
     const uint8_t*           slab_base_ = nullptr;
     size_t                   slab_bytes_ = 0;
 
@@ -2155,9 +2456,10 @@ private:
 
     std::atomic<bool>        running_{false};
     std::atomic<bool>        stop_requested_{false};
-    std::mutex               wake_mtx_;
-    std::condition_variable  wake_cv_;
+    ProxyWakeLatch           wake_latch_;
     std::thread              worker_;
+
+    bool nap_wait_us(uint32_t sleep_us) noexcept;
 
     // Scratch buffers owned exclusively by the proxy thread for RS_F32_AG_BF16_2ROUND
     std::vector<float>       rs_rx_scratch_[kGpuDirectRingPeers];
@@ -2183,6 +2485,7 @@ private:
     std::atomic<uint64_t>    rsag_parallel_jobs_{0};
     std::atomic<uint64_t>    rsag_helper_spin_ns_{kGpuDirectRingRsagHelperSpinNs};
     std::atomic<uint64_t>    rsag_helper_parks_{0};
+    std::atomic<uint32_t>    op_timeout_ms_{kGpuDirectRingDefaultOpTimeoutMs};
 };
 
 // ============================================================================
@@ -2428,6 +2731,9 @@ inline size_t ring_host_payload_bytes(const GpuDirectRingSlot& slot, int from_ra
         case GpuDirectRingOp::ALLGATHER_BYTES_1HOP:
         case GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP:
         case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT2_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT3_BYTES_1HOP:
             return n;
         case GpuDirectRingOp::ALLTOALL_FP8_1HOP: {
             const size_t db = slot.dtype_bytes;
@@ -2801,7 +3107,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_device(
     GpuDirectRingControl* __restrict__ ctrl,
     GpuDirectRingSlot* __restrict__ slot,
     uint64_t next_seq,
-    uint32_t max_spin_iters = 20000000u
+    uint32_t max_spin_iters = kGpuDirectRingDefaultSendCreditSpins
 ) {
     if (ds41_ring_load_fault_device(ctrl) != 0u) return false;
     if (ctrl->direct_mr_enabled == 0u) return true;
@@ -2822,7 +3128,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_device(
             __threadfence_system();
             return false;
         }
-        __nanosleep(16u);
+        __nanosleep(send_credit_backoff_ns(spins));
     }
 }
 
@@ -2916,6 +3222,9 @@ __device__ __forceinline__ bool ds41_ring_slot_uses_direct_peer_flags_hbm(
         case GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP:
         case GpuDirectRingOp::WORMHOLE_LOW_M_1HOP_AR:
         case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT1_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT2_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT3_BYTES_1HOP:
             return true;
         case GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16: {
             const size_t M = static_cast<size_t>(ds->slot_M[sidx]);
@@ -2954,7 +3263,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
     GpuDirectRingSlot* __restrict__ slot,
     GpuRingDevState* __restrict__ ds,
     uint64_t next_seq,
-    uint32_t max_spin_iters = 20000000u
+    uint32_t max_spin_iters = kGpuDirectRingDefaultSendCreditSpins
 ) {
     const unsigned lane = threadIdx.x & 31u;
     if (lane == 0u) {
@@ -3015,7 +3324,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
             __syncwarp(0xFFFFFFFFu);
             return false;
         }
-        __nanosleep(16u);
+        __nanosleep(send_credit_backoff_ns(spins));
     }
 }
 
@@ -3028,7 +3337,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
     GpuDirectRingControl* __restrict__ ctrl,
     GpuRingDevState* __restrict__ ds,
     uint64_t next_seq,
-    uint32_t max_spin_iters = 20000000u
+    uint32_t max_spin_iters = kGpuDirectRingDefaultSendCreditSpins
 ) {
     const unsigned lane = threadIdx.x & 31u;
     int fast_state = 0; // 0 = need check, 1 = fast ok, -1 = fault, 2 = elected winner, 3 = follower
@@ -3117,7 +3426,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
 static __global__ void ds41_ring_wait_send_credit_1thread_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     GpuRingDevState* __restrict__ ds,
-    uint32_t max_spin_iters = 20000000u
+    uint32_t max_spin_iters = kGpuDirectRingDefaultSendCreditSpins
 ) {
     if (blockIdx.x != 0) return;
     if (blockDim.x >= 32) {
@@ -3163,7 +3472,7 @@ static __global__ void ds41_ring_reserve_tx_slot_kernel(
     uint64_t pad_zero_start_elem = 0ull,
     uint64_t pad_zero_count = 0ull,
     float* __restrict__ d_local_q_f32 = nullptr,
-    uint32_t max_spin_iters = 20000000u,
+    uint32_t max_spin_iters = kGpuDirectRingDefaultSendCreditSpins,
     uint32_t pad_rank_mask = (1u << (W - 1)),
     uint64_t seq_offset = 1ull
 ) {
@@ -6098,6 +6407,64 @@ static __global__ void ds41_ring_unpack_bcast_root0_bytes_kernel(
         const uint64_t seq = (*reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
         const GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
         src = reinterpret_cast<const unsigned char*>(slot->dev_rx_buf[ring_peer_index(self_rank, 0, W)]);
+    }
+
+    unsigned char* __restrict__ dst = reinterpret_cast<unsigned char*>(out_dst + chunk_off);
+    const uint64_t tid    = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const bool aligned16 =
+        (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u);
+    if (aligned16) {
+        const uint64_t vec_n = chunk_bytes >> 4;
+        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+        uint4* __restrict__ d4       = reinterpret_cast<uint4*>(dst);
+        for (uint64_t i = tid; i < vec_n; i += stride) {
+            d4[i] = __ldcv(s4 + i);
+        }
+        for (uint64_t i = (vec_n << 4) + tid; i < chunk_bytes; i += stride) {
+            dst[i] = __ldcv(src + i);
+        }
+    } else {
+        for (uint64_t i = tid; i < chunk_bytes; i += stride) {
+            dst[i] = __ldcv(src + i);
+        }
+    }
+}
+
+// Post-wait vectorized 128-bit `uint4` `__ldcv` raw byte unpack kernel for arbitrary-root
+// 1-to-all broadcast (`BCAST_ROOT{0..3}_BYTES_1HOP`, ZERO polling!).
+template <int W = 4>
+static __global__ void ds41_ring_unpack_bcast_root_bytes_kernel(
+    GpuDirectRingControl* __restrict__ ctrl,
+    uint8_t* __restrict__ out_dst,
+    int root,
+    uint64_t chunk_bytes,
+    uint64_t chunk_off,
+    uint64_t seq_lag = 0ull,
+    const GpuRingDevState* __restrict__ ds = nullptr
+) {
+    int self_rank = 0;
+    const unsigned char* __restrict__ src = nullptr;
+    if (root < 0 || root >= W) return;
+    if (ds) {
+        if (ds->fault_cached != 0u || !out_dst || chunk_bytes == 0ull) return;
+        self_rank = static_cast<int>(ds->self_rank);
+        if (self_rank < 0 || self_rank >= W || self_rank == root) return;
+        const uint64_t seq = ds->gpu_seq_counter - seq_lag;
+        const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
+        src = reinterpret_cast<const unsigned char*>(ds->rx_buf[sidx][ring_peer_index(self_rank, root, W)]);
+    } else {
+        __shared__ int s_ok;
+        if (threadIdx.x == 0) {
+            s_ok = (ds41_ring_load_fault_device(ctrl) == 0u) ? 1 : 0;
+        }
+        __syncthreads();
+        if (!s_ok || !out_dst || chunk_bytes == 0ull) return;
+        self_rank = static_cast<int>(ctrl->self_rank);
+        if (self_rank < 0 || self_rank >= W || self_rank == root) return;
+        const uint64_t seq = (*reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
+        const GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
+        src = reinterpret_cast<const unsigned char*>(slot->dev_rx_buf[ring_peer_index(self_rank, root, W)]);
     }
 
     unsigned char* __restrict__ dst = reinterpret_cast<unsigned char*>(out_dst + chunk_off);

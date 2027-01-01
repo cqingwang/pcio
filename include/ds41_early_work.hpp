@@ -99,10 +99,16 @@ inline constexpr bool engram_l14_on(unsigned m, int M, bool split_graph, bool sh
 //   0  layer 14's as soon as its rows are there, which is beside layer 1's, and layer 1's in its layer
 //   1  layer 14's in the first of layers 2 to 12 that will wait long enough for the drive
 //   2  also layer 1's in the wait of layer 0, the default
-// On two ranks only an explicit 1 on both ranks moves layer 14. Layer 1 stays put.
-inline constexpr int engram_in_wait_level(int world_size, unsigned m, const char* v) noexcept {
+// On two ranks, defaults to 1 only when `compact_engram` is active (else 0 unless explicitly set to "1").
+// Explicit "0" disables; layer 1 stays put on two ranks.
+inline constexpr int engram_in_wait_level(
+    int world_size, unsigned m, const char* v, bool compact_engram = false
+) noexcept {
     if ((m & kEngramL14) == 0u) return 0;
-    if (world_size == 2) return v && v[0] == '1' && v[1] == '\0' ? 1 : 0;
+    if (world_size == 2) {
+        if (v != nullptr && v[0] != '\0') return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
+        return compact_engram ? 1 : 0;
+    }
     if (world_size != 1) return 0;
     return v != nullptr && v[0] >= '0' && v[0] <= '2' && v[1] == '\0' ? v[0] - '0' : 2;
 }
@@ -123,7 +129,7 @@ inline constexpr int seed_row_limit(unsigned m) noexcept {
 }
 
 // A verify pass has rows that may be rejected. Passes whose rows are all committed
-// seed the window directly (`auto_seed`), and the queued C1 pipeline seeds on its own.
+// seed the window directly (`auto_seed`).
 inline constexpr bool seed_on(unsigned m, int M, bool dspark_window, bool auto_seed, bool queued_c1,
                               int max_tap_rows) noexcept {
     return M >= 2 && M <= seed_row_limit(m) && M <= max_tap_rows &&

@@ -69,7 +69,7 @@ part == "slot" && /^        auto fail_with_rollback = / { on = 0 }
 part == "replies" && /^                struct VisRepliesPending \{/ { on = 1; ++cuts }
 part == "replies" && /^                auto sync_vis_before_fail = / { on = 0 }
 part == "encode" && /^                        const uint32_t enc_seq = engine->alloc_vision_chunk_seq\(\);/ { on = 1; ++cuts }
-part == "encode" && /^                    \} else \{/ { on = 0 }
+part == "encode" && /^                    \} else/ { on = 0 }
 part == "oom" && /^            \/\/ Only escalate to terminal fatal if/ { on = 1; ++cuts }
 part == "oom" && /^        \} catch \(\.\.\.\) \{/ { on = 0 }
 part == "fault" && /^    void abort_after_vision_fault\(\)/        { on = 1; ++cuts }

@@ -117,7 +117,13 @@ inline uint64_t sp_vote(const char* v, bool loan, const SpOutputs& outputs) noex
     uint32_t pages = 0u;
     if (*v == '2' && loan) {
         pages = 65534u;
-        for (const Span& s : outputs) pages = std::min(pages, slots_in(s.begin, s.end, kSlotAlign).slots);
+        for (const Span& s : outputs) {
+            if (s.begin == 0u || s.end <= s.begin) {
+                pages = 0u;
+                break;
+            }
+            pages = std::min(pages, slots_in(s.begin, s.end, kSlotAlign).slots);
+        }
     }
     return uint64_t{1u + pages} << 48;
 }
@@ -129,6 +135,10 @@ inline bool sp_agreed(int ranks, const uint64_t* votes, const SpOutputs& outputs
     if (!n) return false;
     const size_t bytes = (n - 1u) * kSlotAlign;
     if (bytes >= stride && stride) {
+        for (const Span& s : outputs) {
+            const uintptr_t end = s.end & ~static_cast<uintptr_t>(kSlotAlign - 1u);
+            if (s.begin == 0u || s.end <= s.begin || end < bytes || end - bytes < s.begin) return false;
+        }
         for (const Span& s : outputs) {
             const uintptr_t end = s.end & ~static_cast<uintptr_t>(kSlotAlign - 1u);
             tails.push_back({end - bytes, end});
@@ -199,9 +209,20 @@ std::array<uint32_t, L> split_loan(const std::array<uint32_t, L>& base, const st
     return out;
 }
 
+// Lowest row count that may activate split prefill, including DS41_SHORT_PREFILL kSplit256 when enabled.
+inline constexpr int sp_claim_min_rows(int store_min, bool short_split256, int short_split_min_rows) noexcept {
+    return short_split256 ? std::min(store_min, short_split_min_rows) : store_min;
+}
+
 // What a forward pass asks for. Split prefill places the parts of the ranks by the capacity of a buffer, and a sliced one
 // parks its state behind the heads, so both need all of it whatever their rows are.
 inline constexpr int claim_rows(int rows, bool split, bool sliced) noexcept { return split || sliced ? kAllRows : rows; }
+
+// Hard runtime invariant: SP prefill writes d_sub_out_bf16_ / d_sub_out_band_bf16_ from byte 0 (zero head rows
+// reserved), so it must NEVER run while workspace loan slots are lent to the expert cache.
+inline constexpr bool sp_conflicts_with_loan(bool sp_active, bool lent, bool has_loan_slots = true) noexcept {
+    return sp_active && has_loan_slots && lent;
+}
 
 // Adds the shares of the layers to the residency digest that two ranks compare at start. The base slots alone do not show
 // every difference: with the smallest total, two DS41_TP2_CAP_PROFILE values give the same ones and lend differently.

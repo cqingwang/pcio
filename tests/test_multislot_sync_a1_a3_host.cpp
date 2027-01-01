@@ -688,10 +688,7 @@ void test_a1_startup_agreement_digest() {
         assert(fold_runtime_collective_agreement(base, c0) != fold_runtime_collective_agreement(base, c1));
     }
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_mk_int8_ready = true; });
-    check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_mk_shortlist_1ag_ready = true; });
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_direct_mr_on = false; });
-    check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_dense_fp4_want = true; });
-    check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_dense_fp4_ready = true; });
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.tc_decode_gemv_on = false; });
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.decode_fused_on = false; });
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.c16_short_blk = 2; });
@@ -714,8 +711,6 @@ void test_a1_startup_agreement_digest() {
     ref.tc_decode_gemv_on = true;
     ref.dspark_win_kv_on = true;
     ref.shard_main_proj_on = true;
-    ref.dspark_dense_fp4_want = false;
-    ref.dspark_dense_fp4_ready = false;
     ref.defer_dspark_seed_on = true;
     ref.dspark_mtp2_demand_prune_on = true;
     ref.graph_ring_argmax_on = true;
@@ -735,8 +730,6 @@ void test_a1_startup_agreement_digest() {
     check_flip([](A1StartupAgreementConfig& c) { c.tc_decode_gemv_on = false; });
     check_flip([](A1StartupAgreementConfig& c) { c.dspark_win_kv_on = false; });
     check_flip([](A1StartupAgreementConfig& c) { c.shard_main_proj_on = false; });
-    check_flip([](A1StartupAgreementConfig& c) { c.dspark_dense_fp4_want = true; });
-    check_flip([](A1StartupAgreementConfig& c) { c.dspark_dense_fp4_ready = true; });
     check_flip([](A1StartupAgreementConfig& c) { c.defer_dspark_seed_on = false; });
     check_flip([](A1StartupAgreementConfig& c) { c.dspark_mtp2_demand_prune_on = false; });
     check_flip([](A1StartupAgreementConfig& c) { c.graph_ring_argmax_on = false; });

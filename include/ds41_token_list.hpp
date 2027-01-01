@@ -40,11 +40,10 @@ inline constexpr int kMinMore = 4;  // tokens behind the winner that are read as
 inline constexpr int32_t kWanted = -1;
 constexpr bool wanted(const SampleParams& p) noexcept { return p.top_k == kWanted && p.temperature > 0.0f; }
 
-// On by default with four nodes only. Two: also faster, but with 8 chats requests without a filter came out 0.2 and 0.3% slower in
-// two runs. One: no gain with several chats. Three: it has not run there.
+// On by default on resident multi-rank clusters (W in {3, 4}); opt-in on W <= 2.
 inline bool env_enabled(int world_size) noexcept {
     const char* v = std::getenv("DS41_FILTER_PASS_LIST");
-    return v && *v ? std::strcmp(v, "0") != 0 : world_size == 4;
+    return v && *v ? std::strcmp(v, "0") != 0 : (world_size == 3 || world_size == 4);
 }
 
 struct List { // of one row from one rank, best token first

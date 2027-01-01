@@ -198,6 +198,9 @@ public:
 
     bool masked_draws_ready() const { return true; }
     bool row_logits_ready() const { return logits_ready; }
+    bool reduce_lm_head_argmax(DistributedArgmaxCandidate* cands, int M, uint32_t seq) {
+        return comm_.allreduce_argmax && comm_.allreduce_argmax(cands, M, seq);
+    }
     bool quarantined = false;
     bool teardown_quarantined() const { return quarantined; }
     void mark_teardown_quarantined() { quarantined = true; }
@@ -237,6 +240,7 @@ public:
     std::unique_ptr<MaskedDrawDevice> device = std::make_unique<MaskedDrawDevice>();
     std::unique_ptr<MaskedDrawHost> host = std::make_unique<MaskedDrawHost>();
     const uint16_t *d_batch_last_hidden_ = nullptr, *d_slot_last_hidden_ = nullptr;
+    struct { bool hidden_valid(int, int) const noexcept { return true; } } batch_row_validity_{};
     MaskedDrawDevice* d_masked_ = device.get();
     MaskedDrawHost* h_masked_ = host.get();
     float *d_masked_logits_ = nullptr, *h_row_logits_ = nullptr;

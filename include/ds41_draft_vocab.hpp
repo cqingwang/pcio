@@ -53,10 +53,10 @@ inline constexpr bool kept(int32_t id) noexcept {
 enum class Mode : uint8_t { Off, On, Pick };
 inline constexpr int kBlockLog2 = 6;
 
-// On by default, but three nodes need "1": it was not measured there. Three and four nodes keep more copies of the rows.
+// On by default across W in 1..4. Three and four nodes keep copied PackedTables (~285-380 MB/rank, guarded by free-RAM check).
 inline constexpr Mode parse_mode(const char* v, int world_size) noexcept {
     if (world_size < 1 || world_size > 4) return Mode::Off;
-    if (v == nullptr || v[0] == '\0') return world_size == 3 ? Mode::Off : Mode::On;
+    if (v == nullptr || v[0] == '\0') return Mode::On;
     return v[1] != '\0' ? Mode::Off : v[0] == '1' ? Mode::On : v[0] == '2' ? Mode::Pick : Mode::Off;
 }
 inline Mode env_mode(int world_size) noexcept { return parse_mode(std::getenv("DS41_DRAFT_VOCAB"), world_size); }
@@ -154,8 +154,21 @@ public:
         if (last_.empty() || slots == nullptr || tokens == nullptr || positions == nullptr) return;
         for (int m = 0; m < rows; ++m) {
             if (kept(tokens[m]) || slots[m] < 0 || static_cast<size_t>(slots[m]) >= last_.size()) continue;
-            last_[static_cast<size_t>(slots[m])] = {epoch_of(slots[m]), positions[m], true};
+            const uint64_t ep = epoch_of(slots[m]);
+            Last& cur = last_[static_cast<size_t>(slots[m])];
+            if (!cur.any || cur.epoch != ep || positions[m] >= cur.position) {
+                cur = {ep, positions[m], true};
+            }
         }
+    }
+
+    // Rewind after speculative rollback/truncation to `new_len` committed tokens in `tokens[0..new_len)`.
+    // Zero-cost when no dropped token lies in the rolled-back tail `[new_len, ...)`.
+    void rewind(int32_t slot, const int32_t* tokens, size_t new_len, uint64_t epoch) noexcept {
+        if (slot < 0 || static_cast<size_t>(slot) >= last_.size()) return;
+        const Last& l = last_[static_cast<size_t>(slot)];
+        if (!l.any || l.epoch != epoch || static_cast<int64_t>(l.position) < static_cast<int64_t>(new_len)) return;
+        follow(slot, tokens, new_len, epoch);
     }
 
     // The text of a slot now is these tokens, for example from the prefix cache: nobody fed them in this slot.

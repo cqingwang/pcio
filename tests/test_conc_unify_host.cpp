@@ -632,7 +632,6 @@ void test_dspark_m3_allow_m16_guards_and_ctrl_flags() {
     p.sm_count                   = 48;
     p.run_shared                 = true;
     p.shared_replicated          = false;
-    p.use_dense_fp4              = false;
     p.hybrid_scales_valid        = true;
     p.gate_weight_bf16_valid     = true;
     p.gate_bias_valid            = true;
@@ -651,8 +650,8 @@ void test_dspark_m3_allow_m16_guards_and_ctrl_flags() {
     for (int m : {0, -1, 17, 24, 32}) { p.M = m; REQUIRE(!can_use_dspark_moe_m3_pdl(p)); }
 
     // Control flag kCtrlAllowM16 changes StartupAgreement tag when enabled, 0 when off
-    const uint32_t f_off = pack_dspark_m3_control_flags(true, true, true, false, false, true, true, true, 0, true, true, true, true, false);
-    const uint32_t f_on  = pack_dspark_m3_control_flags(true, true, true, false, false, true, true, true, 0, true, true, true, true, true);
+    const uint32_t f_off = pack_dspark_m3_control_flags(true, true, true, true, true, true, 0, true, true, true, true, false);
+    const uint32_t f_on  = pack_dspark_m3_control_flags(true, true, true, true, true, true, 0, true, true, true, true, true);
     REQUIRE((f_off & kCtrlAllowM16) == 0u);
     REQUIRE((f_on & kCtrlAllowM16) == kCtrlAllowM16);
     REQUIRE(ds41::dspark_moe_m3_pdl_startup_tag(true, f_off, 0x7u, 0x1234ULL) !=

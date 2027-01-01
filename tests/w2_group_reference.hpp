@@ -25,10 +25,17 @@ inline HostMap sort_rows(const wg::Layout& l, const HostCsr& c, int self) {
     HostMap m;
     const int active = static_cast<int>(c.eids.size());
     std::vector<int32_t> key(static_cast<size_t>(l.places()), wg::kNoKey);
+    std::vector<int32_t> key2(static_cast<size_t>(l.places()), wg::kNoKey);
     for (int i = 0; i < active; ++i) {
-        for (int j = c.offs[size_t(i)]; j < c.offs[size_t(i) + 1]; ++j) {
-            int32_t& k = key[size_t(c.rows[size_t(j)])];
-            k = std::min(k, wg::expert_key(c.offs[size_t(i) + 1] - c.offs[size_t(i)], c.eids[size_t(i)]));
+        const int ek = wg::expert_key(c.offs[size_t(i + 1)] - c.offs[size_t(i)], c.eids[size_t(i)]);
+        for (int j = c.offs[size_t(i)]; j < c.offs[size_t(i + 1)]; ++j) {
+            const size_t r = size_t(c.rows[size_t(j)]);
+            if (ek < key[r]) {
+                key2[r] = key[r];
+                key[r]  = ek;
+            } else if (ek > key[r] && ek < key2[r]) {
+                key2[r] = ek;
+            }
         }
     }
     m.new_of.assign(key.size(), -1);
@@ -37,7 +44,11 @@ inline HostMap sort_rows(const wg::Layout& l, const HostCsr& c, int self) {
     for (int r = 0; r < l.world; ++r) {
         std::vector<int> at(static_cast<size_t>(l.live(r)));
         std::iota(at.begin(), at.end(), 0);
-        std::stable_sort(at.begin(), at.end(), [&](int a, int b) { return key[size_t(l.old_row(r, a))] < key[size_t(l.old_row(r, b))]; });
+        std::stable_sort(at.begin(), at.end(), [&](int a, int b) {
+            const size_t ra = size_t(l.old_row(r, a)), rb = size_t(l.old_row(r, b));
+            if (key[ra] != key[rb]) return key[ra] < key[rb];
+            return wg::secondary_key(key[ra], key2[ra]) < wg::secondary_key(key[rb], key2[rb]);
+        });
         for (int i = 0; i < l.own; ++i) {
             const int from = i < l.live(r) ? at[size_t(i)] : i;
             if (r == self) m.own[size_t(i)] = from;
@@ -73,24 +84,44 @@ inline HostMap make_map(const wg::Layout& l, const HostCsr& c, int self) {
 }
 
 // Four ranks, wg::quarters(): one exchange after the other from the end of the last two sets, then the verdict.
-inline int saved_visits(const wg::Layout& l, const HostCsr& c, const HostMap& m) {
-    int saved = 0;
+inline wg::JudgeCounts judge_quarters(const wg::Layout& l, const HostCsr& c, const HostMap& m) {
+    wg::JudgeCounts jc{};
     for (size_t i = 0; i < c.eids.size(); ++i) {
-        std::vector<int> was(4), now(4);
+        int was_cnt[wg::kMaxGroups]{}, now_cnt[wg::kMaxGroups]{};
+        uint32_t sg_mask = 0u;
         for (int j = c.offs[i]; j < c.offs[i + 1]; ++j) {
             const int row = c.rows[size_t(j)];
-            was[size_t(wg::Layout::range(l.from, l.n_from, row))] = 1;
-            now[size_t(l.group(m.new_of[size_t(row)]))]           = 1;
+            const int s   = wg::Layout::range(l.from, l.n_from, row);
+            const int g   = l.group(m.new_of[size_t(row)]);
+            ++was_cnt[s];
+            ++now_cnt[g];
+            sg_mask |= 1u << (g * wg::kMaxGroups + s);
         }
-        saved += std::accumulate(was.begin(), was.end(), 0) - std::accumulate(now.begin(), now.end(), 0);
+        int v_was = 0, v_now = 0, t_was = 0, t_now = 0;
+        for (int k = 0; k < wg::kMaxGroups; ++k) {
+            v_was += was_cnt[k] > 0;
+            v_now += now_cnt[k] > 0;
+            t_was += (was_cnt[k] + 127) / 128;
+            t_now += (now_cnt[k] + 127) / 128;
+        }
+        int runs_now = 0;
+        for (uint32_t bits = sg_mask; bits != 0u; bits &= bits - 1u) ++runs_now;
+        jc.dv += v_was - v_now;
+        jc.dt += t_was - t_now;
+        jc.dr += runs_now - v_was;
     }
-    return saved;
+    return jc;
+}
+inline int saved_visits(const wg::Layout& l, const HostCsr& c, const HostMap& m) {
+    return judge_quarters(l, c, m).dv;
 }
 inline bool first_part_in_last_set(const wg::Layout& l, const HostMap& m) {
     for (int now = l.to[3].first; now < l.rows; ++now) if (m.old_of[size_t(now)] < l.from[1].first) return true;
     return false;
 }
-inline HostMap make_quarters(const wg::Layout& l, const HostCsr& c, int self, int least, int* saved = nullptr) {
+inline HostMap make_quarters(const wg::Layout& l, const HostCsr& c, int self, int least,
+                             int* saved = nullptr, wg::JudgeCounts* counts = nullptr,
+                             int64_t min_score = wg::kMinQuarterScore) {
     HostMap m = sort_rows(l, c, self);
     const auto first = [&](int r, int i) { return m.old_of[size_t(l.new_row(r, i))] < l.from[1].first; };
     for (int r = 0; r < l.world; ++r) {
@@ -107,9 +138,10 @@ inline HostMap make_quarters(const wg::Layout& l, const HostCsr& c, int self, in
             --spare;
         }
     }
-    const int n = saved_visits(l, c, m);
-    if (saved) *saved = n;
-    if (n < least) {
+    const wg::JudgeCounts jc = judge_quarters(l, c, m);
+    if (saved) *saved = jc.dv;
+    if (counts) *counts = jc;
+    if (!wg::quarters_accept(jc.dv, jc.dt, jc.dr, least, min_score)) {
         std::iota(m.new_of.begin(), m.new_of.end(), 0);
         std::iota(m.old_of.begin(), m.old_of.end(), 0);
         std::iota(m.own.begin(), m.own.end(), 0);

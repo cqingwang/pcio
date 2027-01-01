@@ -806,11 +806,18 @@ bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
     if (cudaMemsetAsync(d_carry_pos_ + slot_id * 3, 0xFF, 3 * sizeof(int32_t), s) != cudaSuccess) ok = false;
     if (cudaMemsetAsync(d_snap_carry_pos_ + slot_id * 3, 0xFF, 3 * sizeof(int32_t), s) != cudaSuccess) ok = false;
     if (cudaMemsetAsync(d_slot_snap_base_ + slot_id, 0xFF, sizeof(int32_t), s) != cudaSuccess) ok = false;
-    if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr) {
-        h_slot_swa_src_[slot_id] = static_cast<int32_t>(slot_id);
-        if (cudaMemcpyAsync(d_slot_swa_src_ + slot_id, h_slot_swa_src_ + slot_id,
-                            sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
-            ok = false;
+    if (d_slot_swa_src_ != nullptr) {
+        if (h_slot_swa_src_ != nullptr) {
+            h_slot_swa_src_[slot_id] = static_cast<int32_t>(slot_id);
+        }
+        // Stream-ordered by-value update: avoids racing a pinned H2D copy against an immediate
+        // `prepare_fork_slots` mutation of `h_slot_swa_src_[slot_id]` on no-vote/non-VMM paths.
+        const auto swa_upd = ds41::fork_tail::make_swa_src_reset_update(static_cast<int32_t>(slot_id), max_slots_);
+        if (swa_upd.count > 0) {
+            rt_kv_update_slot_swa_src_kernel<<<1, 4, 0, s>>>(d_slot_swa_src_, swa_upd);
+            if (cudaGetLastError() != cudaSuccess) {
+                ok = false;
+            }
         }
     }
     if (cudaMemsetAsync(d_spec_even_pos_ + static_cast<size_t>(slot_id) * 3 * kMaxSpecEvenSlots,
@@ -965,12 +972,11 @@ bool Ds41KvPool::snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream
         return false;
     }
 
-    // 3. Arm verify-batch even-token recording for this slot
-    const int32_t base_i32 = static_cast<int32_t>(base_pos);
-    if (cudaMemcpyAsync(d_slot_snap_base_ + slot_id, &base_i32, sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemsetAsync(d_spec_even_pos_ + static_cast<size_t>(slot_id) * 3 * kMaxSpecEvenSlots,
-                        0xFF, 3 * kMaxSpecEvenSlots * sizeof(int32_t), stream) != cudaSuccess) {
+    // 3. Arm verify-batch even-token recording for this slot via 1-warp by-value kernel
+    //    (eliminates pageable stack H2D + separate cudaMemsetAsync).
+    rt_kv_arm_spec_even_kernel<<<1, 32, 0, stream>>>(
+        d_slot_snap_base_, d_spec_even_pos_, slot_id, static_cast<int32_t>(base_pos));
+    if (cudaGetLastError() != cudaSuccess) {
         return false;
     }
 
@@ -1054,33 +1060,6 @@ bool Ds41KvPool::snapshot_slots_for_spec_batch(
     ++batched_snapshot_calls_;
     batched_snapshot_slots_ += submitted_slots;
     return true;
-}
-
-bool Ds41KvPool::queue_c1_rollback(const c1_pipe::Plan& p, c1_pipe::Device* dev, cudaStream_t stream) {
-    if (staged_spec_active_ || !dev || p.slot < 0 || p.slot >= max_slots_ || !slot_snap_valid_[p.slot] || slot_snap_base_pos_[p.slot] != p.base ||
-        slot_snap_k_[p.slot] < p.primary - 1 || slot_seq_len_[p.slot] != p.base + p.primary ||
-        num_active_forks_ != p.forks) return false;
-    csa2_certs_.rewind_slot(p.slot, p.base);
-    for (int i = 0; i < num_active_forks_; ++i) {
-        if (fork_src_slot(i) != p.slot || fork_dst_slot(i) != p.fork_slot[i] ||
-            fork_j_star(i) != p.depth[i] || fork_base_pos(i) != p.base || fork_len(i) != p.fork_len[i]) return false;
-    }
-    // A continuation may cross a page boundary beyond the last primary row.
-    // The engine preflights this growth before preparing the private pages.
-    if (p.span > p.primary) {
-        int need_comp[kNumKvSources];
-        for (int src = 0; src < kNumKvSources; ++src)
-            need_comp[src] = (p.base + p.span) / kKvCompressRatios[src];
-        if (!ensure_compressed_capacity_all_sources(p.slot, need_comp, stream))
-            return false;
-    }
-    const c1_pipe::KvView<__nv_bfloat16> kv{
-        d_win_ring_, d_snap_win_ring_, num_layers_, d_carry_ckv_, d_carry_cscore_,
-        d_spec_even_ckv_, d_spec_even_cscore_, d_carry_pos_, d_spec_even_pos_,
-        d_page_tables_, max_pages_per_slot_, d_comp_kv_pool_, d_idx_k_pool_,
-        d_comp_kv_fp4_pool_, d_idx_k_packed_pool_};
-    c1_pipe::rollback<<<p.span * num_layers_ + 3 + kNumKvSources, 256, 0, stream>>>(p, dev, kv);
-    return cudaGetLastError() == cudaSuccess;
 }
 
 bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bool device_committed) {
@@ -1376,7 +1355,7 @@ bool Ds41KvPool::prepare_fork_slots(
             return false;
         }
         const int flen = (fork_lens != nullptr) ? fork_lens[f] : 1;
-        if (flen < 1 || flen > ds41::ytree_p28a::kMaxForkLen || (f && flen != 1)) {
+        if (flen < 1 || flen > ds41::kv_layout::kMaxForkBranchLen || (f && flen != 1)) {
             return false;
         }
         csa2_certs_.invalidate_slot(fork_slots[f]);
@@ -1497,11 +1476,9 @@ bool Ds41KvPool::prepare_fork_slots(
             // so the already-running `rt_csa2_record_spec_even_kernel` captures every even position in
             // `[pos_s .. pos_s + flen - 1]` for exact 0-ULP partial-continuation 2:1 carry commit!
             if (!fuse && flen > 1 && d_slot_snap_base_ != nullptr && d_spec_even_pos_ != nullptr) {
-                const int32_t ps_i32 = static_cast<int32_t>(pos_s);
-                if (cudaMemcpyAsync(d_slot_snap_base_ + fork_slot, &ps_i32, sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                    cudaMemsetAsync(d_spec_even_pos_ + static_cast<size_t>(fork_slot) * 3 * kMaxSpecEvenSlots,
-                                    0xFF, 3 * kMaxSpecEvenSlots * sizeof(int32_t), stream) != cudaSuccess) {
+                rt_kv_arm_spec_even_kernel<<<1, 32, 0, stream>>>(
+                    d_slot_snap_base_, d_spec_even_pos_, fork_slot, static_cast<int32_t>(pos_s));
+                if (cudaGetLastError() != cudaSuccess) {
                     return fail_cuda_fork();
                 }
             }
@@ -1564,13 +1541,18 @@ bool Ds41KvPool::prepare_fork_slots(
             slot_seq_len_[fork_slot] = pos_s;
         }
 
-    // Part 2: Publish 1-int per-slot SWA read-source mapping (e.g. 64 B async H2D vs 10 MiB D2D!)
-    if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr) {
-        ds41::p17g::apply_fork_slot_swa_src(h_slot_swa_src_, max_slots_, src_slot, num_forks, fork_slots);
-        if (cudaMemcpyAsync(d_slot_swa_src_, h_slot_swa_src_,
-                            static_cast<size_t>(max_slots_) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-            return fail_cuda_fork();
+    // Part 2: Publish 1-int per-slot SWA read-source mapping via stream-ordered by-value kernel
+    // (zero pinned H2D DMA race against prior reset_slot or finish_fork_slots, zero CPU sync!).
+    if (d_slot_swa_src_ != nullptr) {
+        if (h_slot_swa_src_ != nullptr) {
+            ds41::p17g::apply_fork_slot_swa_src(h_slot_swa_src_, max_slots_, src_slot, num_forks, fork_slots);
+        }
+        const auto swa_upd = ds41::fork_tail::make_swa_src_fork_update(max_slots_, src_slot, num_forks, fork_slots);
+        if (swa_upd.count > 0) {
+            rt_kv_update_slot_swa_src_kernel<<<1, 4, 0, stream>>>(d_slot_swa_src_, swa_upd);
+            if (cudaGetLastError() != cudaSuccess) {
+                return fail_cuda_fork();
+            }
         }
     }
 
@@ -1584,7 +1566,7 @@ bool Ds41KvPool::prepare_fork_slot(int src_slot, int fork_slot, int base_pos, in
     return prepare_fork_slots(src_slot, 1, &fork_slot, base_pos, &j_star, stream);
 }
 
-bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len, bool device_committed) {
+bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len) {
     if (num_active_forks_ <= 0 || forks_[0].src_slot != src_slot) {
         return false;
     }
@@ -1593,9 +1575,7 @@ bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t st
     }
     bool ok = true;
 
-    // A queued C1 winner is already copied into the primary's writable pages.
-    // Only the fork page releases below remain.
-    if (!device_committed && winner_idx >= 0 && winner_idx < num_active_forks_) {
+    if (winner_idx >= 0 && winner_idx < num_active_forks_) {
         const auto& win       = forks_[static_cast<size_t>(winner_idx)];
         const int   fork_slot = win.dst_slot;
         const int   pos_s     = win.base_pos + win.j_star + 1;
@@ -1704,13 +1684,17 @@ bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t st
         }
     }
 
-    if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr && clear_nf > 0) {
+    if (d_slot_swa_src_ != nullptr && clear_nf > 0) {
         if (cleanup_cuda_ok) {
-            ds41::p17g::clear_fork_slot_swa_src(h_slot_swa_src_, max_slots_, clear_nf, clear_fork_slots);
-            if (cudaMemcpyAsync(d_slot_swa_src_, h_slot_swa_src_,
-                                static_cast<size_t>(max_slots_) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                cleanup_cuda_ok = false;
+            if (h_slot_swa_src_ != nullptr) {
+                ds41::p17g::clear_fork_slot_swa_src(h_slot_swa_src_, max_slots_, clear_nf, clear_fork_slots);
+            }
+            const auto swa_upd = ds41::fork_tail::make_swa_src_clear_update(max_slots_, clear_nf, clear_fork_slots);
+            if (swa_upd.count > 0) {
+                rt_kv_update_slot_swa_src_kernel<<<1, 4, 0, stream>>>(d_slot_swa_src_, swa_upd);
+                if (cudaGetLastError() != cudaSuccess) {
+                    cleanup_cuda_ok = false;
+                }
             }
         }
     }
@@ -1780,6 +1764,22 @@ void Ds41KvPool::set_slot_comp_len(int slot_id, int src_idx, int new_comp_len) {
 
 uint64_t Ds41KvPool::slot_reset_epoch(int slot_id) const noexcept {
     return (slot_id >= 0 && slot_id < max_slots_) ? slot_reset_epoch_[slot_id] : 0ULL;
+}
+
+bool Ds41KvPool::slot_wide_eligible(int slot_id) const noexcept {
+    if (slot_id < 0 || slot_id >= max_slots_) return false;
+    if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
+    if (num_active_forks_ > 0 || active_spec_snapshots_ > 0 ||
+        staged_spec_active_ || active_staged_slots_ > 0) return false;
+    if (slot_snap_valid_[static_cast<size_t>(slot_id)] != 0u) return false;
+    if (resume_redirect_armed(slot_id)) return false;
+    return true;
+}
+
+bool Ds41KvPool::prepare_slot_cow_for_append(int slot_id, cudaStream_t stream) {
+    if (slot_id < 0 || slot_id >= max_slots_) return false;
+    if (!page_shares_.active()) return true;
+    return cow_shared_tail_pages_(slot_id, stream);
 }
 
 
@@ -1883,7 +1883,7 @@ bool Ds41KvPool::cow_shared_tail_pages_(int slot_id, cudaStream_t stream) {
     return true;
 }
 
-bool Ds41KvPool::clone_prefix_pages(int dst_slot, int src_slot, int len, const int32_t* comp_lens) {
+bool Ds41KvPool::clone_prefix_pages(int dst_slot, int src_slot, int len, const int32_t* comp_lens, bool sync_stream) {
     csa2_certs_.invalidate_slot(dst_slot);
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     if (dst_slot < 0 || dst_slot >= max_slots_ || src_slot < 0 || src_slot >= max_slots_ ||
@@ -1914,12 +1914,16 @@ bool Ds41KvPool::clone_prefix_pages(int dst_slot, int src_slot, int len, const i
     }
     if (free_mapped_pages_() < new_pages && !ensure_vmm_local_free_pages_(new_pages, stream_)) return false;
     page_shares_.init(total_pages_);
-    // Pending async table uploads of this pool must land before the synchronous copies below.
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-        set_vmm_gpu_sync_lost();
-        return false;
+    // Only synchronize stream_ before touching h_page_tables_[dst_slot] if an earlier async H2D
+    // for dst_slot is still pending (or if pinned h_page_tables_ is unavailable and we fall back
+    // to synchronous default-stream cudaMemcpy below).
+    if (h_page_tables_ == nullptr || slot_h2d_pending_[dst_slot] != 0u) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            set_vmm_gpu_sync_lost();
+            return false;
+        }
+        std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
     }
-    std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
     auto copy = [this](void* dst, const void* src_ptr, size_t bytes) {
         return cudaMemcpyAsync(dst, src_ptr, bytes, cudaMemcpyDeviceToDevice, stream_) == cudaSuccess;
     };
@@ -1943,21 +1947,32 @@ bool Ds41KvPool::clone_prefix_pages(int dst_slot, int src_slot, int len, const i
         }
         const int n = static_cast<int>(dtbl.size());
         const size_t row_off = static_cast<size_t>(dst_slot * kNumKvSources + src) * max_pages_per_slot_;
-        if (h_page_tables_ != nullptr && n > 0) {
-            std::memcpy(h_page_tables_ + row_off, dtbl.data(), static_cast<size_t>(n) * sizeof(int32_t));
-        }
-        if (n > 0 &&
-            cudaMemcpy(d_page_tables_ + row_off, dtbl.data(), static_cast<size_t>(n) * sizeof(int32_t),
-                       cudaMemcpyHostToDevice) != cudaSuccess) {
-            set_vmm_gpu_sync_lost();
-            return false;
+        if (n > 0) {
+            const size_t bytes = static_cast<size_t>(n) * sizeof(int32_t);
+            if (h_page_tables_ != nullptr) {
+                int32_t* h_dst = h_page_tables_ + row_off;
+                std::memcpy(h_dst, dtbl.data(), bytes);
+                if (cudaMemcpyAsync(d_page_tables_ + row_off, h_dst, bytes,
+                                    cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                    set_vmm_gpu_sync_lost();
+                    return false;
+                }
+                slot_h2d_pending_[dst_slot] = 1u;
+            } else if (cudaMemcpy(d_page_tables_ + row_off, dtbl.data(), bytes,
+                                  cudaMemcpyHostToDevice) != cudaSuccess) {
+                set_vmm_gpu_sync_lost();
+                return false;
+            }
         }
         slot_comp_len_[dst_slot][src] = comp_lens[src];
     }
     slot_seq_len_[dst_slot] = len;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-        set_vmm_gpu_sync_lost();
-        return false;
+    if (sync_stream) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            set_vmm_gpu_sync_lost();
+            return false;
+        }
+        std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
     }
     return true;
 }

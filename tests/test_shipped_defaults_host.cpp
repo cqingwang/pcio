@@ -42,9 +42,13 @@
 #include "ds41_attn_shard_load.hpp"
 #include "ds41_dense_one_copy.hpp"
 #include "ds41_edit_copy.hpp"
+#include "ds41_wide_decode.hpp"
+#include "ds41_wide_verify.hpp"
+#include "ds41_copy_compete.hpp"
 #include "ds41_embed_nvme_cache.hpp"
 #include "ds41_first_token.hpp"
 #include "ds41_followup_pass.hpp"
+#include "ds41_packed_short_prefill.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
@@ -57,6 +61,7 @@
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_kv_vmm.hpp"
+#include "ds41_pinned_mlock.hpp"
 #include "ds41_l20_ckpt.hpp"
 #include "ds41_pre_think_ckpt.hpp"
 #include "ds41_l2pf_windows.hpp"
@@ -71,6 +76,7 @@
 #include "ds41_decode_turns.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_mhc_sharded.hpp"
+#include "ds41_wide_csr.cuh"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_nvme_router_pred.hpp"
@@ -93,7 +99,9 @@
 #include "ds41_reuse_cost.hpp"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_profiled_budget.hpp"
+#include "ds41_plan_before_draft.hpp"
 #include "ds41_ring4_paired_rs.hpp"
+#include "ds41_rdma_relaxed_ordering.hpp"
 #include "ds41_roce_td_verbs.hpp"
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_scratch_arena.hpp"
@@ -177,27 +185,59 @@ std::vector<Row> table() {
         {"DS41_PREFIX_SCAN_SKIP", "0", kOptIn, [] { return b(ds41::prefix_resume::scan_skip_from_env()); }},
         {"DS41_PRE_THINK_CKPT", "1", kOn, [] {
             using ds41::pre_think_ckpt::enabled_from_env;
-            // Not with three nodes.
-            return enabled_from_env(3) ? std::string("other") : b(enabled_from_env(1) && enabled_from_env(2) && enabled_from_env(4)); }},
-        {"DS41_FOLLOWUP_SHARED", "0", kOptIn, [] { return b(ds41::followup_pass::enabled_from_env()); }},
-        {"DS41_FOLLOWUP_SHARED_ROWS", "2048", kValue, [] { return n(ds41::followup_pass::max_rows_from_env()); }},
-        {"DS41_L20_CKPT", "0", kOptIn, [] { return b(ds41::l20_ckpt::enabled_from_env()); }},
-        {"DS41_L20_CKPT_STEP", "2048", kValue, [] { return n(ds41::l20_ckpt::step_from_env()); }},
-        {"DS41_L20_CKPT_MIB", "512", kValue, [] { return n(static_cast<long long>(ds41::l20_ckpt::budget_from_env() >> 20)); }},
+            return b(enabled_from_env(1) && enabled_from_env(2) && enabled_from_env(3) && enabled_from_env(4)); }},
+        {"DS41_FOLLOWUP_SHARED", "1", kOn, [] {
+            using ds41::followup_pass::enabled_from_env;
+            // Default on for resident multi-rank (3 and 4 nodes), opt-in for 1..2 nodes.
+            return (enabled_from_env(1) || enabled_from_env(2))
+                ? std::string("other")
+                : b(enabled_from_env(3) && enabled_from_env(4));
+        }},
+        {"DS41_FOLLOWUP_SHARED_ROWS", "4096", kValue, [] { return n(ds41::followup_pass::max_rows_from_env()); }},
+        {"DS41_PACKED_SHORT_PREFILL", "1", kOn, [] {
+            using ds41::packed_prefill::PackedShortPrefillConfig;
+            // Default on for resident multi-rank (3 and 4 nodes) and 1-2 node NVMe offload, opt-in for 1-2 nodes without offload.
+            const bool off_without_nvme =
+                !PackedShortPrefillConfig::from_env(1, false).enabled &&
+                !PackedShortPrefillConfig::from_env(2, false).enabled;
+            const bool on_resident =
+                PackedShortPrefillConfig::from_env(3, false).enabled &&
+                PackedShortPrefillConfig::from_env(4, false).enabled;
+            return off_without_nvme ? b(on_resident) : std::string("other");
+        }},
+        {"DS41_L20_CKPT", "1", kOn, [] {
+            return b(ds41::l20_ckpt::enabled_from_env(1) && ds41::l20_ckpt::enabled_from_env(2) &&
+                     ds41::l20_ckpt::enabled_from_env(3) && ds41::l20_ckpt::enabled_from_env(4)); }},
+        {"DS41_L20_CKPT_STEP", "0", kValue, [] { return n(ds41::l20_ckpt::step_from_env()); }},
+        {"DS41_L20_CKPT_MIB", "512", kValue, [] {
+            return (ds41::l20_ckpt::budget_from_env(2) >> 20) == 256u
+                ? n(static_cast<long long>(ds41::l20_ckpt::budget_from_env(4) >> 20)) : std::string("other"); }},
         {"DS41_PREFIX_CANCEL_PARK", "1", kOn, [] { return b(ds41::prefix_cancel_park::enabled_from_env()); }},
         {"DS41_PREFIX_XMODAL", "1", kOn, [] { return b(ds41::prefix_image::enabled_from_env()); }},
         {"DS41_PREFIX_CLASS_MIN_M", "1025", kValue, [] { return n(ds41::prefix_resume::class_min_override_from_env()); }},
         {"DS41_VISION_CACHE_MIB", "256", kOn, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_MIB\", 256)"},
+        {"DS41_TOK_CACHE_MIB", "64", kOn, {}, "front/src/tokenizer1214.rs", "pub const TOK_CACHE_DEFAULT_MIB: usize = 64;"},
         // Serving
         {"DS41_USAGE_LOG", "0", kOptIn, {}, "front/src/usage.rs", R"(value == Some("1"))"},
         {"DS41_EARLY_PUBLISH", "1", kOn, [] { return b(ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"))); }},
         {"DS41_FIRST_TOKEN_FIRST", "1", kOn, [] { return b(ds41::first_token::parse_env(std::getenv("DS41_FIRST_TOKEN_FIRST"))); }},
         {"DS41_END_EARLY", "1", kOn, [] { return b(ds41::parse_end_early_env()); }},
         {"DS41_BATCH_PREFILL", "1", kOn, {}, state, "bool batch_prefill_enabled = true;"},
+        {"DS41_PREFILL_BATCH_CAP", "0", kOptIn, [] { return n(ds41::prefill_batch_cap::from_env()); }},
         {"DS41_CTRL_COALESCE_TRUNC", "1", kOn, [] { return b(ds41::ctrl::ctrl_coalesce_trunc_enabled_from_env()); }},
         {"DS41_ROCE_PREFILL_CTRL", "1", kOn, [] { return b(ds41::prefill_ctrl::enabled_from_env()); }},
         {"DS41_ROCE_TD_VERBS", "0", kOptIn, [] {
              return b(ds41::comm::roce_verbs_policy(std::getenv("DS41_ROCE_TD_VERBS"), ds41::kWorldSize).thread_domains);
+         }},
+        {"DS41_RDMA_RELAXED_ORDERING", "3", kOn, [] {
+            using ds41::comm::rdma_relaxed_ordering_mask_from_env;
+            return rdma_relaxed_ordering_mask_from_env(1) == 0u &&
+                   rdma_relaxed_ordering_mask_from_env(2) == 3u &&
+                   rdma_relaxed_ordering_mask_from_env(3) == rdma_relaxed_ordering_mask_from_env(4)
+                ? n(rdma_relaxed_ordering_mask_from_env(4)) : std::string("other"); }},
+        {"DS41_RING_1CTA_MAX_BYTES", "0", kOptIn, [] {
+             const auto p = ds41::comm::ring_1cta_policy_from_env();
+             return p.override_active ? std::string("override") : std::string("0");
          }},
         {"DS41_PREFILL_MULTI_PAIR_CMD", "1", kOn, [] { return b(ds41::prefill_run::enabled_from_env()); }},
         {"DS41_RESPONSES_STORE_MAX", "512", kValue, {}, "front/src/response_store.rs", "env_u32(\"DS41_RESPONSES_STORE_MAX\", 512)"},
@@ -210,6 +250,9 @@ std::vector<Row> table() {
         {"DS41_GRAPH_NODE_PRIO", "0", kOptIn, [] { return b(ds41::mhc_behind_ar::env_graph_node_prio()); }},
         {"DS41_GRAPH_FOLD_SHORT", "0", kOptIn, {}, "include/ds41_decode_graph.hpp", "const char* v = std::getenv(\"DS41_GRAPH_FOLD_SHORT\");\n    return v && v[0] == '1' && !v[1];"},
         {"DS41_MHC_SHARDED", "1", kOn, [] { return b(ds41::mhc_sharded::env_mhc_sharded()); }},
+        {"DS41_MHC_SHARDED_M9", "1", kOn, [] {
+            return b(!ds41::mhc_sharded::env_mhc_sharded_m9(1) && ds41::mhc_sharded::env_mhc_sharded_m9(2) &&
+                     !ds41::mhc_sharded::env_mhc_sharded_m9(3) && ds41::mhc_sharded::env_mhc_sharded_m9(4)); }},
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask() & ds41::early_work::kAll); }},
         {"DS41_TP3_RANK2_BALANCE", "0", kOptIn, [] { return b(ds41::tp3_rank2::enabled(3)); }},
@@ -226,6 +269,7 @@ std::vector<Row> table() {
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
         {"DS41_ATTN_L2PF_LATE_JOIN", "1", kOn, [] { return b(ds41::p20bd::env_attn_l2pf_late_join()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
+        {"DS41_WIDE_CSR", "0", kOptIn, [] { return b(ds41::wide_csr::env_enabled()); }},
         {"DS41_TP3_ROUTER_ONE_WAVE", "3", kOn, [] { return n(ds41::decode_fused::router_one_wave_mask()); }},
         {"DS41_DECODE_M32_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask() & ds41::m32_fast::kAll); }},
         {"DS41_ROUTER_SHARED_M32_PDL", "0", kOptIn, [] { return n(static_cast<int>(ds41::m32_fast::router_pdl_mask())); }},
@@ -243,20 +287,29 @@ std::vector<Row> table() {
         {"DS41_ENGRAM_DRAFT_PF_INFLIGHT", "0", kOptIn, [] { return n(ds41::engram_dpf::parse_draft_pf_inflight(std::getenv("DS41_ENGRAM_DRAFT_PF_INFLIGHT"))); }},
         {"DS41_ENGRAM_DRAFT_PF_DEPTH", "0", kOptIn, [] { return n(ds41::engram_dpf::parse_draft_pf_depth(std::getenv("DS41_ENGRAM_DRAFT_PF_DEPTH"))); }},
         {"DS41_ENGRAM_READ_RINGS", "4", kOn, [] { return n(ds41::engram::read_rings_from_env()); }},
+        {"DS41_ENGRAM_PRESSURE_TRIM", "0", kOptIn, [] { return b(ds41::engram::engram_pressure_trim_enabled_from_env()); }},
         {"DS41_ENGRAM_SP_GRID", "1", kOn, [] { return b(ds41::runtime::env_engram_sp_grid()); }},
         {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
         {"DS41_CSA2_SHARED_BIGM", "1", kOn, [] { return b(ds41::runtime::csa2_shared_bigm_enabled()); }},
+        {"DS41_IDX_SPLIT", "1", kOn, [] {
+            return b(!ds41::runtime::idx_split_enabled(1) && !ds41::runtime::idx_split_enabled(2) &&
+                     ds41::runtime::idx_split_enabled(3) && ds41::runtime::idx_split_enabled(4)); }},
         {"DS41_LONGCTX_CERT_PRUNE", "1", kOn, {}, flags, "parse_env_tristate(\"DS41_LONGCTX_CERT_PRUNE\") != 0"},
-        {"DS41_KV_SEARCH_ASIDE", "3", kOn, [] { // at four nodes only
+        {"DS41_KV_SEARCH_ASIDE", "3", kOn, [] { // at three and four nodes
             const auto mode = [](int w) { return static_cast<int>(ds41::longctx::kv_search_mode(std::getenv("DS41_KV_SEARCH_ASIDE"), w)); };
-            return mode(1) || mode(2) || mode(3) ? std::string("other") : n(mode(4)); }},
+            return mode(1) || mode(2) || mode(3) != mode(4) ? std::string("other") : n(mode(4)); }},
         // Speculation
         {"DS41_SPEC_VERIFY_MODE", "gumbel", kValue, [] {
             return std::string(ds41::bverify::parse_spec_verify_policy_env() == ds41::bverify::SpecVerifyPolicy::Gumbel ? "gumbel" : "other"); }},
         {"DS41_GSAMPLE_TOP8", "1", kOn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().enabled); }},
         {"DS41_BAYES_TOP16", "1", kOn, [] { return b(ds41::gumbel_top8::parse_top8_switch_config_env().bayes_top16); }},
         {"DS41_CLAIRVOYANT_B18", "1", kOn, [] { return b(ds41::gumbel_top8::env_clairvoyant_b18_enabled()); }},
-        {"DS41_C1_TREE_MAX_FORKS", "1", kValue, [] { return n(ds41::gumbel_top8::env_c1_tree_max_forks(true)); }},
+        {"DS41_C1_TREE_MAX_FORKS", "2", kValue, [] {
+            using namespace ds41::gumbel_top8;
+            return env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 1) == 1 &&
+                   env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 2) == 1 &&
+                   env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 3) == 2
+                ? n(env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 4)) : std::string("other"); }},
         {"DS41_WPR_NO_STALE_PROMO", "1", kOn, [] { return b(ds41::p23b::env_wpr_no_stale_promo()); }},
         {"DS41_B18_LEAD_CUTOFF", "0", kValue, [] {
             // Two parsers read it: the verify budget and the pre-draft compaction. They must agree.
@@ -267,7 +320,6 @@ std::vector<Row> table() {
         // Prefill and GLP
         {"DS41_PREFILL_CHUNK", "16384", kValue, {}, api, "int env_chunk = 16384;"},
         {"DS41_PP_FUSE_P43B", "1", kOn, {}, flags, "env_flag_with_alias(\"DS41_PP_FUSE_P43B\", nullptr, true)"},
-        {"DS41_H16_HOIST_SHARED_W2_A", "0", kOptIn, [] { return b(ds41::prefill_p16b::env_h16_hoist_shared_w2_a()); }},
         {"DS41_W2_ONE_FENCE", "1", kOn, [] { return b(ds41::prefill_p24a::env_w2_one_fence()); }},
         {"DS41_PREFILL_MHC_PIPE", "1", kOn, {}, "include/ds41_prefill_mhc_direct_ag.cuh", "parse_p21b_flag(std::getenv(\"DS41_PREFILL_MHC_PIPE\"), true)"},
         {"DS41_PREFILL_MHC_W1", "15", kOn, {}, "include/ds41_prefill_mhc_direct_ag.cuh",
@@ -293,6 +345,7 @@ std::vector<Row> table() {
         {"DS41_PP_GLP", "1", kOn, [] { return b(ds41::glp::glp_pingpong_switch_snapshot()); }},
         {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
         {"DS41_KV_VMM", "1", kOn, [] { return b(ds41::kv_vmm::Config::from_env().enabled); }},
+        {"DS41_PINNED_MLOCK", "0", kOptIn, [] { return b(ds41::pinned_mlock::pinned_mlock_enabled_from_env()); }},
         {"DS41_PREFILL_SRTF", "1", kOn, [] { return b(ds41::PrefillOrder::from_env().srtf); }},
         {"DS41_PREFILL_EVEN_ROWS", "10240", kValue, [] { return n(ds41::prefill_even_rows(std::getenv("DS41_PREFILL_EVEN_ROWS"), 2)); }},
         {"DS41_PREFILL_LONG_ROWS", "18432", kValue, [] { return n(ds41::prefill_long_rows(std::getenv("DS41_PREFILL_LONG_ROWS"), 2, 16384)); }},
@@ -308,8 +361,14 @@ std::vector<Row> table() {
         {"DS41_C64_K0_MIN_SLOTS", "0", kValue, [] { return n(ds41::conc_unify::env_c64_k0_min_slots()); }},
         {"DS41_DECODE_MAX_M", "192", kValue, [] {
             return n(ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"))); }},
+        {"DS41_MAX_ACTIVE_REQUESTS", "0", kOptIn, [] {
+            return n(ds41::ctrl::env_max_active_requests_override()); }},
+        {"DS41_ACTIVE128_GRAPH", "1", kOn, [] {
+            return b(!ds41::wide_decode::env_active128_graph(1) && !ds41::wide_decode::env_active128_graph(2) &&
+                     !ds41::wide_decode::env_active128_graph(3) && ds41::wide_decode::env_active128_graph(4)); }},
         {"DS41_CONC_UNIFY", "1", kOn, [] { return b(ds41::conc_unify::env_conc_unify()); }},
         {"DS41_MID_CONC_DRAFT", "0", kOptIn, [] { return b(ds41::conc_unify::DraftPolicy{}.mid_conc); }},
+        {"DS41_PLAN_BEFORE_DRAFT", "0", kOptIn, [] { return b(ds41::plan_before_draft::enabled_from_env()); }},
         {"DS41_C64_COPY_ONLY", "1", kOn, [] { return b(ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY"))); }},
         {"DS41_SPEC_MEM", "0", kOptIn, [] { return b(ds41::explicit_opt_in("DS41_SPEC_MEM")); }},
         {"DS41_PB_CERT_BV", "0", kOptIn, {}, flags, "env_flag_with_alias(\"DS41_PB_CERT_BV\", nullptr, false)"},
@@ -329,7 +388,8 @@ std::vector<Row> table() {
         {"DS41_RING4_AG_WAVE_KB", "0", kOptIn, [] { return n(static_cast<long long>(ring4_ag().wave_bytes / 1024u)); }},
         {"DS41_RING4_BF16_AG_MIN_BYTES", "65536", kOn, [] { return n(ds41::ring4_opt::from_env(true).bf16_ag_min_bytes); }},
         {"DS41_RING4_SPARSE_SWA", "1", kOn, [] { return b(ds41::ring4_opt::from_env(true).sparse_swa); }},
-        {"DS41_RING4_WORMHOLE_PAIRED_RS", "0", kOptIn, [] { return b(ds41::ring4_opt::from_env(true).wormhole_paired_rs); }},
+        {"DS41_RING4_WORMHOLE_PAIRED_RS", "675840", kOn, [] {
+            return n(ds41::ring4_opt::from_env(true).wormhole_paired_rs_min_bytes); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_W2_DECOUPLED_TX", "2", kOn, [] { return n(ds41::prefill_p24a::env_w2_decoupled_tx_mode()); }},
@@ -347,9 +407,11 @@ std::vector<Row> table() {
             // On at one and two nodes.
             const auto on = [](int w) { return ds41::dense_one::decide(w, true, std::getenv("DS41_DENSE_ONE_COPY")).on; };
             return on(3) || on(4) || on(1) != on(2) ? "other" : b(on(1)); }},
+        {"DS41_STARTUP_PACK_WAIT_SEC", "180", kValue, [] {
+            return n(ds41::dense_one::startup_pack_wait_sec_from_env()); }},
         {"DS41_PAGE_KINDS_POSTLOAD", "0", kOptIn, [] { return n(ds41::page_kinds::postload_mode(std::getenv("DS41_PAGE_KINDS_POSTLOAD"))); }},
-        {"DS41_PACK_AHEAD", "0", kOptIn, {}, "src/engine/14_c_api.cuh", "load_opts.read_ahead = pack_ahead && std::strcmp(pack_ahead, \"1\") == 0;"},
-        {"DS41_LINK_GUARD", "0", kOptIn, {}, "src/engine/14_c_api.cuh", "const bool want_guard = guard_env && std::strcmp(guard_env, \"1\") == 0;"},
+        {"DS41_PACK_AHEAD", "1", kOn, {}, "src/engine/14_c_api.cuh", "load_opts.read_ahead = !(pack_ahead && std::strcmp(pack_ahead, \"0\") == 0);"},
+        {"DS41_LINK_GUARD", "1", kOn, [] { return b(ds41::ctrl::link_guard_enabled_from_env()); }},
         {"DS41_PAGE_KINDS", "1", kOn, [] {
             const auto value = [](int w) { return ds41::page_kinds::switch_from_env(w).value; };
             return value(1) != value(2) || value(3) != value(2) || value(4) != value(2) ? "other" : n(value(2)); }},
@@ -357,7 +419,9 @@ std::vector<Row> table() {
              return b(ds41::attn_shard_load::decide(2, std::getenv("DS41_SHARD_ATTN_DECODER"), false).on);
          }},
         {"DS41_VISION_TP", "0", kOptIn, [] { return b(ds41::vision_tp::env_vision_tp()); }},
-        {"DS41_VISION_DP", "0", kOptIn, [] { return b(ds41::vision_dp::env_enabled()); }},
+        {"DS41_VISION_DP", "auto", kOn, [] {
+            return ds41::vision_dp::env_setting() == ds41::vision_dp::Setting::Auto ? std::string("auto") : std::string("other");
+        }},
         {"DS41_VISION_VIT_MMA", "1", kOn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
         {"DS41_VISION_ASYNC", "1", kOn, [] {
             // On at two and four nodes.
@@ -372,20 +436,21 @@ std::vector<Row> table() {
         {"DS41_JSON_SCHEMA", "0", kOptIn, {}, "front/src/json_schema.rs", "std::env::var(\"DS41_JSON_SCHEMA\").ok().as_deref() == Some(\"1\")"},
         {"DS41_FILTER_SHORTLIST", "1", kOn, [] {
              using ds41::grammar::env_filter_short_list;
-             // Not with three nodes.
-             return env_filter_short_list(3) ? std::string("other") : b(env_filter_short_list(1) && env_filter_short_list(2) && env_filter_short_list(4)); }},
+             return b(env_filter_short_list(1) && env_filter_short_list(2) && env_filter_short_list(3) && env_filter_short_list(4)); }},
         {"DS41_FILTER_PASS_LIST", "1", kOn, [] {
              using ds41::token_list::env_enabled;
-             // Only with four nodes.
-             return env_enabled(1) || env_enabled(2) || env_enabled(3) ? std::string("other") : b(env_enabled(4)); }},
-        {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
-            return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
+             // Resident multi-rank (three and four nodes).
+             return env_enabled(1) || env_enabled(2) ? std::string("other") : b(env_enabled(3) && env_enabled(4)); }},
         {"DS41_C1_TREE_COST_V2", "1", kOn, [] { return b(ds41::c1::TreeCostV2Config::from_env().enabled); }},
         {"DS41_C1_DUAL_CONF_CUTOFF", "1", kOn, [] { return b(ds41::routing::DualConfCutoffConfig::from_env().enabled); }},
         {"DS41_C1_DUAL_CONF_MAX_TEMP", "0.70", kValue, [] {
             return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_C1_C2T_CALIB", "0", kOptIn, [] { return b(ds41::routing::C2TCalibratorConfig::from_env().enabled); }},
         {"DS41_C1_OPT_TREE", "1", kOn, [] { return b(ds41::c1::OptTreeConfig::from_env().enabled); }},
+        {"DS41_GREEDY_TREE_V2", "1", kOn, [] {
+            using ds41::c1::OptTreeConfig;
+            return b(!OptTreeConfig::from_env(1).greedy_tree_v2 && OptTreeConfig::from_env(2).greedy_tree_v2 &&
+                     OptTreeConfig::from_env(3).greedy_tree_v2 && OptTreeConfig::from_env(4).greedy_tree_v2); }},
         {"DS41_GREEDY_LONG_DRAFTS", "1", kOn, [] {
             const auto on = [](int world) { return ds41::c1::OptTreeConfig::from_env(world).long_drafts; };
             return on(3) || on(4) ? std::string("on with three or four nodes") : b(on(1) && on(2)); }},
@@ -399,7 +464,13 @@ std::vector<Row> table() {
         {"DS41_LMHEAD_PDL", "1", kOn, [] { return b(ds41::pdl_epilogue::env_lmhead_pdl_enabled()); }},
         {"DS41_LMHEAD_G16", "1", kOn, [] { return b(ds41::lmhead_g16::env_enabled()); }},
         {"DS41_LMHEAD_G16_MAX_M", "64", kOn, [] { return n(ds41::lmhead_g16::env_max_rows()); }},
-        {"DS41_LMHEAD_G16_WARPS", "16", kValue, [] { return n(ds41::lmhead_g16::env_scan_warps()); }},
+        {"DS41_LMHEAD_G16_WARPS", "auto", kValue, [] {
+            const int w = ds41::lmhead_g16::env_scan_warps();
+            return (w == 0 && ds41::lmhead_g16::lmhead_g16_scan_warps(9, w) == 8 &&
+                    ds41::lmhead_g16::lmhead_g16_scan_warps(10, w) == 16)
+                ? std::string("auto")
+                : n(w);
+        }},
         {"DS41_DSPARK_HEAD_G16", "0", kOptIn, [] { return b(ds41::dspark_g16::env_enabled(ds41::kWorldSize)); }},
         {"DS41_HFD_FASTWEIGHTS", "1", kOn, [] { return b(ds41::hfd::env_hfd_fastweights_enabled(ds41::kWorldSize)); }},
         {"DS41_KV_BATCH_SNAPSHOT", "1", kOn, [] { return b(ds41::multislot_sync::env_kv_batch_snapshot()); }},
@@ -412,16 +483,35 @@ std::vector<Row> table() {
         {"DS41_DSPARK_BLK_BY_CHATS", "0", kOptIn, [] { return b(ds41::predraft_p27d::env_dspark_blk_by_chats(2)); }},
         {"DS41_C1_ADAPT_DEPTH", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().adapt_depth); }},
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
+        {"DS41_LONGCTX_M9_CAP", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().longctx_m9_cap); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
         {"DS41_EDIT_COPY", "1", kOn, [] {
              using ds41::edit_copy::Config;
              constexpr int k = ds41::kv_layout::kMaxCopyK;
+             constexpr int kl = Config::kDefaultLongCopyK;
              return b(Config::from_env(1).max_k == k && Config::from_env(2).max_k == k &&
-                      Config::from_env(3).max_k == k && Config::from_env(4).max_k == k); }},
+                      Config::from_env(3).max_k == kl && Config::from_env(4).max_k == kl); }},
         {"DS41_EDIT_COPY_CHATS", "0", kOptIn, [] { return n(ds41::edit_copy::Config::from_env(4).max_chats); }},
-        {"DS41_EDIT_COPY_GUTTER", "0", kOptIn, [] { return b(ds41::edit_copy::Config::from_env(4).gutter); }},
-        {"DS41_EDIT_COPY_JSON", "0", kOptIn, [] { return b(ds41::edit_copy::Config::from_env(4).json_escape); }},
-        {"DS41_EDIT_COPY_LONG", "0", kOptIn, [] { return n(ds41::edit_copy::Config::from_env(4).long_max_k); }},
+        {"DS41_EDIT_COPY_GUTTER", "1", kOn, [] {
+             using ds41::edit_copy::Config;
+             return b(!Config::from_env(1).gutter && !Config::from_env(2).gutter &&
+                      Config::from_env(3).gutter && Config::from_env(4).gutter); }},
+        {"DS41_EDIT_COPY_JSON", "1", kOn, [] {
+             using ds41::edit_copy::Config;
+             return b(!Config::from_env(1).json_escape && !Config::from_env(2).json_escape &&
+                      Config::from_env(3).json_escape && Config::from_env(4).json_escape); }},
+        {"DS41_EDIT_COPY_LONG", "127", kValue, [] {
+             using ds41::edit_copy::Config;
+             return Config::from_env(1).long_max_k == 0 && Config::from_env(2).long_max_k == 0 &&
+                    Config::from_env(3).long_max_k == Config::from_env(4).long_max_k
+                 ? n(Config::from_env(4).long_max_k) : std::string("other"); }},
+        {"DS41_WIDE_VERIFY_MAX_M", "2048", kValue, [] {
+             using ds41::wide_verify::WideVerifyConfig;
+             return WideVerifyConfig::from_env(false, 1).max_m == 0 &&
+                    WideVerifyConfig::from_env(false, 2).max_m == 0 &&
+                    WideVerifyConfig::from_env(false, 3).max_m == 1024
+                 ? n(WideVerifyConfig::from_env(false, 4).max_m) : std::string("other"); }},
+        {"DS41_COPY_COMPETE", "0", kOptIn, [] { return b(ds41::copy_compete::enabled_from_env()); }},
         {"DS41_COPY_DRAFT_CHATS", "0", kOptIn, {}, "src/engine/09_engine_state.cuh", "int copy_draft_max_chats = 0;"},
         {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
              using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter
@@ -454,7 +544,10 @@ std::vector<Row> table() {
             return beta(3) == 1.5f ? n(static_cast<long long>(beta(4))) : std::string("not 1.5 on three nodes"); }},
         {"DS41_C1_K8_UNLOCK_TP3", "1", kOn, [] {
             const auto on = [](int world) { return ds41::c1::TreeCostV2Config::from_env({}, world).k8_unlocked; };
-            return on(4) ? std::string("on at four nodes") : b(on(3)); }},
+            return b(!on(1) && on(2) && on(3) && on(4)); }},
+        {"DS41_W4_K8_UNLOCK", "1", kOn, [] {
+            return b(!ds41::tp3_cost::w4_k8_unlock_from_env(1) && !ds41::tp3_cost::w4_k8_unlock_from_env(2) &&
+                     !ds41::tp3_cost::w4_k8_unlock_from_env(3) && ds41::tp3_cost::w4_k8_unlock_from_env(4)); }},
         {"DS41_OFFLOAD_ROUTER_PRED", "1", kOn, [] {
             // 2 at two nodes.
             using ds41::router_pred::config_from_env;
@@ -497,7 +590,7 @@ std::vector<Row> table() {
             // On at one node only.
             const auto on = [](int w) { return ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"), ds41::tp::tp_feature_policy(w).read_ahead_tail); };
             return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
-        {"DS41_OFFLOAD_READ_WINDOW", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"))); }},
+        {"DS41_OFFLOAD_READ_WINDOW", "1", kOn, [] { return b(ds41::tp2::resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"))); }},
         {"DS41_OFFLOAD_ALIGNED_READS", "1", kOn, [] {
             // On at one and two nodes, and only on a drive like the measured one.
             ds41::tp2::DriveCommandMap spark{};
@@ -530,8 +623,7 @@ std::vector<Row> table() {
         {"DS41_DSPARK_MK_L2_KEEP_MIB", "20", kOn, {}, "include/ds41_dspark_fast_body.cuh", "inline constexpr int kDefaultMkL2KeepMib = 20;"},
         {"DS41_DRAFT_VOCAB", "1", kOn, [] {
             using ds41::draft_vocab::env_mode; using ds41::draft_vocab::Mode;
-            // Not with three nodes.
-            return env_mode(3) != Mode::Off ? std::string("other") : b(env_mode(1) == Mode::On && env_mode(2) == Mode::On && env_mode(4) == Mode::On); }},
+            return b(env_mode(1) == Mode::On && env_mode(2) == Mode::On && env_mode(3) == Mode::On && env_mode(4) == Mode::On); }},
         {"DS41_TP2_COMPACT_SLOTS", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_COMPACT_SLOTS\")"},
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
@@ -576,10 +668,11 @@ std::vector<Row> table() {
              using ds41::tp2::PlannerDepth;
              return b(ds41::tp2::c1_planner_depth_from_env(2) == PlannerDepth::Always &&
                       ds41::tp2::c1_planner_depth_from_env(1) == PlannerDepth::Never); }},
-        {"DS41_OFFLOAD_ROW_PLAN", "8", kValue, [] {
-             // One node. Two have room for more rows, three and four have no experts on NVMe.
+        {"DS41_OFFLOAD_ROW_PLAN", "11", kValue, [] {
+             // One node: kGroupPrices(1) | kBudgetPrices(2) | kNarrowMany(8) = 11.
+             // Two nodes: kBudgetPrices(2). Three and four have no experts on NVMe (0).
              using ds41::offload_price::row_plan_from_env;
-             return row_plan_from_env(2) == 0u && row_plan_from_env(3) == 0u && row_plan_from_env(4) == 0u
+             return row_plan_from_env(2) == 2u && row_plan_from_env(3) == 0u && row_plan_from_env(4) == 0u
                  ? n(static_cast<int>(row_plan_from_env(1))) : std::string("other");
          }},
         {"DS41_OFFLOAD_TAIL_PRICE", "0", kOptIn, [] { return b(ds41::tp2::DynamicKConfig::for_world(1).tail_price); }},
@@ -671,9 +764,9 @@ std::vector<Row> table() {
              return b(env_min_rows() == kMinRowsDefault); }},
         {"DS41_PREFILL_SHARED_BEHIND_AG", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_shared_behind_ag()); }},
         {"DS41_PREFILL_W2_GROUP", "1", kOn, [] {
-             // On at two nodes only.
+             // On at two and four nodes; off at one and three.
              const auto at = [](int world) { return ds41::w2_group::env_switch(ds41::tp::tp_feature_policy(world).w2_groups); };
-             return at(1) || at(3) || at(4) ? std::string("other") : b(at(2)); }},
+             return at(1) || at(3) || !at(4) ? std::string("other") : b(at(2)); }},
         {"DS41_TP2_PREFILL_W2_HINTS", "1", kOn, [] { return b(ds41::tp2_one_w2::env_hints()); }},
         {"DS41_CED_TAIL_ROWS", "0", kValue, [] {
              // On at two nodes only.
@@ -779,7 +872,7 @@ void check_unlisted_test_switches(const std::vector<Row>& rows) {
     // Names that match the pattern but configure a production feature or are read by tests only.
     const std::set<std::string> not_switches = {
         "DS41_SPEC_VERIFY_MODE", "DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_C",
-        "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE", "DS41_C1_PIPE_ALLOW_DYNK",
+        "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE",
         "DS41_BENCH_TOKENIZER"};
     std::set<std::string> listed;
     for (const auto& r : rows) listed.insert(r.name);
@@ -841,7 +934,7 @@ static void check_step_times() {
     const auto digest = [](int world) {
         return Tree::from_env(world <= 2 ? price::offload_scale_from_env(world) : price::from_env(world), world).digest_u64();
     };
-    const uint64_t want[] = {0xd285745671d13800ULL, 0xb6393dee96f676c0ULL, 0x6db4e0e01c3631aaULL, 0xa7e8257f75ec951fULL};
+    const uint64_t want[] = {0xd285745671d13800ULL, 0xb6393dee96f676c0ULL, 0x6db4e0e01c3631aaULL, 0x8e1b992492841cc7ULL};
     for (int world = 1; world <= 4; ++world) {
         if (digest(world) != want[world - 1]) fail("other step times of one stream at " + std::to_string(world) + " nodes");
     }

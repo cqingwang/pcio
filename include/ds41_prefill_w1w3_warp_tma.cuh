@@ -268,6 +268,41 @@ __global__ void rt_moe_pack_csr_hist_ab_packed_kernel(
     }
 }
 
+// Single-half packed CSR histogram: bit-for-bit identical per-block counts to one
+// half of rt_moe_pack_csr_hist_ab_packed_kernel, allowing Half-A's histogram to
+// overlap COMM6 (B sp_moe_ag) before Half-B arrives.
+__global__ void rt_moe_pack_csr_hist_one_packed_kernel(
+    const uint8_t* __restrict__ ag, // [M_half, row_bytes]
+    int n_pairs,
+    int row_bytes,
+    int eids_off,
+    int32_t* __restrict__ blk_cnt   // [48, 384]
+) {
+    const int b = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int32_t sm[ds41::kNumRoutedExperts];
+    for (int e = tid; e < ds41::kNumRoutedExperts; e += 256) {
+        sm[e] = 0;
+    }
+    __syncthreads();
+
+    const int chunk = (n_pairs + kP16aCsrBlocks - 1) / kP16aCsrBlocks;
+    const int i0 = b * chunk;
+    const int i1 = min(n_pairs, i0 + chunk);
+    for (int i = i0 + tid; i < i1; i += 256) {
+        const int tok = i / ds41::kTopK;
+        const int slot = i - tok * ds41::kTopK;
+        const int32_t* ep = reinterpret_cast<const int32_t*>(ag + static_cast<size_t>(tok) * row_bytes + eids_off);
+        bool ok;
+        atomicAdd(&sm[ds41::router_guard::ring_row_expert(ep, tok, slot, ok)], 1);
+    }
+    __syncthreads();
+
+    for (int e = tid; e < ds41::kNumRoutedExperts; e += 256) {
+        blk_cnt[b * ds41::kNumRoutedExperts + e] = sm[e];
+    }
+}
+
 __global__ void rt_moe_pack_csr_scatter_ab_packed_kernel(
     const uint8_t* __restrict__ ag_a,       // [Ma, row_bytes]
     int n_pairs_a,

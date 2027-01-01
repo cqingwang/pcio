@@ -55,7 +55,7 @@ The table above describes TP4. What changes with three ranks:
 
 1. **Canonical Top-K:** Both the MoE router (`sqrt(softplus)`, `routed_scaling=1.5`, top-6) and CSA2 sparse indexer break equal-value ties strictly by ascending index.
 2. **Row- & Rank-Independent Reduction:** MoE expert combine sums routed experts in ascending expert-ID order (never atomic race order), and collectives sum partials in a fixed rank order (table above) in FP32, using CUDA-graph-safe segmented steps with host-coordinated RDMA boundaries. Wide (`M > 1`) and narrow (`M = 1`) decode paths execute identical per-row reduction trees.
-3. **Rank-Invariant Scheduler & Startup Agreement:** Every batch plan, row allocation, fixed even long-prompt prefill chunking, KV page reclaim, and LRU eviction is computed identically across all ranks using deterministic `(request_id, slot_id, node_id)` tie-breakers. At launch, all ranks exchange a protocol digest (revision 29) covering runtime, transport, vision, and opt-in kernel flags and refuse to start on mismatch.
+3. **Rank-Invariant Scheduler & Startup Agreement:** Every batch plan, row allocation, fixed even long-prompt prefill chunking, KV page reclaim, and LRU eviction is computed identically across all ranks using deterministic `(request_id, slot_id, node_id)` tie-breakers. At launch, all ranks exchange a protocol digest (revision 31) covering runtime, transport, vision, and opt-in kernel flags and refuse to start on mismatch.
 4. **Exact FP64 Philox4x32 Gumbel-Max Sampler:** Uses 52-bit `u in [2^-53, 1 - 2^-53]` clamped strictly away from `0` and `1` so `-log(-log(u))` never overflows at `top_p = 1.0`, with deterministic `O(V)` `top_k` selection across ARM64 and x86_64.
 5. **KV 2:1 Compression Pending-Carry Rollback & Prefix Reuse:**
    - Layers `2, 8, 14` emit one compressed KV slot per 2 committed tokens (`ratio = 2`).
@@ -74,7 +74,7 @@ Optimizations enter the GPU critical path only when `sim/ds41sim` (calibrated wi
 | Feature / Candidate | Verdict | Summary |
 | :--- | :--- | :--- |
 | **Hybrid 1b/2b UE8M0 Expert Scale Codes** | **KEEP** | `100%` of audited rows have `span <= 3`; cuts scale footprint to ~15–17.5% at `0 ULP`. |
-| **Grace-CPU O(1) Skeleton SAM + Gated Prose Fork** | **REMOVED** on one, two and four Sparks | The simulator said keep. On real answers about 1 in 6 of its drafts was right, less than their rows cost. Three Sparks keep the index: not measured there. |
+| **Grace-CPU O(1) Skeleton SAM + Gated Prose Fork** | **REMOVED** | The simulator said keep. On real answers about 1 in 6 of its drafts was right, less than their rows cost. Disabled across all 1–4 Sparks. |
 | **Certified CSA2 Sub-Page Pruning (Higham)** | **KEEP** | Exact `0/512` diffs with long-context indexer pruning on layers 2, 8 and 14 (`DS41_LONGCTX_CERT_PRUNE=1`). |
 | **Confidence-Scored Row Alloc & Interleaved Short Prefill** | **KEEP** | Raises concurrent aggregate decode and cuts short-prompt TTFT under load. |
 | **Draft-Time `io_uring` Engram Prefetch + APST Keepalive** | **KEEP** | Hides Layer-1 NVMe stall behind DSpark drafting and prevents NVMe idle-power spikes. |

@@ -123,9 +123,9 @@ std::vector<int32_t> make_followup_strip_thinking(
 // Test 1: Env flag, default by nodes and cross-rank StartupAgreement
 // ----------------------------------------------------------------------------
 void test_env_and_startup_agreement() {
-    // Default by the number of nodes, a value that is set wins everywhere.
+    // Default ON across W in 1..4; an explicit value wins everywhere.
     for (const int w : {0, 1, 2, 3, 4, 5}) {
-        for (const char* unset : {static_cast<const char*>(nullptr), ""}) REQUIRE(pt::enabled(unset, w) == (w == 1 || w == 2 || w == 4));
+        for (const char* unset : {static_cast<const char*>(nullptr), ""}) REQUIRE(pt::enabled(unset, w) == (w >= 1 && w <= 4));
         for (const char* off : {"0", "2", "true"}) REQUIRE(!pt::enabled(off, w));
         REQUIRE(pt::enabled("1", w));
     }

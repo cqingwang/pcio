@@ -43,6 +43,7 @@ struct PrefillSliceRun {
 
     // Rank 0
     int next_rows = 0;  // prompt rows after this chunk
+    int prefill_burst_passes = 0; // consecutive decode-deferred burst prefill passes (bounded by kBurstMaxPasses)
     int held = 0;       // consecutive decode-only steps while prefill work waits
     int slices = 0;
     int decode_steps = 0;
@@ -117,6 +118,7 @@ struct PrefillSliceRun {
 struct ds41_engine_t {
     ds41::phase_stats::Counters phase_stats{};
     ds41_init_cfg_t cfg{};
+    uint32_t max_active_reqs = static_cast<uint32_t>(ds41::kMaxActiveRequests); // opt-in DS41_MAX_ACTIVE_REQUESTS (default 64, <= cfg.max_slots)
     std::mutex mu;
     std::unordered_map<uint64_t, ActiveReq> reqs;
     std::unordered_map<uint64_t, std::vector<ds41_step_token_t>> pending_out;
@@ -140,6 +142,7 @@ struct ds41_engine_t {
     int num_bound_layers = 0;
     int max_prefill_chunk = 4096;
     ds41::PrefillFairness prefill_fairness{};
+    ds41::ultralong::DecodeCadence ultralong_cadence{};
     ds41::ChunkRule prefill_chunks{}; // DS41_PREFILL_EVEN_ROWS, DS41_PREFILL_LONG_ROWS. Rank 0 cuts the chunks for all
     ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), agreed at startup
     bool engram_queue_lookahead = false; // DS41_ENGRAM_QUEUE_LOOKAHEAD: rank 0 decides, the header tells the workers
@@ -219,6 +222,10 @@ struct ds41_engine_t {
     ds41::c1::C1AdaptConfig c1_adapt_cfg{}; // v0.11.0 C=1 adaptive depth (K5..8) + indexed PLD (default ON) + spec stats
     ds41::c1::C1SpecStats   c1_spec_stats{};
     ds41::edit_copy::Config edit_copy_cfg{}; // DS41_EDIT_COPY, rank 0
+    size_t step_edit_copy_prompt_budget = ds41::edit_copy::Config::kOrdinaryPreviewStepPromptWork; // per-step prompt-indexing cap (rank 0)
+    ds41::wide_verify::WideVerifyConfig wide_verify_cfg{}; // DS41_WIDE_VERIFY_MAX_M (default 0 = off)
+    uint64_t wide_verify_seq = 0u;                         // monotonic CMD_WIDE_FORWARD/FINISH seq
+    bool copy_compete_enabled = false;       // DS41_COPY_COMPETE (opt-in, default 0), rank 0
     ds41_tokenizer_t        tokenizer{};     // set by the server
     ds41::spec_trace::Tracer spec_trace; // DS41_SPEC_TRACE, rank 0, test only
     bool redraw_test = false;            // DS41_REDRAW_TEST, rank 0, test only
@@ -260,6 +267,8 @@ struct ds41_engine_t {
     bool adaptive_k_enabled = true;  // DS41_ADAPTIVE_K (default 1) — Expert-Union E[w_j] auction
     int decode_max_m = ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"));
     int adaptive_max_rows = decode_max_m;
+    bool active128_graph_requested = false;
+    int active_graph_max_m = ds41::kMaxVerifyRows;
     ds41::MeasuredStepCurve step_curve = ds41::MeasuredStepCurve::gb10_default();
     ds41::spec_fork::OnlineProposalScaleController proposal_scale_ctrl; // (audit P1-4): device-staged online proposal scale ctrl
     uint64_t proposal_step_id = 0u;
@@ -282,6 +291,9 @@ struct ds41_engine_t {
     ds41::conc_unify::EffectiveConfig conc_unify_cfg{}; // Opt-in DS41_CONC_UNIFY=1 (default off)
     ds41::profiled_budget::Config   profiled_budget_cfg{}; // DS41_PROFILED_BUDGET (default 0): 2..16 (2..64 under DS41_CONC_UNIFY=1)
     ds41::profiled_budget::SweepLog budget_sweep{};
+    bool plan_before_draft_enabled = false; // DS41_PLAN_BEFORE_DRAFT (opt-in, default 0), rank 0
+    ds41::plan_before_draft::PooledPrior pbd_pooled_prior{};
+    ds41::plan_before_draft::HysteresisState pbd_hyst{};
     bool dspark_slot_compact_enabled = true;  // DS41_DSPARK_SLOT_COMPACT (default 1) — Level-1 whole-slot DSpark compaction
     bool dspark_blk_by_chats = false;         // DS41_DSPARK_BLK_BY_CHATS (one and two nodes)
     int  dspark_c16_blk = 0;                  // DS41_DSPARK_C16_BLK (default 0=5, opt-in 2|3 for B>=8 A/B)
@@ -316,6 +328,7 @@ struct ds41_engine_t {
     std::ofstream trace_dump_file;
     uint64_t trace_dump_step = 0u;
     bool batch_prefill_enabled = true; // DS41_BATCH_PREFILL (default 1) — pack multi-request short prefill!
+    int  prefill_batch_cap = ds41::prefill_batch_cap::from_env(); // DS41_PREFILL_BATCH_CAP (default 0 = legacy 2048)
     bool paired_32k_ready = false;     // Opt-in DS41_PREFILL_PAIRED_32K_W1W3=1 cluster-agreed 32K W1/W3 scratch ready.
     uint64_t end_early_releases = 0;
     ds41::ParkedSlotPrefixManager parked_mgr{ds41::ParkedSlotPrefixManager::kDefaultMinPrefixTokens};
@@ -357,8 +370,10 @@ struct ds41_engine_t {
     // DS41_FOLLOWUP_SHARED (default 0): follow-ups of several chats in one pass. Set at init, the same on every rank.
     bool followup_shared = false;
     int  followup_max_rows = ds41::followup_pass::kMaxRows;
-    // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
+    // DS41_L20_CKPT: resume from Layer-20 checkpoints below a prompt end (default on for W in {2, 4}). Set at init.
     bool l20_ckpt_enabled = false;
+    // TP4 prompt-end SWA tail checkpoints (window_0..39): resume directly before prompt end. Set at init.
+    bool kept_end_enabled = false;
     // DS41_PRE_THINK_CKPT: continuation-only checkpoint at (P - 1) before trailing <think>.
     bool pre_think_ckpt_enabled = false;
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
@@ -440,6 +455,11 @@ struct ds41_engine_t {
         std::vector<int32_t> win_slots;
         std::vector<int32_t> win_rows;
         std::vector<int32_t> win_pos;
+        std::vector<int32_t> wide_prop_toks;
+        std::vector<float>   wide_prop_probs;
+        std::vector<int8_t>  wide_prop_whys;
+        std::vector<int32_t> wide_draws;
+        std::vector<uint8_t> wide_faults;
         std::vector<ds41_step_token_t> step_produced;
         std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> grammar_paths; // requests with a JSON schema only
         std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> filter_paths;  // with top_p, top_k or min_p
@@ -491,6 +511,15 @@ struct ds41_engine_t {
                 test_want.reserve(rows);
             }
         }
+        void reserve_wide(size_t wide_m) {
+            if (wide_m == 0u) return;
+            wide_prop_toks.reserve(wide_m);
+            wide_prop_probs.reserve(wide_m);
+            wide_prop_whys.reserve(wide_m);
+            wide_draws.reserve(wide_m);
+            wide_faults.reserve(wide_m);
+            step_produced.reserve(wide_m + 32u);
+        }
     };
     DecodeHostScratch decode_scratch;
     // v0.7 Native Vision: opt-in (default OFF -> zero overhead, zero cuBLAS, zero scratch).
@@ -499,10 +528,15 @@ struct ds41_engine_t {
     bool                            vision_enabled = false;
     bool                            vision_tp_enabled = false;
     bool                            vision_dp_enabled = false;
+    ds41::vision_dp::Mode           vision_dp_mode = ds41::vision_dp::Mode::Off;
     bool                            vision_vit_mma = false; // DS41_VISION_VIT_MMA
     bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     bool                            vision_offload_lazy = false;
+    bool                            vision_rank1_owner = false;  // W2-1 Phase 2 (L5-Rebal): TP2 lazy Vision runs on Rank 1
+    uint64_t                        vision_rank1_open_job = 0u;  // rank 0: active remote job ID on Rank 1
+    uint64_t                        next_vis_sync_job_id = (1ULL << 62); // rank 0: distinct job IDs for sync whole-image calls
+    ds41::vision_rank1::RemoteWorkerState vision_rank1_worker;   // rank 1: active remote sliced Vision job state
     uint64_t                        vision_row_limit_bytes = ds41::vision::kVisionMinRowLimitBytes;
     ds41::vision_job::WaitingPrefixes vision_waiting_prefixes; // rank 0: room for an image is made without them
     uint32_t                        vision_idle_unload_sec = ds41::vision_offload::kDefaultIdleUnloadSec;

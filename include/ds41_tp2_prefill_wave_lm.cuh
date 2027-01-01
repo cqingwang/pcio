@@ -102,6 +102,32 @@ inline bool env_prefill_stream() noexcept {
     return parse_env_bool_flag(std::getenv("DS41_PREFILL_STREAM"), true);
 }
 
+// Eligibility inputs for TP1 CSR-before-shared ordering on streaming prefill.
+struct LateSharedCsrInput {
+    bool policy_csr_before_shared = false;
+    bool forward_is_prefill       = false;
+    bool sp_active                = false;
+    bool one_w2                   = false;
+    bool run_shared               = false;
+    bool tp1_lm_frame             = false;
+    bool share_part               = false;
+    bool mhc_side_decode_scope    = false;
+    bool op_prof_active           = false;
+    bool binv_exact               = false;
+    bool use_eid_wave             = false;
+    bool stream_ready             = false;
+};
+
+// TP1 streaming prefill only: the router's 3,080-byte CSR header does not depend on shared W2.
+// Reading the CSR before joining/launching shared W2 lets the host plan waves and submit NVMe
+// cold reads while shared W2 finishes on the GPU, preserving exact stream order before the sweep.
+inline constexpr bool should_read_csr_before_shared(const LateSharedCsrInput& in) noexcept {
+    return in.policy_csr_before_shared && in.forward_is_prefill && !in.sp_active &&
+           !in.one_w2 && in.run_shared && !in.tp1_lm_frame && !in.share_part &&
+           !in.mhc_side_decode_scope && !in.op_prof_active && in.binv_exact &&
+           in.use_eid_wave && in.stream_ready;
+}
+
 // Bits 3..12 of the resident slot vote. Never decide from a local read completion.
 inline uint64_t early_w13_vote(const char* raw) noexcept {
     int rows = 0;

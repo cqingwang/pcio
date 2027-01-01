@@ -228,21 +228,22 @@ void test_tage_ras_and_engram_stall_and_snapshot_128() {
     CHECK(!ds41::multislot_sync::pack_spec_snapshot_plan_fixed(
         bad_slot, bad_k, 1, ds41::kMaxSlots, seq_lens, plan, ds41::kMaxSlots, plan_cnt));
 
-    // 4. Conc-unify copy-only planner remains capped at kMaxActiveRequests (64).
-    int k_out[ds41::kMaxActiveRequests]{};
-    ds41::conc_unify::CopyOnlySlot in[ds41::kMaxActiveRequests]{};
+    // 4. Conc-unify copy-only planner supports up to kMaxSlots (128) and rejects 129.
+    int k_out[ds41::kMaxSlots]{};
+    ds41::conc_unify::CopyOnlySlot in[ds41::kMaxSlots]{};
     in[0] = {32, 4};
     CHECK(ds41::conc_unify::plan_copy_only_drafts(in, 64, 96, k_out) == 4);
-    CHECK(ds41::conc_unify::plan_copy_only_drafts(in, 65, 96, k_out) == 0);
+    CHECK(ds41::conc_unify::plan_copy_only_drafts(in, 128, 192, k_out) == 4);
+    CHECK(ds41::conc_unify::plan_copy_only_drafts(in, 129, 192, k_out) == 0);
     std::puts("[PASS] test_tage_ras_and_engram_stall_and_snapshot_128");
 }
 
-void test_mock_engine_128_slots_and_64_active_cap() {
+void test_mock_engine_128_slots_and_active_cap() {
     auto make_cfg = [](uint32_t max_slots) {
         ds41_init_cfg_t cfg{};
         cfg.abi_version    = DS41_ABI_VERSION;
         cfg.rank           = 0;
-        cfg.world_size     = 1;
+        cfg.world_size     = 4;
         cfg.max_model_len  = 4096;
         cfg.kv_pool_tokens = 65536;
         cfg.max_slots      = max_slots;
@@ -266,8 +267,10 @@ void test_mock_engine_128_slots_and_64_active_cap() {
     CHECK(ds41_engine_info(eng, &info) == DS41_OK);
     CHECK(info.max_slots == 128u);
 
-    // Admit up to 64 active requests; the 65th must fail with DS41_ERR_ADMISSION.
-    for (uint64_t id = 1; id <= 64; ++id) {
+    // 1. Default (DS41_MAX_ACTIVE_REQUESTS unset) with max_slots=128 admits all 128 active requests;
+    //    the 129th fails with DS41_ERR_ADMISSION.
+    ::unsetenv("DS41_MAX_ACTIVE_REQUESTS");
+    for (uint64_t id = 1; id <= 128; ++id) {
         ds41_req_params_t p{};
         p.request_id = id;
         p.max_tokens = 2;
@@ -278,15 +281,14 @@ void test_mock_engine_128_slots_and_64_active_cap() {
     }
     {
         ds41_req_params_t p{};
-        p.request_id = 65;
+        p.request_id = 129;
         p.max_tokens = 2;
         p.temperature = 0.0f;
         p.top_p = 1.0f;
-        const int32_t prompt[4] = {0, 200, 42, 43};
+        const int32_t prompt[4] = {0, 300, 42, 43};
         CHECK(ds41_engine_submit(eng, &p, prompt, 4) == DS41_ERR_ADMISSION);
     }
 
-    // Drain wave 1 (64 requests) and wave 2 (64 more distinct prompts = 128 parked total!).
     auto drain = [&]() {
         std::vector<ds41_step_token_t> toks(256);
         for (int iter = 0; iter < 64; ++iter) {
@@ -301,6 +303,87 @@ void test_mock_engine_128_slots_and_64_active_cap() {
         CHECK(m.active_slots == 0u);
     };
     drain();
+
+    // 2. Explicit DS41_MAX_ACTIVE_REQUESTS=64 caps concurrency at 64 while keeping 128 parked slots.
+    ::setenv("DS41_MAX_ACTIVE_REQUESTS", "64", 1);
+    for (uint64_t id = 201; id <= 264; ++id) {
+        ds41_req_params_t p{};
+        p.request_id = id;
+        p.max_tokens = 2;
+        p.temperature = 0.0f;
+        p.top_p = 1.0f;
+        const int32_t prompt[4] = {0, static_cast<int32_t>(100 + id), 42, 43};
+        CHECK(ds41_engine_submit(eng, &p, prompt, 4) == DS41_OK);
+    }
+    {
+        ds41_req_params_t p{};
+        p.request_id = 265;
+        p.max_tokens = 2;
+        p.temperature = 0.0f;
+        p.top_p = 1.0f;
+        const int32_t prompt[4] = {0, 400, 42, 43};
+        CHECK(ds41_engine_submit(eng, &p, prompt, 4) == DS41_ERR_ADMISSION);
+    }
+    ::unsetenv("DS41_MAX_ACTIVE_REQUESTS");
+    drain();
+
+    // 2b. Single-rank (world_size=1, max_slots=16): default active cap couples to max_slots (16),
+    //     while explicit DS41_MAX_ACTIVE_REQUESTS=4 still caps active requests below max_slots.
+    {
+        ds41_init_cfg_t cfg1{};
+        cfg1.abi_version    = DS41_ABI_VERSION;
+        cfg1.rank           = 0u;
+        cfg1.world_size     = 1u;
+        cfg1.max_model_len  = 4096u;
+        cfg1.kv_pool_tokens = 32768u;
+        cfg1.max_slots      = 16u;
+        cfg1.reuse_exact    = 1u;
+        ds41_engine_t* eng1 = nullptr;
+        CHECK(ds41_engine_create(&cfg1, &eng1) == DS41_OK && eng1 != nullptr);
+        for (uint64_t id = 1; id <= 16; ++id) {
+            ds41_req_params_t p{};
+            p.request_id = id;
+            p.max_tokens = 2;
+            p.temperature = 0.0f;
+            p.top_p = 1.0f;
+            const int32_t prompt[4] = {0, static_cast<int32_t>(50 + id), 42, 43};
+            CHECK(ds41_engine_submit(eng1, &p, prompt, 4) == DS41_OK);
+        }
+        {
+            ds41_req_params_t p{};
+            p.request_id = 17;
+            p.max_tokens = 2;
+            p.temperature = 0.0f;
+            p.top_p = 1.0f;
+            const int32_t prompt[4] = {0, 67, 42, 43};
+            CHECK(ds41_engine_submit(eng1, &p, prompt, 4) == DS41_ERR_ADMISSION);
+        }
+        ds41_engine_destroy(eng1);
+
+        ::setenv("DS41_MAX_ACTIVE_REQUESTS", "4", 1);
+        eng1 = nullptr;
+        CHECK(ds41_engine_create(&cfg1, &eng1) == DS41_OK && eng1 != nullptr);
+        for (uint64_t id = 1; id <= 4; ++id) {
+            ds41_req_params_t p{};
+            p.request_id = id;
+            p.max_tokens = 2;
+            p.temperature = 0.0f;
+            p.top_p = 1.0f;
+            const int32_t prompt[4] = {0, static_cast<int32_t>(50 + id), 42, 43};
+            CHECK(ds41_engine_submit(eng1, &p, prompt, 4) == DS41_OK);
+        }
+        {
+            ds41_req_params_t p{};
+            p.request_id = 5;
+            p.max_tokens = 2;
+            p.temperature = 0.0f;
+            p.top_p = 1.0f;
+            const int32_t prompt[4] = {0, 55, 42, 43};
+            CHECK(ds41_engine_submit(eng1, &p, prompt, 4) == DS41_ERR_ADMISSION);
+        }
+        ::unsetenv("DS41_MAX_ACTIVE_REQUESTS");
+        ds41_engine_destroy(eng1);
+    }
 
     // Park 128 distinct salt conversations (64 in wave 1 + 64 in wave 2).
     // Submit 100 distinct salted prompts across 2 waves, then verify prompt #1 is STILL cached!
@@ -336,7 +419,7 @@ void test_mock_engine_128_slots_and_64_active_cap() {
     }
 
     ds41_engine_destroy(eng);
-    std::puts("[PASS] test_mock_engine_128_slots_and_64_active_cap");
+    std::puts("[PASS] test_mock_engine_128_slots_and_active_cap");
 }
 
 } // namespace
@@ -346,7 +429,7 @@ int main() {
     test_fault_sink_ext_128_isolation();
     test_kv_layout_and_memory_delta();
     test_tage_ras_and_engram_stall_and_snapshot_128();
-    test_mock_engine_128_slots_and_64_active_cap();
+    test_mock_engine_128_slots_and_active_cap();
     std::puts("ALL max_slots=128 host tests PASSED");
     return 0;
 }

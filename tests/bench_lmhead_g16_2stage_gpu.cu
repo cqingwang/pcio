@@ -60,9 +60,6 @@ namespace cert = ds41::cert_p17c;
 // What the production head takes from runtime fragments 02 and 04. Those pull in all of prefill
 // (ten minutes of compilation), hence the shipped flag defaults and the short definitions here.
 inline bool env_cert_p17c_enabled() { return true; }
-inline bool env_cert_hi4_low_m() { return false; }
-inline int env_cert_hi4_low_m_max_m() { return 12; }
-inline bool env_cert_hi4_low_m_i8_refine() { return false; }
 __device__ __forceinline__ int dev_float_to_ordered_int(float f) {
     const int i = __float_as_int(f);
     return i >= 0 ? i : (i ^ 0x7FFFFFFF);
@@ -387,6 +384,7 @@ struct Bench {
     void audit(int M);
     void poison(int M);
     void pick_variant();
+    void sweep_warps();
     bool timing();
     bool timing_wide();
 };
@@ -684,6 +682,80 @@ void Bench::pick_variant() {
     }
 }
 
+void Bench::sweep_warps() {
+    constexpr int kSweepM[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 16};
+    const int saved8 = g_warps8, saved16 = g_warps16;
+    std::printf("\nper-M stage-1 & full g16 warp sweep (%s data, %d ranks, median [p95] in us):\n",
+                real ? "real" : "SYNTHETIC", g_ranks);
+    std::printf("   M   warps    scan_us (p95)      full_T0_us (p95)    full_T1_us (p95)    exact\n");
+    int best_warps_for_m[17]{};
+    for (const int M : kSweepM) {
+        double best_us = 1e30;
+        int best_w = 16;
+        for (const int warps : kVariants) {
+            g_warps8 = warps;
+            g_warps16 = warps;
+            // Verify 0-ULP exactness across all ranks for both T=0 and T=1 before timing.
+            for (int cfg = 0; cfg < 2; ++cfg) {
+                for (int first = 0; first < n_rows; first += 16) {
+                    std::vector<std::array<TopK, kMaxRanks>> got(M);
+                    for (int r = 0; r < g_ranks; ++r) {
+                        load_batch(first, M, cfg, remote[cfg][0]);
+                        launch_g16(w, shards[r], M, 1);
+                        sync();
+                        const auto top = results(M, 1);
+                        for (int m = 0; m < M; ++m) got[m][r] = top[m];
+                    }
+                    for (int m = 0; m < M; ++m) {
+                        if (!same(merge(got[m].data()), merge(ref[cfg][first + m].data()), 1)) {
+                            fail("sweep_warps exactness mismatch at M=" + std::to_string(M) +
+                                 " warps=" + std::to_string(warps) + " " + kTempNames[cfg]);
+                        }
+                    }
+                }
+            }
+            const Graph g_scan([&] { launch_g16(w, shards[0], M, 1, Upto::kScan); });
+            std::vector<std::unique_ptr<Graph>> g_full;
+            for (const Shard& s : shards) {
+                g_full.push_back(std::make_unique<Graph>([&] { launch_g16(w, s, M, 1); }));
+            }
+            std::vector<double> scan_us;
+            for (int rep = -4; rep < 24; ++rep) {
+                const int row = (std::max(rep, 0) * 16) % n_rows;
+                const double us = timed(g_scan, row, M, 1) * 1000.0;
+                if (rep >= 0) scan_us.push_back(us);
+            }
+            std::vector<double> full_us[2];
+            for (int cfg = 0; cfg < 2; ++cfg) {
+                for (int first = -32; first < n_rows; first += 16) {
+                    const int row = std::max(first, 0);
+                    double worst = 0.0;
+                    for (const auto& g : g_full) worst = std::max(worst, timed(*g, row, M, cfg) * 1000.0);
+                    if (first >= 0) full_us[cfg].push_back(worst);
+                }
+            }
+            const double s_med = quantile(scan_us, 0.5), s_p95 = quantile(scan_us, 0.95);
+            const double f0_med = quantile(full_us[0], 0.5), f0_p95 = quantile(full_us[0], 0.95);
+            const double f1_med = quantile(full_us[1], 0.5), f1_p95 = quantile(full_us[1], 0.95);
+            std::printf("  %2d    %2d     %7.1f (%7.1f)    %7.1f (%7.1f)    %7.1f (%7.1f)    0-ULP\n",
+                        M, warps, s_med, s_p95, f0_med, f0_p95, f1_med, f1_p95);
+            const double score_us = std::max(f0_med, f1_med);
+            if (score_us < best_us) {
+                best_us = score_us;
+                best_w = warps;
+            }
+        }
+        if (M >= 1 && M <= 16) best_warps_for_m[M] = best_w;
+    }
+    g_warps8 = saved8;
+    g_warps16 = saved16;
+    std::printf("\nRecommended DS41_LMHEAD_G16_WARPS_BY_M=");
+    for (int m = 1; m <= 9; ++m) {
+        std::printf("%s%d", m == 1 ? "" : ",", best_warps_for_m[m] ? best_warps_for_m[m] : 16);
+    }
+    std::printf(" (M=16 best=%d)\n", best_warps_for_m[16] ? best_warps_for_m[16] : 16);
+}
+
 bool Bench::timing() {
     pick_variant();
     const char* names[2] = {"INT8 production", "g16 two-stage"};
@@ -827,13 +899,15 @@ int bench_main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0); // progress is visible in a log file
     const char *head_path = nullptr, *hidden_path = nullptr;
     bool wide = false;
+    bool sweep_warps_mode = false;
     for (int i = 1; i < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--wide") { wide = true; --i; continue; }
+        if (a == "--sweep-warps") { sweep_warps_mode = true; --i; continue; }
         if (i + 1 < argc && a == "--head") head_path = argv[i + 1];
         else if (i + 1 < argc && a == "--hidden") hidden_path = argv[i + 1];
         else if (i + 1 < argc && a == "--ranks" && (!std::strcmp(argv[i + 1], "3") || !std::strcmp(argv[i + 1], "4"))) g_ranks = argv[i + 1][0] - '0';
-        else fail("usage: bench_lmhead_g16_2stage_gpu [--ranks 3|4] [--wide] [--head FILE --hidden FILE]");
+        else fail("usage: bench_lmhead_g16_2stage_gpu [--ranks 3|4] [--wide] [--sweep-warps] [--head FILE --hidden FILE]");
     }
     if (!head_path != !hidden_path) fail("--head and --hidden go together");
 
@@ -897,6 +971,12 @@ int bench_main(int argc, char** argv) {
     b.lists(Ms);
     for (int M : wide ? std::vector<int>{17, 32, 48, 64} : std::vector<int>{16}) b.audit(M); // every tile count
     b.poison(Ms.back());
+    if (sweep_warps_mode) {
+        b.sweep_warps();
+        std::printf("SWEEP-WARPS EXACTNESS PASS (%s data, M = 1..9, 16 x warps = {8, 16, 24})\n",
+                    b.real ? "real" : "synthetic");
+        return 0;
+    }
     if (wide) {
         const bool fast = b.timing_wide();
         std::printf("EXACTNESS PASS, SPEED %s (%s data, M = 17..64)\n", fast ? "PASS" : "KILL", b.real ? "real" : "synthetic");

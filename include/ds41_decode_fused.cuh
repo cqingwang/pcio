@@ -3550,7 +3550,8 @@ inline cudaError_t launch_wq_b_rope_p12(
     int pdl_override = -1,
     DenseLoad load = dense_load_mode(),
     unsigned m32 = m32_fast::mask(),
-    int c_row_stride = 0
+    int c_row_stride = 0,
+    bool m_first = false
 ) {
     const int c_stride = c_row_stride > 0 ? c_row_stride : N;
     const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
@@ -3616,8 +3617,14 @@ inline cudaError_t launch_wq_b_rope_p12(
             qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
     } else {
         const int my = (M + 63) / 64;
-        rt_linear_mxfp8_tc_decode_p12_kernel<true, 4, 2, 8, 2, 1, kHeadDim, false><<<dim3(N / 16, my, 1), 256, 0, stream>>>(
-            qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
+        if (m_first && my >= 2 && c_row_stride == 0) {
+            rt_linear_mxfp8_tc_decode_p12_kernel<true, 4, 2, 8, 2, 1, kHeadDim, false, 64, DenseLoad::P12, true>
+                <<<dim3(my, N / 16, 1), 256, 0, stream>>>(
+                    qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
+        } else {
+            rt_linear_mxfp8_tc_decode_p12_kernel<true, 4, 2, 8, 2, 1, kHeadDim, false><<<dim3(N / 16, my, 1), 256, 0, stream>>>(
+                qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
+        }
     }
     return cudaPeekAtLastError();
 }

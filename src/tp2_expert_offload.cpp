@@ -1,3 +1,4 @@
+#include "ds41_sched_fifo_guard.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
 
 #include <cerrno>
@@ -33,7 +34,7 @@ namespace ds41::tp2 {
 
 bool pin_io_thread(int cpu_id, int sched_fifo_prio) noexcept {
 #if defined(__linux__)
-    if (cpu_id < 0) return false;
+    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) return false;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(cpu_id, &cpuset);
@@ -41,9 +42,8 @@ bool pin_io_thread(int cpu_id, int sched_fifo_prio) noexcept {
         return false;
     }
     if (sched_fifo_prio > 0) {
-        struct sched_param sp{};
-        sp.sched_priority = sched_fifo_prio;
-        (void)::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+        (void)ds41::sched_guard::elevate_current_thread_sched_fifo_guarded(
+            "ds41_tp2", cpu_id, sched_fifo_prio);
     }
     return true;
 #else

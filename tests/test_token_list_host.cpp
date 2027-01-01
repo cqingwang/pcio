@@ -247,12 +247,12 @@ void marks() {
     REQUIRE(!token_list::wanted(p));
     p = {1u, 1.0f, 1.0f, 0, 0.0f};
     REQUIRE(!token_list::wanted(p));
-    for (const char* v : {"", "0", "1"}) { // unset or empty: the default, on only with four nodes
+    for (const char* v : {"", "0", "1"}) { // unset or empty: default on W in {3, 4}
         ::setenv("DS41_FILTER_PASS_LIST", v, 1);
-        for (int W = 1; W <= 4; ++W) REQUIRE(token_list::env_enabled(W) == (*v ? *v == '1' : W == 4));
+        for (int W = 1; W <= 4; ++W) REQUIRE(token_list::env_enabled(W) == (*v ? *v == '1' : (W == 3 || W == 4)));
     }
     ::unsetenv("DS41_FILTER_PASS_LIST");
-    for (int W = 1; W <= 4; ++W) REQUIRE(token_list::env_enabled(W) == (W == 4));
+    for (int W = 1; W <= 4; ++W) REQUIRE(token_list::env_enabled(W) == (W == 3 || W == 4));
     std::puts("[PASS] marks and switch");
 }
 } // namespace

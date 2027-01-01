@@ -168,6 +168,94 @@ __global__ void rt_capture_last_hidden_kernel(
     ds41::prim::pdl_launch_dependents<USE_PDL>();
 }
 
+// Compact live-row SP tap pack & scatter kernels (0-ULP match to rt_sp_mhc_mean_tap_local_kernel / rt_sp_scatter_taps_kernel!)
+__global__ void rt_sp_compact_mhc_mean_tap_local_kernel(
+    const __nv_bfloat16* __restrict__ h4_all,         // [M, 4, H]
+    const int32_t* __restrict__ live_rows_self,       // [cnt]
+    __nv_bfloat16* __restrict__ out_q,                // [cnt, H]
+    int cnt, int H
+) {
+    const int r = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= cnt || d >= H) return;
+    const size_t g = static_cast<size_t>(live_rows_self[r]);
+    const size_t base = g * 4 * H;
+    const float avg = 0.25f * (
+        __bfloat162float(h4_all[base + 0 * H + d]) +
+        __bfloat162float(h4_all[base + 1 * H + d]) +
+        __bfloat162float(h4_all[base + 2 * H + d]) +
+        __bfloat162float(h4_all[base + 3 * H + d]));
+    out_q[static_cast<size_t>(r) * H + d] = __float2bfloat16(avg);
+}
+
+__global__ void rt_sp_compact_scatter_taps_kernel(
+    const __nv_bfloat16* __restrict__ packed_all,     // [W, max_live, H]
+    const int32_t* __restrict__ live_rows_all,        // [total_live]
+    SpCompactRankMeta4 meta,
+    int max_live,
+    const int32_t* __restrict__ tap_slot_dst,         // [M]
+    __nv_bfloat16* __restrict__ batch_taps,           // [max_tap_rows, num_taps, H] (nullable)
+    __nv_bfloat16* __restrict__ slot_taps,            // [max_slots, num_taps, H] (nullable)
+    int max_tap_rows, int num_taps, int tap_idx, int H,
+    __nv_bfloat16* __restrict__ seed_taps = nullptr,  // [<=128, num_taps, H] (nullable)
+    int seed_tail_off = 0
+) {
+    const int src = static_cast<int>(blockIdx.z);
+    const int r   = static_cast<int>(blockIdx.y);
+    const int d   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= meta.cnt[src] || d >= H) return;
+    const int g = live_rows_all[meta.off[src] + r];
+    const __nv_bfloat16 bv = packed_all[(static_cast<size_t>(src) * max_live + r) * H + d];
+    if (batch_taps != nullptr && g < max_tap_rows) {
+        batch_taps[(static_cast<size_t>(g) * num_taps + tap_idx) * H + d] = bv;
+    }
+    if (seed_taps != nullptr && g >= seed_tail_off) {
+        const int sr = g - seed_tail_off;
+        if (sr < kSwaWindow) {
+            seed_taps[(static_cast<size_t>(sr) * num_taps + tap_idx) * H + d] = bv;
+        }
+    }
+    if (slot_taps != nullptr && tap_slot_dst != nullptr) {
+        const int dst_slot = tap_slot_dst[g];
+        if (dst_slot >= 0) {
+            slot_taps[(static_cast<size_t>(dst_slot) * num_taps + tap_idx) * H + d] = bv;
+        }
+    }
+}
+
+// Capture collapsed final hidden state `[num_live, H]` BF16 for indexed live rows only
+__global__ void rt_capture_last_hidden_indexed_kernel(
+    const __nv_bfloat16* __restrict__ h4,
+    const float* __restrict__ pre_mix,
+    const int32_t* __restrict__ live_rows,
+    const int32_t* __restrict__ tap_slot_dst,
+    __nv_bfloat16* __restrict__ batch_hidden, // [max_tap_rows, H] (nullable)
+    __nv_bfloat16* __restrict__ slot_hidden,  // [max_slots, H] (nullable)
+    int num_live, int max_tap_rows, int H
+) {
+    const int idx = static_cast<int>(blockIdx.y);
+    const int d   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= num_live || d >= H) return;
+    const int m = live_rows[idx];
+    const size_t base = static_cast<size_t>(m) * 4 * H;
+    const float acc =
+        pre_mix[m * 4 + 0] * __bfloat162float(h4[base + 0 * H + d]) +
+        pre_mix[m * 4 + 1] * __bfloat162float(h4[base + 1 * H + d]) +
+        pre_mix[m * 4 + 2] * __bfloat162float(h4[base + 2 * H + d]) +
+        pre_mix[m * 4 + 3] * __bfloat162float(h4[base + 3 * H + d]);
+    const __nv_bfloat16 bv = __float2bfloat16(acc);
+
+    if (batch_hidden != nullptr && m < max_tap_rows) {
+        batch_hidden[static_cast<size_t>(m) * H + d] = bv;
+    }
+    if (slot_hidden != nullptr && tap_slot_dst != nullptr) {
+        const int dst_slot = tap_slot_dst[m];
+        if (dst_slot >= 0) {
+            slot_hidden[static_cast<size_t>(dst_slot) * H + d] = bv;
+        }
+    }
+}
+
 // Snapshot SWA ring slots `(base_pos + j) & 127` for `j = 0..snap_cnt-1` before speculative verify
 __global__ void rt_kv_win_ring_snapshot_kernel(
     const __nv_bfloat16* __restrict__ win_ring, // [max_slots, num_layers, 128, 512]
@@ -257,6 +345,17 @@ __global__ void rt_kv_spec_snapshot_batch_kernel(
     }
 }
 
+// Stream-ordered by-value update of `d_slot_swa_src_` (1..4 slots, zero pinned H2D DMA race).
+__global__ void rt_kv_update_slot_swa_src_kernel(
+    int32_t* __restrict__ d_slot_swa_src,
+    ds41::fork_tail::SwaSrcUpdate4 upd
+) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (i < upd.count) {
+        d_slot_swa_src[upd.slot[i]] = upd.val[i];
+    }
+}
+
 // All destinations are private until the next kernel on the same stream.
 __global__ void rt_kv_fork_copy_kernel(
     const __grid_constant__ ds41::multislot_sync::ForkCopies copies, int32_t* snap_base, int32_t* even_pos,
@@ -272,6 +371,48 @@ __global__ void rt_kv_fork_copy_kernel(
         if (tid == 0) snap_base[slot] = pos;
         for (int i = tid; i < 3 * kMaxSpecEvenSlots; i += stride) {
             even_pos[slot * 3 * kMaxSpecEvenSlots + i] = -1;
+        }
+    }
+}
+
+// Stream-ordered by-value arm of speculative even-position recording for one slot
+// (eliminates pageable stack H2D + separate cudaMemsetAsync on C=1 & Y-tree fork steps).
+__global__ void rt_kv_arm_spec_even_kernel(
+    int32_t* __restrict__ slot_snap_base,
+    int32_t* __restrict__ spec_even_pos,
+    int slot_id,
+    int32_t base_pos
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        slot_snap_base[slot_id] = base_pos;
+    }
+    const size_t base = static_cast<size_t>(slot_id) * 3u * static_cast<size_t>(kMaxSpecEvenSlots);
+    for (int i = tid; i < 3 * kMaxSpecEvenSlots; i += static_cast<int>(blockDim.x)) {
+        spec_even_pos[base + static_cast<size_t>(i)] = -1;
+    }
+}
+
+// Single-launch vectorized commit of both slot taps and last hidden state from batch buffers
+// (replaces 2 separate small D2D cudaMemcpyAsync calls on every speculative commit).
+__global__ void rt_commit_slot_tap_and_hidden_kernel(
+    uint4* __restrict__ dst_taps_v4,
+    const uint4* __restrict__ src_taps_v4,
+    size_t tap_vec4,
+    uint4* __restrict__ dst_hidden_v4,
+    const uint4* __restrict__ src_hidden_v4,
+    size_t hidden_vec4
+) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    const size_t total = tap_vec4 + hidden_vec4;
+    for (size_t i = tid; i < total; i += stride) {
+        if (i < tap_vec4) {
+            dst_taps_v4[i] = src_taps_v4[i];
+        } else {
+            const size_t h = i - tap_vec4;
+            dst_hidden_v4[h] = src_hidden_v4[h];
         }
     }
 }
