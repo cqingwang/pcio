@@ -602,7 +602,6 @@ fn unsupported_parameters_are_rejected_by_name() {
         (r#""tool_choice":{"type":"allowed_tools","mode":"auto","tools":[]}"#, "tool_choice"),
         (r#""input":[{"type":"item_reference","id":"msg_1"}]"#, "input[0]"),
         (r#""input":[{"type":"function_call_output","call_id":"c","output":"x"}]"#, "input[0]"),
-        (r#""input":[{"type":"function_call","call_id":"c","name":"f","arguments":"[1]"}]"#, "input[0].arguments"),
         (r#""input":[{"type":"reasoning","summary":[],"encrypted_content":"zz"}]"#, "input[0].encrypted_content"),
         (r#""input":[{"role":"user","content":[{"type":"input_file","file_id":"f"}]}]"#, "input[0].content[0]"),
         (r#""input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]"#, "input[0].content[0]"),
@@ -1102,6 +1101,22 @@ fn malformed_tool_call_at_token_limit_is_always_failed() {
             );
             assert!(st.history(text(&v, "id")).is_none(), "failed response must not be stored");
         }
+    }
+}
+
+#[test]
+fn historical_function_call_arguments_are_tolerated() {
+    // Codex can retain malformed or truncated model-generated tool calls in its history and
+    // resends them on the next turn (and during compaction). Rendering them like the chat API
+    // does must not reject the whole request.
+    for arguments in [r#""{""#, r#""[1]""#, r#"{"cmd":"echo hi"}"#] {
+        let b = Backend::new(&[("OK", 1u8)]);
+        let st = new_store();
+        let body = format!(
+            r#"{{"input":[{{"type":"function_call","call_id":"c","name":"exec_command","arguments":{arguments}}},{{"type":"function_call_output","call_id":"c","output":"ok"}},{{"role":"user","content":"continue"}}]}}"#
+        );
+        let (status, v) = call(&b, &st, "POST", ROUTE, &body);
+        assert!(status.contains(" 200 "), "{arguments}: {status} {}", v.to_json_string());
     }
 }
 

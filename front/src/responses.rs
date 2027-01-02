@@ -671,9 +671,8 @@ impl<'a> Conversation<'a> {
                     let input = str_field(item, "input").ok_or_else(|| invalid(&format!("{path}.input"), "Expected a string"))?;
                     vec![ToolParam { name: "input".to_string(), is_string: true, value: input.to_string() }]
                 } else {
-                    let params = function_params(str_field(item, "arguments"));
+                    let mut params = function_params(field(item, "arguments"));
                     crate::limits::check_values().map_err(|e| invalid(&format!("{path}.arguments"), &e))?;
-                    let mut params = params.ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?;
                     if !id.is_empty() {
                         if let Some(recalled) = crate::tool_recall::global().recall(&id, &name, &params) {
                             params = recalled;
@@ -702,13 +701,12 @@ impl<'a> Conversation<'a> {
 }
 
 /// Parameters of a call in the history, rendered like the chat API renders them.
-fn function_params(arguments: Option<&str>) -> Option<Vec<ToolParam>> {
-    let arguments = arguments?;
-    if arguments.trim().is_empty() {
-        return Some(Vec::new());
+fn function_params(arguments: Option<&JsonVal>) -> Vec<ToolParam> {
+    let Some(arguments) = arguments else { return Vec::new(); };
+    if arguments.as_str().is_some_and(|text| text.trim().is_empty()) {
+        return Vec::new();
     }
-    let parsed = parse_json(arguments).ok().filter(|v| matches!(v, JsonVal::Obj(_)))?;
-    Some(crate::tool_arguments_to_params(Some(&parsed)))
+    crate::tool_arguments_to_params(Some(arguments))
 }
 
 /// The full trace if the client kept it, otherwise the summary it sent.
